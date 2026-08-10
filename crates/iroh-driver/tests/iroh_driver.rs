@@ -222,3 +222,35 @@ fn goal2_shutdown_node_is_detected_dead_by_survivors() {
     cluster[0].shutdown();
     cluster[1].shutdown();
 }
+
+// ─── Capability binding (ENGINE_COMPLETION.md §10.3) ──────────────────────
+
+#[test]
+fn driver_rejects_engine_without_io() {
+    // The SteppingBackend advertises tasks + timers + blocking but NOT io.
+    // The driver requires tasks + timers + io, so construction must fail
+    // before any endpoint is bound or background work starts.
+    use distribution::node::DistributedNodeConfig;
+    use iroh::RelayMode;
+    use iroh_driver::{IrohDriver, IrohDriverConfig};
+    use swactor::config::RuntimeConfig;
+    use swactor::runtime::Runtime;
+    use swactor_engine::{Engine, SteppingBackend};
+
+    let rt = Arc::new(Runtime::new(RuntimeConfig::default()));
+    let engine = Engine::new(rt, SteppingBackend::default()).expect("stepping engine");
+    let result = IrohDriver::with_engine(
+        engine.handle(),
+        IrohDriverConfig {
+            secret_key: None,
+            relay_mode: RelayMode::Disabled,
+            node: DistributedNodeConfig::default(),
+            peer_auth: None,
+            additional_alpns: vec![],
+        },
+    );
+    assert!(
+        result.is_err(),
+        "driver must reject an engine that lacks the io capability"
+    );
+}

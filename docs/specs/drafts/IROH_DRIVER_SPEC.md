@@ -47,7 +47,7 @@ The driver accepts input through construction configuration, explicit method cal
 
 ### 2.1 Construction and Configuration Inputs
 
-Construction input is `IrohDriverConfig` plus a Tokio runtime handle.
+Construction input is `IrohDriverConfig` plus a swactor engine handle (see §2.1).
 
 `IrohDriverConfig` contains:
 
@@ -71,13 +71,15 @@ IrohDriverConfig {
 
 `additional_alpns` registers internal wire ALPNs on the iroh endpoint. Non-actor connections negotiated on those wire protocols are handled by registered protocol adapters rather than returned directly to callers.
 
-The target driver is constructed inside the process's single Tokio runtime:
+The target driver is constructed with a swactor engine handle — the single
+engine that owns the process's Tokio substrate:
 
 ```text
-IrohDriver::with_handle(tokio_handle, config)
+IrohDriver::with_engine(engine_handle, config)
 ```
 
-The target driver must not create or own a second Tokio runtime. Any legacy constructor that creates or discovers a runtime is outside this target contract.
+The driver validates engine capabilities (tasks, timers, io) before binding the
+endpoint. It must not create, discover, or store a raw Tokio runtime handle.
 
 ### 2.2 Actor Egress Channel Input
 
@@ -154,7 +156,7 @@ Each seed carries the peer public key and may carry direct socket addresses and 
 
 A join request is sent as a framed actor message over the actor ALPN. The request is addressed to the seed node's peer mailbox and uses the `JoinRequest` network message type tag.
 
-Join attempts run in background Tokio tasks. The `join` call does not synchronously wait for connection establishment or membership convergence.
+Join attempts run as engine-hosted tasks. The `join` call does not synchronously wait for connection establishment or membership convergence.
 
 ### 2.4 Incoming Iroh Connection Input
 
@@ -285,7 +287,7 @@ Shutdown input is async and runtime-owned:
 IrohDriver::close().await
 ```
 
-`close` is the target teardown path. It closes the iroh endpoint from inside the same Tokio runtime that owns the driver tasks.
+`close` is the target teardown path. It closes the iroh endpoint from inside the engine substrate that owns the driver tasks.
 
 ---
 

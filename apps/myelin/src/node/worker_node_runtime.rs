@@ -50,6 +50,7 @@ use iroh_driver::{EndpointAddrMask, MVP_IROH_ENDPOINT_ADDR_MASK_ENV, advertised_
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use swactor::actor::{ActorAddress, ActorInterface};
+use swactor_engine::{Engine, EngineHandle, TokioBackend, TokioConfig};
 use swactor::runtime::{Ctx, ExternalSender};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -306,7 +307,7 @@ fn debug_join_request_line(endpoint: EndpointAddr) -> Result<String, String> {
 }
 
 fn spawn_debug_join_listener(
-    handle: tokio::runtime::Handle,
+    engine: EngineHandle,
     path: PathBuf,
 ) -> Result<tokio::sync::mpsc::UnboundedReceiver<DebugJoinCommand>, String> {
     use std::os::unix::fs::PermissionsExt;
@@ -321,15 +322,23 @@ fn spawn_debug_join_listener(
             ));
         }
     }
-    let listener = {
-        let _guard = handle.enter();
-        tokio::net::UnixListener::bind(&path)
-            .map_err(|e| format!("bind debug join socket {}: {e}", path.display()))?
-    };
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod debug join socket {}: {e}", path.display()))?;
     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel::<DebugJoinCommand>();
-    handle.spawn(async move {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    engine.spawn(async move {
+        let listener = match tokio::net::UnixListener::bind(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = ready_tx
+                    .send(Err(format!("bind debug join socket {}: {e}", path.display())));
+                return;
+            }
+        };
+        if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+            let _ = ready_tx
+                .send(Err(format!("chmod debug join socket {}: {e}", path.display())));
+            return;
+        }
+        let _ = ready_tx.send(Ok(()));
         loop {
             match listener.accept().await {
                 Ok((stream, _addr)) => {
@@ -345,6 +354,11 @@ fn spawn_debug_join_listener(
             }
         }
     });
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("debug join listener task dropped".to_owned()),
+    }
     Ok(command_rx)
 }
 
@@ -579,7 +593,7 @@ fn submit_sampler_sample_health(
 }
 
 fn spawn_blocking_sampler<S: Record + Send + 'static>(
-    handle: tokio::runtime::Handle,
+    engine: EngineHandle,
     producer: DatastreamProducer,
     channel: ChannelId,
     health_channel: ChannelId,
@@ -592,7 +606,7 @@ fn spawn_blocking_sampler<S: Record + Send + 'static>(
     error_fn: fn(u64, String) -> S,
     error_of: fn(&S) -> Option<&str>,
 ) {
-    handle.spawn(async move {
+    engine.spawn(async move {
         submit_sampler_started(
             &producer,
             health_channel,
@@ -629,14 +643,14 @@ fn spawn_blocking_sampler<S: Record + Send + 'static>(
 }
 
 fn spawn_host_gpu_sampler(
-    handle: tokio::runtime::Handle,
+    engine: EngineHandle,
     producer: DatastreamProducer,
     channel: ChannelId,
     health_channel: ChannelId,
     health_context: SamplerHealthContext,
 ) {
     spawn_blocking_sampler(
-        handle,
+        engine,
         producer,
         channel,
         health_channel,
@@ -652,14 +666,14 @@ fn spawn_host_gpu_sampler(
 }
 
 fn spawn_host_cpu_sampler(
-    handle: tokio::runtime::Handle,
+    engine: EngineHandle,
     producer: DatastreamProducer,
     channel: ChannelId,
     health_channel: ChannelId,
     health_context: SamplerHealthContext,
     watched_pids: Vec<u32>,
 ) {
-    handle.spawn(async move {
+    engine.spawn(async move {
         let sample_channel = datastream::hardware::cpu::HOST_CPU_CHANNEL;
         submit_sampler_started(
             &producer,
@@ -692,14 +706,14 @@ fn spawn_host_cpu_sampler(
     });
 }
 fn spawn_host_net_sampler(
-    handle: tokio::runtime::Handle,
+    engine: EngineHandle,
     producer: DatastreamProducer,
     channel: ChannelId,
     health_channel: ChannelId,
     health_context: SamplerHealthContext,
 ) {
     spawn_blocking_sampler(
-        handle,
+        engine,
         producer,
         channel,
         health_channel,
@@ -715,12 +729,12 @@ fn spawn_host_net_sampler(
 }
 
 fn spawn_arena_sampler(
-    handle: tokio::runtime::Handle,
+    engine: EngineHandle,
     producer: DatastreamProducer,
     channel: ChannelId,
     arena_manager: Arc<Mutex<arena::ArenaManager>>,
 ) {
-    handle.spawn(async move {
+    engine.spawn(async move {
         let mut seq = 0_u64;
         let mut interval = tokio::time::interval(arena::ARENA_SAMPLE_INTERVAL);
 
@@ -1674,22 +1688,37 @@ fn run() -> Result<(), String> {
         json!({"binary":"myelin-worker","pid":std::process::id()}),
     )?;
 
-    let tokio = match tokio::runtime::Runtime::new() {
-        Ok(runtime) => {
-            boot("tokio_runtime", "ready", json!({"runtime":"tokio"}))?;
-            runtime
+    // Datastream must exist before the runtime: its stats hook is wired in
+    // during runtime construction.
+    let mut datastream = NodeDatastream::new(&config);
+
+    // Build the core swactor runtime, then hand it to the engine. The engine
+    // owns both the runtime (it drives actor progression) and the Tokio
+    // substrate (it schedules all background work). After this point the engine
+    // is the sole owner of Tokio and core progression — no raw handles are
+    // passed to components (ENGINE_COMPLETION.md §11).
+    let worker_stats_hook = datastream.producer.stats_hook();
+    let (runtime, codec, transport_router) = DistributionRuntimeStack::build_runtime(
+        |registry| {
+            register_myelin_actor_codecs(registry);
+            datastream::wire::register_datastream_codec(registry);
+        },
+        Some(worker_stats_hook),
+    );
+    let engine = match TokioBackend::new(TokioConfig::default())
+        .and_then(|backend| Engine::new(runtime.clone(), backend))
+    {
+        Ok(engine) => {
+            boot("engine", "ready", json!({"backend":"tokio","owns":"core+substrate"}))?;
+            engine
         }
         Err(error) => {
-            boot(
-                "tokio_runtime",
-                "failed",
-                json!({"error":error.to_string()}),
-            )?;
-            return Err(format!("tokio runtime: {error}"));
+            boot("engine", "failed", json!({"error":error.to_string()}))?;
+            return Err(format!("create engine: {error}"));
         }
     };
-    let mut driver = match IrohDriver::with_handle(
-        tokio.handle().clone(),
+    let mut driver = match IrohDriver::with_engine(
+        engine.handle(),
         IrohDriverConfig {
             secret_key: None,
             relay_mode: config.relay_mode.clone(),
@@ -1726,16 +1755,12 @@ fn run() -> Result<(), String> {
         )?;
     }
 
-    let mut datastream = NodeDatastream::new(&config);
-    let worker_stats_hook = datastream.producer.stats_hook();
-    let stack = DistributionRuntimeStack::new_with_codecs(
+    let stack = DistributionRuntimeStack::new_from_runtime(
+        runtime,
+        codec,
+        transport_router,
         driver.node_id(),
         DistributedNodeConfig::default(),
-        |registry| {
-            register_myelin_actor_codecs(registry);
-            datastream::wire::register_datastream_codec(registry);
-        },
-        Some(worker_stats_hook),
     );
     boot(
         "distribution_stack",
@@ -1755,10 +1780,13 @@ fn run() -> Result<(), String> {
         stack.relay_mirror.clone(),
         stack.route_view.clone(),
     );
+    // Engine owns protocol tick injection and core progression; the application
+    // loop only drains integration-owned queues (ENGINE_COMPLETION.md §11).
+    stack.spawn_protocol_ticker(&engine.handle(), PUMP_INTERVAL);
     boot(
         "actor_bridge",
         "ready",
-        json!({"transport":"iroh","routes":"attached"}),
+        json!({"transport":"iroh","routes":"attached","protocol_ticker":"engine-hosted"}),
     )?;
 
     let arena_manager = match arena::ArenaManager::boot(arena::ArenaConfig {
@@ -1817,21 +1845,21 @@ fn run() -> Result<(), String> {
     let sampler_health_channel = datastream.channel_by_name(NODE_SAMPLER_CHANNEL);
     let sampler_health_context = SamplerHealthContext::from_config(&config);
     spawn_host_gpu_sampler(
-        tokio.handle().clone(),
+        engine.handle(),
         datastream.producer.clone(),
         datastream.channels.host_gpu,
         sampler_health_channel,
         sampler_health_context,
     );
     spawn_host_net_sampler(
-        tokio.handle().clone(),
+        engine.handle(),
         datastream.producer.clone(),
         datastream.channels.host_net,
         sampler_health_channel,
         sampler_health_context,
     );
     spawn_arena_sampler(
-        tokio.handle().clone(),
+        engine.handle(),
         datastream.producer.clone(),
         datastream.channels.arena,
         Arc::clone(&arena_manager),
@@ -1871,7 +1899,7 @@ fn run() -> Result<(), String> {
     }
     let mut debug_join_rx = match &config.debug_join_socket {
         Some(path) => {
-            match spawn_debug_join_listener(tokio.handle().clone(), PathBuf::from(path)) {
+            match spawn_debug_join_listener(engine.handle(), PathBuf::from(path)) {
                 Ok(rx) => {
                     node_runtime(
                         &mut datastream,
@@ -1976,7 +2004,7 @@ fn run() -> Result<(), String> {
         }
     };
     spawn_host_cpu_sampler(
-        tokio.handle().clone(),
+        engine.handle(),
         datastream.producer.clone(),
         datastream.channels.host_cpu,
         sampler_health_channel,
@@ -2193,10 +2221,11 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// Drain iroh ingress and egress queues. Core progression and protocol tick
+/// injection are owned by the engine (see `spawn_protocol_ticker`); this only
+/// drains integration-owned queues (ENGINE_COMPLETION.md §11).
 fn pump_network(driver: &mut IrohDriver, stack: &DistributionRuntimeStack) {
-    stack.tick_protocol_actors(Instant::now());
     driver.pump_inbound_to_actors();
-    stack.pump_runtime_once();
     driver.drain_outbox(&stack.outbox);
 }
 

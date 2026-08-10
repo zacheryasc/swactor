@@ -66,7 +66,7 @@ use iroh_driver::{EndpointAddrMask, MVP_IROH_ENDPOINT_ADDR_MASK_ENV, advertised_
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use swactor::actor::ActorAddress;
-
+use swactor_engine::{Engine, TokioBackend, TokioConfig};
 const DEFAULT_IMAGE: &str = "myelin-node:latest";
 const MYELIN_RUNTIME_CONFIG_ENV: &str = "MYELIN_RUNTIME_CONFIG";
 const CACHED_MODEL_HOST_ENV: &str = "MYELIN_CACHED_MODEL_HOST_PATH";
@@ -216,30 +216,47 @@ where
         None
     };
 
-    let tokio = match tokio::runtime::Runtime::new() {
-        Ok(runtime) => {
+    let actors_channel = orch_datastream.channel_by_name("runtime.actors");
+    let orch_stats_hook = orch_datastream.producer.stats_hook_on(actors_channel);
+
+    // Build the core swactor runtime, then hand it to the engine. The engine
+    // owns both the runtime (it drives actor progression) and the Tokio
+    // substrate (it schedules all background work). After this point the engine
+    // is the sole owner of Tokio and core progression — no raw handles are
+    // passed to components (ENGINE_COMPLETION.md §11).
+    let (runtime, codec, transport_router) = DistributionRuntimeStack::build_runtime(
+        |registry| {
+            register_myelin_actor_codecs(registry);
+            datastream::wire::register_datastream_codec(registry);
+        },
+        Some(orch_stats_hook),
+    );
+    let engine = match TokioBackend::new(TokioConfig::default())
+        .and_then(|backend| Engine::new(runtime.clone(), backend))
+    {
+        Ok(engine) => {
             bootstrap(
                 &mut orch_datastream,
                 None,
-                "tokio_runtime",
+                "engine",
                 "ready",
-                json!({"runtime":"tokio"}),
+                json!({"backend":"tokio","owns":"core+substrate"}),
             );
-            runtime
+            engine
         }
         Err(error) => {
             bootstrap(
                 &mut orch_datastream,
                 None,
-                "tokio_runtime",
+                "engine",
                 "failed",
                 json!({"error":error.to_string()}),
             );
-            return Err(format!("tokio runtime: {error}"));
+            return Err(format!("create engine: {error}"));
         }
     };
-    let mut driver = match IrohDriver::with_handle(
-        tokio.handle().clone(),
+    let mut driver = match IrohDriver::with_engine(
+        engine.handle(),
         IrohDriverConfig {
             secret_key: None,
             relay_mode: config.relay.mode.clone(),
@@ -284,16 +301,12 @@ where
             "connectivity_preflight":"ready",
         }),
     );
-    let actors_channel = orch_datastream.channel_by_name("runtime.actors");
-    let orch_stats_hook = orch_datastream.producer.stats_hook_on(actors_channel);
-    let stack = DistributionRuntimeStack::new_with_codecs(
+    let stack = DistributionRuntimeStack::new_from_runtime(
+        runtime,
+        codec,
+        transport_router,
         driver.node_id(),
         DistributedNodeConfig::default(),
-        |registry| {
-            register_myelin_actor_codecs(registry);
-            datastream::wire::register_datastream_codec(registry);
-        },
-        Some(orch_stats_hook),
     );
     bootstrap(
         &mut orch_datastream,
@@ -317,12 +330,15 @@ where
         stack.relay_mirror.clone(),
         stack.route_view.clone(),
     );
+    // Engine owns protocol tick injection and core progression; the application
+    // loop only drains integration-owned queues (ENGINE_COMPLETION.md §11).
+    stack.spawn_protocol_ticker(&engine.handle(), PUMP_INTERVAL);
     bootstrap(
         &mut orch_datastream,
         None,
         "actor_bridge",
         "ready",
-        json!({"transport":"iroh","routes":"attached"}),
+        json!({"transport":"iroh","routes":"attached","protocol_ticker":"engine-hosted"}),
     );
 
     let (frame_tx, frame_rx) = mpsc::channel::<CollectedDatastreamFrame>();
@@ -5427,14 +5443,16 @@ fn emit_swim_probe_events(
     }
 }
 
+/// Drain iroh ingress/egress queues and datastream connections. Core
+/// progression and protocol tick injection are owned by the engine (see
+/// `spawn_protocol_ticker`); this only drains integration-owned queues
+/// (ENGINE_COMPLETION.md §11).
 fn pump(
     driver: &mut IrohDriver,
     stack: &DistributionRuntimeStack,
     frame_tx: &mpsc::Sender<CollectedDatastreamFrame>,
 ) {
-    stack.tick_protocol_actors(Instant::now());
     driver.pump_inbound_to_actors();
-    stack.pump_runtime_once();
     driver.drain_outbox(&stack.outbox);
     drain_datastream_connections(driver, frame_tx);
 }

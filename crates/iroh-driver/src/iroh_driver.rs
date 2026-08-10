@@ -4,12 +4,12 @@
 //! Uses iroh's QUIC-based peer-to-peer transport with built-in TLS, NAT
 //! hole-punching, and relay server fallback.
 //!
-//! Runtime ownership is intentionally explicit in new call sites: prefer
-//! [`IrohDriver::with_handle`] so the caller supplies the Tokio engine used for
-//! iroh accepts, dials, stream I/O, retries, and shutdown. The legacy
-//! [`IrohDriver::new`] convenience still performs ambient-runtime detection and
-//! silently builds an owned multi-threaded Tokio runtime when no ambient handle
-//! exists; see the crate README before using it.
+//! The driver runs on a caller-supplied swactor [`EngineHandle`] — the single
+//! engine that owns the node's Tokio substrate. All accepts, reads, dials,
+//! writes, retries, and teardown are scheduled through that handle; the driver
+//! stores no raw Tokio handle and performs no ambient-runtime detection
+//! (ENGINE_SPEC.md §10, ENGINE_COMPLETION.md §10.1). Construct with
+//! [`IrohDriver::with_engine`].
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey};
-use tokio::runtime::Handle;
+use swactor_engine::{Capabilities, EngineHandle};
 
 use distribution::crypto::{Keypair, KeypairExt};
 use distribution::messages::*;
@@ -219,7 +219,7 @@ pub struct JoinStatus {
 /// subscription/catalog semantics in the datastream crate.
 #[derive(Clone)]
 pub struct DatastreamPublishHandle {
-    rt: Handle,
+    engine: EngineHandle,
     endpoint: Endpoint,
 }
 
@@ -231,8 +231,8 @@ impl DatastreamPublishHandle {
         subscription: datastream::DatastreamSubscription,
         idle_sleep: Duration,
     ) {
-        let _ = spawn_subscription_writer(
-            &self.rt,
+        spawn_subscription_writer(
+            &self.engine,
             self.endpoint.clone(),
             peer,
             header,
@@ -245,20 +245,25 @@ impl DatastreamPublishHandle {
 /// iroh P2P network transport bridge.
 ///
 /// Bridges the actorized distribution protocol (running on a swactor runtime)
-/// to iroh's async QUIC transport. Runs on a caller-supplied Tokio [`Handle`]
-/// in explicit call sites. [`Self::pump_inbound_to_actors`] and
-/// [`Self::drain_outbox`] are pure-synchronous (they drain in-memory queues
-/// filled by background accept/dial/reader/send tasks), so the node's async
-/// driver loop can call them on a tokio worker. The constructor and the
-/// synchronous [`Self::shutdown`] still `block_on` and must run on a non-async
-/// thread; the async loop uses [`Self::close`] for teardown.
+/// to iroh's async QUIC transport. Runs on a caller-supplied swactor
+/// [`EngineHandle`] — the single engine that owns the node's Tokio substrate.
+/// [`Self::pump_inbound_to_actors`] and [`Self::drain_outbox`] are
+/// pure-synchronous (they drain in-memory queues filled by background
+/// accept/dial/reader/send tasks scheduled through the engine handle), so the
+/// node's driver loop can call them from any thread. Endpoint construction and
+/// [`Self::shutdown`] are hosted as engine tasks, never requiring the caller to
+/// enter or possess the raw substrate runtime; the async loop uses
+/// [`Self::close`] for teardown.
 pub struct IrohDriver {
     /// This node's signing identity (reconstructed from the iroh endpoint
     /// secret). Signs `DirectoryEntry` claims for locally-spawned actors
     /// ([`Self::register_actor`]) and is the source of [`Self::node_id`].
     keypair: Keypair,
     endpoint: Endpoint,
-    rt: Handle,
+    /// The swactor engine that owns the node's Tokio substrate. All background
+    /// iroh work is scheduled through this handle; it never exposes the raw
+    /// Tokio runtime (ENGINE_SPEC.md §10, ENGINE_COMPLETION.md §10.1).
+    engine: EngineHandle,
     connections: HashMap<NodeId, CachedConnection>,
     next_connection_generation: u64,
     peer_auth: Option<Arc<Mutex<PeerAllowList>>>,
@@ -300,12 +305,6 @@ pub struct IrohDriver {
     /// frames drained from the shared outbox ([`Self::drain_outbox`]). Installed
     /// in production; `None` only in harnesses that route frames by hand.
     actor_bridge: Option<ActorBridge>,
-    /// A tokio runtime owned by this driver, present only when the legacy
-    /// [`Self::new`] convenience was called outside any tokio context and
-    /// silently created one. Explicit construction via [`Self::with_handle`]
-    /// always leaves this `None`.
-    /// Declared last so it is dropped after the endpoint/connections on teardown.
-    _owned_rt: Option<tokio::runtime::Runtime>,
 }
 
 /// State the driver needs to shuttle frames between iroh and the swactor runtime
@@ -332,58 +331,45 @@ struct ActorBridge {
 }
 
 impl IrohDriver {
-    /// Legacy convenience constructor that adapts to the caller's tokio context.
+    /// Create a new iroh driver running on a caller-supplied swactor engine.
     ///
-    /// - **Inside a tokio runtime**: shares that ambient runtime.
-    /// - **Outside any tokio runtime**: silently creates and owns a multi-threaded
-    ///   runtime.
+    /// The driver schedules all background work — accept loop, reads, dials,
+    /// writes, retries — through `engine` and validates that it provides the
+    /// task and native I/O capabilities before any endpoint or background work
+    /// is created (ENGINE_COMPLETION.md §10.3).
     ///
-    /// Prefer [`Self::with_handle`] in new code so Tokio engine ownership is
-    /// explicit. Either way the synchronous facade (`recv`/`tick`/`snapshot`/
-    /// `shutdown`) must be driven from a non-async thread; methods that
-    /// `block_on` will panic if called from inside the runtime they use.
-    pub fn new(config: IrohDriverConfig) -> Result<Self, Box<dyn std::error::Error>> {
-        match Handle::try_current() {
-            Ok(handle) => Self::build(handle, None, config),
-            Err(_) => {
-                let owned = tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()?;
-                let handle = owned.handle().clone();
-                Self::build(handle, Some(owned), config)
-            }
-        }
-    }
-
-    /// Create a new iroh driver bound to an explicit tokio runtime handle.
-    ///
-    /// The driver runs entirely on `rt` (a runtime it does **not** own — the
-    /// caller keeps it alive): the background accept loop and dials are
-    /// `rt.spawn`ed, and the synchronous facade (`recv`/`tick`/`snapshot`/
-    /// `shutdown`) bridges to async via `rt.block_on`. **Those methods must
-    /// therefore be driven from a non-async thread** (a dedicated pump thread),
-    /// never from inside an async task running on `rt`, or `block_on` will panic.
-    pub fn with_handle(
-        rt: Handle,
+    /// Endpoint construction runs as an engine-hosted task; this constructor
+    /// blocks on a synchronous channel until the endpoint is bound (or fails),
+    /// so callers need not enter or possess the raw substrate runtime
+    /// (ENGINE_COMPLETION.md §10.1).
+    pub fn with_engine(
+        engine: EngineHandle,
         config: IrohDriverConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::build(rt, None, config)
+        Self::build(engine, config)
     }
 
     /// Shared constructor body.
-    ///
-    /// `owned` carries a runtime the driver must keep alive (when [`Self::new`]
-    /// created one because there was no ambient runtime), or `None` when running
-    /// on a shared handle.
     ///
     /// `relay_mode` is passed directly to the endpoint. Custom relays remain
     /// supported as endpoint configuration; this driver no longer starts relay
     /// servers itself.
     fn build(
-        rt: Handle,
-        owned: Option<tokio::runtime::Runtime>,
+        engine: EngineHandle,
         config: IrohDriverConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Validate engine capabilities before allocating any resources. The
+        // driver needs task scheduling (spawn), the native I/O reactor (QUIC),
+        // and timers (retry/backoff/timeout inside engine-hosted work). An
+        // engine that cannot provide these is rejected before the endpoint
+        // binds or background work starts (ENGINE_COMPLETION.md §6.2/§10.3).
+        engine.require(Capabilities {
+            tasks: true,
+            timers: true,
+            io: true,
+            ..Capabilities::TASKS_ONLY
+        })?;
+
         let effective_relay_mode = config.relay_mode;
         let configured_relay_url = match &effective_relay_mode {
             RelayMode::Custom(relay_map) => relay_map.urls::<Vec<_>>().into_iter().next(),
@@ -391,18 +377,19 @@ impl IrohDriver {
         };
         let custom_relay = matches!(&effective_relay_mode, RelayMode::Custom(_));
 
-        // A custom relay is operator-controlled (typically `iroh-driver-relay`
-        // on a VPS, serving QUIC Address Discovery with a self-signed cert).
-        // We trust its cert below so QAD's TLS handshake succeeds — without
-        // that, address discovery fails and every connection stays
-        // `conn_type=Relay`, which defeats hole-punching and makes a NAT'd peer
-        // (e.g. a locally-run orchestrator) reachable only over the relay.
-        let endpoint = rt.block_on(async {
-            let mut alpns = vec![ALPN.to_vec()];
-            alpns.extend(config.additional_alpns.iter().cloned());
+        // Bind the endpoint inside an engine-hosted task. The result is
+        // delivered through a synchronous channel so this constructor blocks
+        // only on a std recv — never on a tokio block_on and never requiring
+        // the caller to enter the raw substrate runtime.
+        let additional_alpns = config.additional_alpns;
+        let secret_key = config.secret_key;
+        let (endpoint_tx, endpoint_rx) = std::sync::mpsc::channel::<Result<Endpoint, String>>();
+        engine.spawn(async move {
+            let mut all_alpns = vec![ALPN.to_vec()];
+            all_alpns.extend(additional_alpns);
             let mut builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
                 .relay_mode(effective_relay_mode)
-                .alpns(alpns);
+                .alpns(all_alpns);
 
             // Only relax relay-cert verification for a custom relay; Default /
             // Staging relays keep full WebPKI verification.
@@ -410,12 +397,19 @@ impl IrohDriver {
                 builder = builder.ca_roots_config(iroh::tls::CaRootsConfig::insecure_skip_verify());
             }
 
-            if let Some(key) = config.secret_key {
+            if let Some(key) = secret_key {
                 builder = builder.secret_key(key);
             }
 
-            builder.bind().await
-        })?;
+            let result = builder.bind().await;
+            let _ = endpoint_tx.send(result.map_err(|e| e.to_string()));
+        });
+        let endpoint = endpoint_rx
+            .recv()
+            .map_err(|e| -> Box<dyn std::error::Error> {
+                format!("engine endpoint-bind task dropped: {e}").into()
+            })?
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         let relay_url = endpoint
             .addr()
             .relay_urls()
@@ -443,7 +437,7 @@ impl IrohDriver {
             let peer_auth = config.peer_auth.clone();
             let swim_buf = Arc::clone(&accepted_conns);
             let other_buf = Arc::clone(&other_accepted_conns);
-            rt.spawn(async move {
+            engine.spawn(async move {
                 loop {
                     match ep.accept().await {
                         Some(incoming) => match incoming.await {
@@ -478,7 +472,7 @@ impl IrohDriver {
         Ok(Self {
             keypair,
             endpoint,
-            rt,
+            engine,
             connections: HashMap::new(),
             next_connection_generation: 1,
             peer_auth: config.peer_auth,
@@ -495,20 +489,9 @@ impl IrohDriver {
             join_statuses: Arc::new(Mutex::new(HashMap::new())),
             relay_url,
             actor_bridge: None,
-            _owned_rt: owned,
         })
     }
 
-    /// Get a handle to the tokio runtime this driver runs on (the outer,
-    /// ambient runtime — the driver does not own it).
-    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
-        self.rt.clone()
-    }
-
-    /// Backward-compatible alias for [`Self::runtime_handle`].
-    pub fn tokio_handle(&self) -> tokio::runtime::Handle {
-        self.runtime_handle()
-    }
 
     /// Clone the iroh endpoint for creating outbound connections.
     pub fn endpoint(&self) -> Endpoint {
@@ -551,7 +534,7 @@ impl IrohDriver {
     pub fn pump_datastream_ingress(&mut self) {
         for (_node, conn) in self.drain_accepted_for_alpn(DATASTREAM_ALPN) {
             let reads = Arc::clone(&self.datastream_reads);
-            self.rt.spawn(async move {
+            self.engine.spawn(async move {
                 while let Ok(recv) = conn.accept_uni().await {
                     match read_events_from_stream(recv).await {
                         Ok(read) => reads.lock().push(read),
@@ -575,8 +558,8 @@ impl IrohDriver {
         subscription: datastream::DatastreamSubscription,
         idle_sleep: Duration,
     ) {
-        let _ = spawn_subscription_writer(
-            &self.rt,
+        spawn_subscription_writer(
+            &self.engine,
             self.endpoint.clone(),
             peer,
             header,
@@ -588,7 +571,7 @@ impl IrohDriver {
     /// Return a cloneable logical datastream transport handle for publisher actors.
     pub fn datastream_publish_handle(&self) -> DatastreamPublishHandle {
         DatastreamPublishHandle {
-            rt: self.rt.clone(),
+            engine: self.engine.clone(),
             endpoint: self.endpoint.clone(),
         }
     }
@@ -599,7 +582,7 @@ impl IrohDriver {
             let stream_group = self.next_edge_stream_group;
             self.next_edge_stream_group = self.next_edge_stream_group.saturating_add(1).max(1);
             spawn_edge_recv_pump(
-                self.rt.clone(),
+                self.engine.clone(),
                 conn,
                 node,
                 Arc::clone(&self.edge_events),
@@ -619,7 +602,7 @@ impl IrohDriver {
         peer: EndpointAddr,
         edge_id: u64,
     ) -> Result<EdgeSendHandle, String> {
-        spawn_edge_sender_task(self.rt.clone(), self.endpoint.clone(), peer, edge_id)
+        spawn_edge_sender_task(self.engine.clone(), self.endpoint.clone(), peer, edge_id)
     }
 
     /// The node's identity.
@@ -829,7 +812,7 @@ impl IrohDriver {
         let direct_addr_count = seed_addr.ip_addrs().count();
         let has_direct = direct_addr_count > 0;
 
-        self.rt.spawn(async move {
+        self.engine.spawn(async move {
             let mut delay = Duration::from_secs(2);
             let max_delay = Duration::from_secs(30);
             let max_attempts: u32 = 5;
@@ -966,7 +949,7 @@ impl IrohDriver {
     fn spawn_reader(&self, node_id: NodeId, generation: u64, conn: Connection) {
         let incoming = Arc::clone(&self.incoming);
         let evict = Arc::clone(&self.evict);
-        self.rt.spawn(async move {
+        self.engine.spawn(async move {
             loop {
                 match conn.accept_uni().await {
                     Ok(mut recv) => match read_message(&mut recv).await {
@@ -1136,7 +1119,7 @@ impl IrohDriver {
         } else {
             None
         };
-        self.rt.spawn(async move {
+        self.engine.spawn(async move {
             let result: Result<(), Box<dyn std::error::Error>> = async {
                 let mut send = conn.open_uni().await?;
                 write_message(&mut send, dest, type_tag.as_bytes(), &payload).await?;
@@ -1230,7 +1213,7 @@ impl IrohDriver {
         let endpoint = self.endpoint.clone();
         let pending = Arc::clone(&self.pending_joins);
         let dialing = Arc::clone(&self.dialing);
-        self.rt.spawn(async move {
+        self.engine.spawn(async move {
             const ATTEMPTS: u32 = 3;
             let per_attempt_timeout = Duration::from_secs(10);
             for attempt in 1..=ATTEMPTS {
@@ -1283,12 +1266,19 @@ impl IrohDriver {
     }
 
     /// Shut down the driver by closing the iroh endpoint.
-    /// (the test harness / standalone binaries). The node's async driver loop
-    /// uses [`Self::close`] instead.
+    ///
+    /// The close runs as an engine-hosted task; this method blocks on a
+    /// synchronous channel until it completes, so it can be called from any
+    /// non-async thread without entering or possessing the raw substrate
+    /// runtime. The node's driver loop uses [`Self::close`] instead.
     pub fn shutdown(&mut self) {
-        self.rt.block_on(async {
-            self.endpoint.close().await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let endpoint = self.endpoint.clone();
+        self.engine.spawn(async move {
+            endpoint.close().await;
+            let _ = tx.send(());
         });
+        let _ = rx.recv();
     }
 }
 
