@@ -418,6 +418,16 @@ impl CapabilityVisitor<'_, '_> {
             return;
         }
 
+        // Git provenance is collected by Cargo's host-side build script, never
+        // by the Switchboard runtime or its actors.
+        if self.package == "switchboard"
+            && self.tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str() == "build_script_build"
+            && self.caller == "git"
+            && normalized_path == "std::process::Command::output"
+        {
+            return;
+        }
+
         let backend_scheduling = is_backend_scheduling(self.tcx, def_id);
         let python_runtime_scheduling = is_python_runtime_scheduling(self.tcx, def_id);
         let Some(capability) = CAPABILITIES

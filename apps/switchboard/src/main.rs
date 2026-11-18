@@ -79,6 +79,9 @@ use bootstrap::Bootstrap;
 use lifecycle::{Effect, Lifecycle, NodeIn, PeerObservation};
 
 #[cfg(not(test))]
+mod build_info;
+
+#[cfg(not(test))]
 const HELP: &str = "Switchboard — a standalone swactor node\n\
 Usage: switchboard [identity] [OPTIONS]\n\
        switchboard connect <computer>\n\
@@ -92,6 +95,7 @@ Usage: switchboard [identity] [OPTIONS]\n\
   --peer NODE_ID           Trust and automatically join an additional peer (repeatable)\n\
   --dashboard-port PORT    Override dashboard.bind port (0 chooses a free port)\n\
   --shell PATH             Remote shell executable (default: PowerShell on Windows, $SHELL on Unix)\n\
+  -V, --version            Print the Git source revision and exit\n\
   -h, --help               Show this help\n\n\
 Clients pin the operator identity from bootstrap.json. The operator accepts public enrollment.\n\
 Only the holder of the pinned operator private key is the operator; joining grants no operator authority.\n\
@@ -302,6 +306,11 @@ async fn stop_signal() -> Result<()> {
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
+    if matches!(first.as_deref(), Some("--version" | "-V")) {
+        ensure!(args.next().is_none(), "usage: switchboard --version");
+        println!("{}", build_info::VERSION);
+        return Ok(());
+    }
     if matches!(first.as_deref(), Some("connect" | "forget-name")) {
         let forget_name = first.as_deref() == Some("forget-name");
         let usage = if forget_name { "usage: switchboard forget-name <computer>" }
@@ -408,6 +417,7 @@ fn main() -> Result<()> {
                 address = dashboard.wait_until_ready() => address?,
                 _ = &mut server => bail!("dashboard stopped during startup"),
             };
+            println!("Version: {}", build_info::VERSION);
             println!("Node: {}\nRole: {}\nOperator: {operator}\nDashboard: http://{address}/", driver.listen_addr(), if is_operator { "operator (public enrollment)" } else { "member" });
             tokio::select! {
                 result = stop_signal() => result,
