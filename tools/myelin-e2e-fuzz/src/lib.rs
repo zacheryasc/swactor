@@ -1,12 +1,13 @@
-//! Protocol oracles, campaign planning, and local integration infrastructure.
+//! Rust protocol qualification and separate Python binding conformance.
 //! Cases and observations describe language-independent protocol behavior;
-//! passing local tests does not qualify a deployed multi-node campaign.
+//! fixture ownership and execution are shared, binding-specific checks are not.
 
 pub mod binding_cases;
 pub mod binding_conformance;
 mod budget;
 mod campaign;
 mod codegen;
+mod conformance_runner;
 mod corpus;
 mod coverage;
 pub mod diagnosis;
@@ -20,6 +21,7 @@ mod oracle;
 mod raw_fleet;
 mod remote;
 mod resources;
+mod runner;
 mod shrink;
 
 pub use budget::{
@@ -34,6 +36,7 @@ pub use campaign::{
     WORKLOAD_DEADLINE_SECS, execute_case_waves, plan_execution_waves, wave_independent,
 };
 pub use codegen::{render_case_python, render_conformance_python, render_python};
+pub use conformance_runner::{BindingConformanceSummary, execute_python_conformance};
 pub use corpus::{
     failure_corpus, ordered_pair_corpus, random_short_dags, random_short_dags_budgeted,
     stable_corpus,
@@ -75,6 +78,9 @@ pub use resources::{
     private_fixture_dir, require_prepared_artifacts, resolve_myelin_binaries,
     runtime_image_identity, runtime_image_transfer_bytes, stage_deployment_payload,
     stage_python_conformance_payload,
+};
+pub use runner::{
+    CampaignLaunch, CampaignProviderConfig, CampaignRunSummary, execute_campaign_plan,
 };
 pub use shrink::{shrink_failure, try_shrink_failure, try_shrink_failure_budgeted};
 

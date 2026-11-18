@@ -1,7 +1,7 @@
 # Iroh Driver Fixed Specification
 
 Id: 5
-Last modified: 74ba89c0cedae04b05a4b8b4af9a3856adfd5875
+Last modified: efdf2ea4bd9330831e814057ef2ccc7135d07d4c
 Last reviewed:
 > Any edit to this spec must update `Last modified` above to the current `git HEAD` commit.
 
@@ -48,7 +48,7 @@ The driver accepts input through construction configuration, explicit method cal
 
 ### 2.1 Construction and Configuration Inputs
 
-Construction input is `IrohDriverConfig` plus a swactor engine handle (see §2.1).
+Construction input is `IrohDriverConfig` plus explicit `TaskSpawner` and `EngineHandle` capabilities from the same swactor engine.
 
 `IrohDriverConfig` contains:
 
@@ -72,15 +72,20 @@ IrohDriverConfig {
 
 `additional_alpns` registers internal wire ALPNs on the iroh endpoint. Non-actor connections negotiated on those wire protocols are handled by registered protocol adapters rather than returned directly to callers.
 
-The target driver is constructed with a swactor engine handle — the single
-engine that owns the process's Tokio substrate:
+The driver is constructed with capabilities from the single engine owning the
+process's Tokio substrate:
 
 ```text
-IrohDriver::with_engine(engine_handle, config)
+IrohDriver::with_engine(tasks, engine_handle, config)
 ```
 
 The driver validates engine capabilities (tasks, timers, io) before binding the
 endpoint. It must not create, discover, or store a raw Tokio runtime handle.
+
+Only a binary entrypoint or actual test composition root obtains `tasks` with
+`Engine::task_spawner()`. Helpers and adapters receive it explicitly. The driver
+retains task authority for I/O owners; its engine handle provides clocks, timers,
+and blocking work, not general scheduling.
 
 ### 2.2 Actor Egress Channel Input
 
@@ -685,22 +690,22 @@ Membership convergence is not completed by `join` alone. SWIM and the distributi
 
 ### 6.4 Engine-Hosted Progression
 
-Actor progression, protocol ticks, and all driver adapter work — inbound actor frames, actor egress, protocol adapter ingress/status, and ring-backed protocol pumps — are owned by a single swactor engine. The application installs the engine-hosted adapter pump via `IrohDriver::install_actor_bridge_pump` and does not pump any queue itself.
+Actor progression, protocol ticks, and all driver adapter work are owned by a single swactor engine. The application installs the wake-driven adapter with `IrohDriver::install_actor_bridge()`; it supplies no polling interval and does not pump adapter queues itself.
 
-The engine-hosted pump cycle advances the following per interval:
+After an initial reconciliation, each adapter cycle is triggered by enqueued work:
 
 ```text
-send protocol actor ticks
+fold completed joins, accepts, and generation-aware evictions
 drain inbound iroh actor frames into Swactor
 actor work progresses through the engine-owned worker drivers
 drain actor egress channel to iroh
-drain protocol adapter ingress/status queues
-wake or drain ring-backed protocol pumps as needed
+claim accepted telemetry and edge ingress connections
+notify consumers when telemetry reads or edge events arrive
 ```
 
 Protocol adapter drains carry messages, logical stream status, readiness, and faults. Payload bytes for ring-backed protocols move through rings and ring wakeups, not through actor-drained byte messages.
 
-The engine owns the loop, timing, and protocol actor tick injection; the application only configures components, consumes reports, and owns domain queues (ENGINE_SPEC.md §5).
+The adapter waits on durable queue notifications and shutdown cancellation, with no periodic idle work. Protocol actor tick injection, when configured separately, remains engine-owned; the application consumes reports and owns domain queues (ENGINE_SPEC.md §5).
 
 ### 6.5 Telemetry Connection Handling
 
@@ -720,7 +725,7 @@ IrohDriver::close().await
 
 `close` closes the iroh endpoint.
 
-After endpoint close, the accept loop exits. Existing background tasks observe connection or stream errors and end according to iroh behavior.
+Shutdown signals cancellation before closing the endpoint. The accept loop, actor and telemetry readers, edge receive tasks, ordered writers, and adapter exit even if their network or queue waits were idle.
 
 The target driver does not create a private Tokio runtime and does not expose synchronous shutdown as part of the orchestration contract.
 
@@ -798,9 +803,30 @@ The driver reuses cached open connections.
 
 Closed cached connections are removed before reuse.
 
+Every completed incoming or outgoing handshake, on every registered ALPN, installs
+an engine-owned receive-liveness observer. It samples authenticated QUIC receive-frame
+counters every five seconds and closes the connection after thirty seconds without
+observed progress (at most thirty-five seconds after the last received frame, subject
+to engine scheduling). Locally transmitted probes and replacement-path attempts do
+not renew this deadline. QUIC keepalive replies count; application output is not
+required, so quiet commands and backpressured streams remain valid.
+
+The observer holds only a weak connection between samples, exits on closure, and
+does not change close-on-drop ownership or replay application work. This independent
+bound is required because noq 1.4 can renew its connection idle timer on the first
+send over each replacement path even when the remote peer no longer exists.
+
 Send failures enqueue generation-specific eviction. Only the current matching generation may be evicted.
 
-After current-generation eviction, the driver attempts background redial when the peer public key is available.
+After current-generation eviction, only a pending or new outbound frame justifies background redial. A disconnect alone does not schedule a reconnect.
+
+The authoritative connection cache assigns a strictly increasing local generation when it installs an accepted or dialed connection. Every transport-membership observation carries that generation before actor enqueue: `TransportConnected { peer, local, generation }` and `TransportDisconnected { peer, generation }`. Authenticated cluster traffic admits first connections; an admitted peer's preferred replacement immediately publishes its newer generation. Actor-only connections are not admitted.
+
+Event-mode membership compares `(generation, state priority)`, with `Dead > Alive` within one generation. It retains terminal observations even when a close arrives before the corresponding open. Emitted `MembershipChanged.incarnation` and `ObservedMembershipTransition.incarnation` preserve the source generation; they are not assigned from actor arrival order. Duplicate, stale open, and old-carrier close observations have no state effect.
+
+An authenticated explicit-leave roster is converted at ingress to a terminal observation for its carrier generation and closes that carrier. An old-carrier frame or eviction cannot remove a replacement. Raw rosters without a local carrier generation cannot remove event-mode membership.
+
+Swactor actor messages are unordered, including messages between serialized actors and notifications to subscribers. Switchboard's membership fanout and event-mode registry, metadata, and directory consumers independently reject stale or duplicate `(generation, state)` updates. Wire-stream ordering is not an actor-ordering guarantee. Classic timed SWIM retains its peer-authored incarnation and explicit re-admission semantics; it does not use this permanent transport-generation fence.
 
 ### 7.7 Telemetry Ordering and Limits
 
@@ -874,7 +900,7 @@ The driver is only one part of a running distributed actor node. Several compone
 
 ### 8.1 Engine Substrate
 
-The driver requires a swactor engine handle with task, timer, and I/O capability for:
+The driver requires an explicit `TaskSpawner` plus an `EngineHandle` from an engine supporting tasks, timers, and I/O for:
 
 - endpoint bind;
 - endpoint accept;
@@ -884,9 +910,28 @@ The driver requires a swactor engine handle with task, timer, and I/O capability
 - retry timers;
 - async close.
 
-Production code passes this substrate explicitly with `with_engine`.
+Production code passes both capabilities explicitly with `with_engine`.
 
 The driver must not create, discover, or store a raw Tokio runtime. The caller keeps the owning swactor engine alive for at least as long as the driver is alive.
+
+Normal actors never own `IrohDriver` or `TaskSpawner`, including through nested
+fields or erased trait objects. `PeerConnector`, `EdgeConnector`,
+`ConnectionObserver`, `TelemetryPublishHandle`, and `IrohStreamTransport` are
+typed command/observation ports; their external engine-hosted owners retain the
+task capability. Requests carry domain operations, never arbitrary futures or
+task authority. Driver shutdown stops accepting new port requests.
+
+`IrohEdgePort` implements the data-plane `EdgeTransport` interface without
+retaining the driver. Writer setup is queued, not awaited by the actor; bytes
+queue behind setup, and setup/write failures emit `WireEvent::StreamFault`.
+`EdgeConnector::connect` retains its bounded handshake wait for blocking
+file-transfer work. `IrohStreamResourceProbe` and the telemetry read queue expose
+observations without task-creation authority.
+
+Standalone telemetry spawning functions receive `&TaskSpawner` before their
+`&EngineHandle` timer argument; the connection reader only receives
+`&TaskSpawner`. Blob receiver pump installation follows the same explicit
+task-then-timer parameter convention.
 
 ### 8.2 Iroh Endpoint
 
@@ -911,7 +956,7 @@ Actor execution is driven by the swactor engine that consumed `RuntimeParts`; th
 The distribution protocol actors are required for cluster behavior:
 
 ```text
-SwimActor
+SwimActor (classic timed SWIM) or TransportMembershipActor (connection events)
 RegistryActor
 MetadataActor
 DirectoryActor
@@ -919,7 +964,7 @@ DirectoryActor
 
 The driver transports their messages but does not implement their state machines.
 
-The caller must create these actors, route their message type tags, install the engine-hosted protocol tick pump, and subscribe/fan out membership changes as required by the distribution stack.
+The caller must create these actors, route their message type tags, and subscribe/fan out membership changes as required by the distribution stack. Classic SWIM requires its engine-hosted protocol tick pump. TransportMembershipActor instead requires generation-stamped transport observations and event-mode consumers; it has no failure-detector clock.
 
 ### 8.5 Codec Registry, Transport Router, and Actor Egress Channel
 

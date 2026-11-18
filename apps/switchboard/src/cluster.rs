@@ -7,7 +7,7 @@ use distribution::messages::actor_codec_registry;
 use distribution::node::DistributedNodeConfig;
 use distribution::node_metadata_actor::{MetadataActor, MetadataIn};
 use distribution::registry_actor::{RegistryActor, RegistryIn};
-use distribution::swim::actor::MembershipChanged;
+use distribution::swim::actor::{MembershipChanged, MembershipVersions};
 use distribution::transport_bridge::{
     Outbox, OutboxPeerDirectory, OutboxRouteBinder, RelayMirror, RouteView, RouteViewTransport,
 };
@@ -65,6 +65,7 @@ pub fn install(
         metadata,
         directory,
         membership: membership_tx,
+        versions: MembershipVersions::default(),
     })?;
     let swim = runtime.spawn(TransportMembershipActor::new(node_id, peers, observer))?;
     let mut routes = HashMap::new();
@@ -106,6 +107,7 @@ struct MembershipFanout {
     metadata: ActorAddress,
     directory: ActorAddress,
     membership: watch::Sender<HashMap<NodeId, MemberState>>,
+    versions: MembershipVersions,
 }
 
 impl ActorInterface for MembershipFanout {
@@ -113,14 +115,17 @@ impl ActorInterface for MembershipFanout {
     type Response = ();
 
     fn handle(&mut self, ctx: &Ctx<'_>, transition: Self::Incoming) {
-        self.membership.send_modify(|members| {
-            members.insert(transition.peer, transition.to);
-        });
         let change = MembershipChanged {
             node_id: transition.peer,
             state: transition.to,
             incarnation: transition.incarnation,
         };
+        if !self.versions.accept(&change) {
+            return;
+        }
+        self.membership.send_modify(|members| {
+            members.insert(transition.peer, transition.to);
+        });
         let _ = ctx.send(self.registry, RegistryIn::Membership(change.clone()));
         let _ = ctx.send(self.metadata, MetadataIn::Membership(change.clone()));
         let _ = ctx.send(self.directory, DirectoryIn::Membership(change));

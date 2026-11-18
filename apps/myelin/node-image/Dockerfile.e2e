@@ -1,7 +1,23 @@
-ARG BASE_IMAGE=myelin-node:latest
-FROM ${BASE_IMAGE}
+# Native protocol qualification; no Python binding or wheel build.
+ARG BASE_IMAGE=myelin-node-base:cuda12.6
+FROM ${BASE_IMAGE} AS launcher-builder
+ARG RUST_TOOLCHAIN=nightly-2026-02-07
+ENV PATH=/root/.cargo/bin:${PATH}
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential curl pkg-config && \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+        sh -s -- -y --profile minimal --default-toolchain none && \
+    rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rustc-dev && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace
+COPY . .
+RUN --mount=type=cache,id=myelin-native-cargo-registry,target=/root/.cargo/registry \
+    --mount=type=cache,id=myelin-native-target,target=/workspace/target \
+    cargo build --release -p myelin --bin myelin-worker && \
+    cargo build --release -p myelin-e2e-fuzz --bin myelin-e2e-native && \
+    install -Dm0755 target/release/myelin-worker /out/myelin-worker && \
+    install -Dm0755 target/release/myelin-e2e-native /out/myelin-e2e-native
 
-# Test-only source injector used by the generated E2E corpus. Production UI
-# submissions materialize their selected file through the data namespace.
-COPY apps/myelin/node-image/e2e_python_launcher.py /usr/local/bin/myelin-e2e-python
-RUN chmod +x /usr/local/bin/myelin-e2e-python
+FROM ${BASE_IMAGE}
+COPY --from=launcher-builder /out/myelin-e2e-native /usr/local/bin/myelin-e2e-native
+COPY --from=launcher-builder /out/myelin-worker /usr/local/bin/myelin-node

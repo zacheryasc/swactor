@@ -9,6 +9,8 @@ use myelin_e2e_fuzz::{
 use swactor_engine::{BlockingWorkSender, Engine, TokioBackend, TokioConfig};
 
 const USAGE: &str = "myelin-e2e-fuzz --plan-campaign CONFIG.json [--regressions CASES.json] --artifacts PATH --deadline-secs N\n\
+    myelin-e2e-fuzz --run-campaign LAUNCH.json --artifacts PATH --deadline-secs N\n\
+    myelin-e2e-fuzz --run-python-conformance LAUNCH.json --artifacts PATH --deadline-secs N\n\
     myelin-e2e-fuzz --prepare-artifacts --artifacts PATH --deadline-secs N\n\
     myelin-e2e-fuzz --prepare-python-artifacts --artifacts PATH --deadline-secs N\n\
     myelin-e2e-fuzz --cleanup-only PAID_STATE.json --deadline-secs N [--api-key-env NAME]\n\
@@ -18,6 +20,8 @@ const USAGE: &str = "myelin-e2e-fuzz --plan-campaign CONFIG.json [--regressions 
 
 enum Command {
     PlanCampaign(PathBuf),
+    RunCampaign(PathBuf),
+    RunPythonConformance(PathBuf),
     PrepareArtifacts,
     PreparePythonArtifacts,
     CleanupOnly(PathBuf),
@@ -48,6 +52,10 @@ impl Options {
                     .ok_or_else(|| format!("{argument} requires a value"))
             };
             let selected = match argument.as_str() {
+                "--run-campaign" => Some(Command::RunCampaign(PathBuf::from(next()?))),
+                "--run-python-conformance" => {
+                    Some(Command::RunPythonConformance(PathBuf::from(next()?)))
+                }
                 "--plan-campaign" => Some(Command::PlanCampaign(PathBuf::from(next()?))),
                 "--prepare-artifacts" => Some(Command::PrepareArtifacts),
                 "--prepare-python-artifacts" => Some(Command::PreparePythonArtifacts),
@@ -95,6 +103,8 @@ impl Options {
         if matches!(
             command,
             Command::PlanCampaign(_)
+                | Command::RunCampaign(_)
+                | Command::RunPythonConformance(_)
                 | Command::PrepareArtifacts
                 | Command::PreparePythonArtifacts
                 | Command::CleanupOnly(_)
@@ -146,6 +156,8 @@ fn main() {
 fn run(options: &Options, execution: &HarnessExecution) -> Result<(), String> {
     match &options.command {
         Command::PlanCampaign(path) => plan_campaign(path, options),
+        Command::RunCampaign(path) => run_campaign(execution, path, options),
+        Command::RunPythonConformance(path) => run_campaign(execution, path, options),
         Command::PrepareArtifacts | Command::PreparePythonArtifacts => {
             let workspace = std::env::current_dir()
                 .map_err(|error| format!("read workspace directory: {error}"))?;
@@ -222,6 +234,39 @@ fn plan_campaign(config_path: &Path, options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+fn run_campaign(
+    execution: &HarnessExecution,
+    launch_path: &Path,
+    options: &Options,
+) -> Result<(), String> {
+    let budget = Budget::new(options.deadline);
+    let launch = myelin_e2e_fuzz::CampaignLaunch::read(launch_path)?;
+    let plan = myelin_e2e_fuzz::read_campaign_plan(&launch.plan_path(launch_path), &budget)?;
+    let workspace =
+        std::env::current_dir().map_err(|error| format!("read workspace directory: {error}"))?;
+    let config = launch.harness_config(launch_path, &plan, workspace, options.artifacts.clone())?;
+    let summary = if matches!(options.command, Command::RunPythonConformance(_)) {
+        serde_json::to_value(myelin_e2e_fuzz::execute_python_conformance(
+            &plan,
+            config,
+            &budget,
+            execution.clone(),
+        )?)
+    } else {
+        serde_json::to_value(myelin_e2e_fuzz::execute_campaign_plan(
+            &plan,
+            config,
+            &budget,
+            execution.clone(),
+        )?)
+    }
+    .map_err(|error| format!("encode gate summary: {error}"))?;
+    println!(
+        "{}",
+        serde_json::to_string(&summary).map_err(|error| format!("encode gate summary: {error}"))?
+    );
+    Ok(())
+}
 
 fn cleanup_only(
     blocking_work: &BlockingWorkSender,

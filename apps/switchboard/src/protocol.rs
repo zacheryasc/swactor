@@ -19,6 +19,7 @@ pub enum Frame {
     Error(String),
     StdinClosed,
     Ping,
+    ForgetName { name: String },
 }
 
 pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<Frame>> {
@@ -53,6 +54,10 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<
             Frame::OpenTerminal { target: read_text(reader, len - 4).await?, size }
         }
         12 => { ensure!(len == 4, "invalid terminal resize frame"); Frame::Resize(read_size(reader).await?) }
+        13 => {
+            ensure!((1..=256).contains(&len), "invalid forgotten name");
+            Frame::ForgetName { name: read_text(reader, len).await? }
+        }
         other => bail!("unknown shell frame {other}"),
     };
     Ok(Some(frame))
@@ -95,12 +100,16 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) 
         Frame::Error(error) => { ensure!(error.len() <= 4096, "shell error too long"); (8, error.len()) }
         Frame::StdinClosed => (9, 0),
         Frame::Ping => (10, 0),
+        Frame::ForgetName { name } => {
+            ensure!(!name.is_empty() && name.len() <= 256, "invalid forgotten name");
+            (13, name.len())
+        }
     };
     ensure!(len <= MAX_DATA, "shell frame exceeds {MAX_DATA} bytes");
     let length = (len as u32).to_be_bytes();
     writer.write_all(&[tag, length[0], length[1], length[2], length[3]]).await?;
     match frame {
-        Frame::Open { target } => writer.write_all(target.as_bytes()).await?,
+        Frame::Open { target } | Frame::ForgetName { name: target } => writer.write_all(target.as_bytes()).await?,
         Frame::OpenTerminal { target, size } => {
             writer.write_all(&size.rows.to_be_bytes()).await?;
             writer.write_all(&size.cols.to_be_bytes()).await?;
@@ -135,6 +144,7 @@ mod tests {
             Frame::Error("é".to_owned()), Frame::StdinClosed, Frame::Ping,
             Frame::OpenTerminal { target: "terminal".to_owned(), size: TerminalSize { rows: 24, cols: 80 } },
             Frame::Resize(TerminalSize { rows: 45, cols: 132 }),
+            Frame::ForgetName { name: "old-computer".to_owned() },
         ];
         let send = async {
             for frame in &frames { write_frame(&mut writer, frame).await.unwrap(); }
@@ -152,7 +162,7 @@ mod tests {
     fn malformed_and_truncated_frames_are_rejected() {
         engine_test!({
         let mut cases = vec![
-            vec![13, 0, 0, 0, 0], vec![0, 0, 0, 0, 0],
+            vec![14, 0, 0, 0, 0], vec![0, 0, 0, 0, 0],
             vec![0, 0, 0, 1, 1], vec![2, 0, 0, 1, 1],
             vec![1, 0, 0, 0, 1], vec![3, 0, 0, 0, 1],
             vec![7, 0, 0, 0, 3], vec![8, 0, 0, 16, 1],
@@ -174,5 +184,75 @@ mod tests {
         assert!(write_frame(&mut output, &Frame::Resize(TerminalSize { rows: 0, cols: 80 })).await.is_err());
         assert!(output.is_empty());
         });
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn fragmented_output_keeps_payload_boundaries_and_exit_status(
+            payload in proptest::collection::vec(any::<u8>(), 0..=4096),
+            status in any::<i32>(),
+            capacity in 1usize..65,
+            chunk in 1usize..129,
+        ) {
+            engine_test!({
+                let frames = [Frame::Stdout(payload), Frame::Exit(status)];
+                let mut encoded = Vec::new();
+                for frame in &frames {
+                    write_frame(&mut encoded, frame).await.unwrap();
+                }
+                let (mut send, mut receive) = tokio::io::duplex(capacity);
+                let writer = async {
+                    for part in encoded.chunks(chunk) {
+                        send.write_all(part).await.unwrap();
+                    }
+                    send.shutdown().await.unwrap();
+                };
+                let reader = async {
+                    for expected in frames {
+                        assert_eq!(read_frame(&mut receive).await.unwrap(), Some(expected));
+                    }
+                    assert_eq!(read_frame(&mut receive).await.unwrap(), None);
+                };
+                tokio::join!(writer, reader);
+            });
+        }
+
+        #[test]
+        fn incomplete_payload_never_becomes_successful_output(
+            payload in proptest::collection::vec(any::<u8>(), 0..4096),
+            missing in 1u32..257,
+            tag in 4u8..7,
+        ) {
+            engine_test!({
+                let declared = payload.len() as u32 + missing;
+                let mut encoded = Vec::with_capacity(5 + payload.len());
+                encoded.push(tag);
+                encoded.extend_from_slice(&declared.to_be_bytes());
+                encoded.extend_from_slice(&payload);
+                assert!(read_frame(&mut encoded.as_slice()).await.is_err());
+            });
+        }
+
+        #[test]
+        fn unknown_frame_tags_are_never_interpreted_as_commands(
+            tag in 14u8..=255,
+            payload in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
+            engine_test!({
+                let mut encoded = Vec::with_capacity(5 + payload.len());
+                encoded.push(tag);
+                encoded.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                encoded.extend_from_slice(&payload);
+                assert!(read_frame(&mut encoded.as_slice()).await.is_err());
+            });
+        }
     }
 }

@@ -11,7 +11,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(not(test))]
 use crate::bootstrap::Bootstrap;
 #[cfg(not(test))]
-use crate::cli_terminal::{Event, Terminal};
+use crate::cli_terminal::Terminal;
+use crate::cli_terminal::Event;
 #[cfg(not(test))]
 use crate::local_control;
 use crate::protocol::{Frame, MAX_DATA, read_frame, write_frame};
@@ -52,11 +53,26 @@ pub async fn run(target: String, blocking: &BlockingWorkSender) -> Result<i32> {
         result = send => result,
         result = receive => result,
     };
+    // End remote ownership before a local stdout/stderr flush can block.
+    drop(reader);
+    drop(writer);
+    // Restore the console before any potentially blocked local output flush.
+    drop(terminal);
     output.flush().await?;
     error.flush().await?;
-    // Terminal's guard also restores the console on every error/cancellation path.
-    drop(terminal);
     result
+}
+
+#[cfg(not(test))]
+pub async fn forget_name(name: String) -> Result<()> {
+    let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
+    let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
+    write_frame(&mut stream, &Frame::ForgetName { name }).await?;
+    match read_frame(&mut stream).await? {
+        Some(Frame::Ready) => Ok(()),
+        Some(Frame::Error(error)) => bail!("{error}"),
+        _ => bail!("invalid forget-name response from operator daemon"),
+    }
 }
 
 async fn await_ready(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
@@ -97,21 +113,31 @@ async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 #[cfg(not(test))]
 async fn forward_terminal<W: AsyncWrite + Unpin>(terminal: &mut Terminal, writer: &mut W) -> Result<i32> {
-    while let Some(event) = terminal.next().await? {
-        match event {
-            Event::Resize(size) => write_frame(writer, &Frame::Resize(size)).await?,
-            Event::Input(bytes) => if terminal_bytes(bytes, writer).await? { return Ok(0); },
-        }
-    }
-    // Terminal EOF, unlike pipe EOF, cancels the owned remote session.
-    Ok(0)
+    let completion = terminal.take_completion();
+    forward_terminal_events(terminal.events(), completion, writer).await
 }
 
-async fn terminal_bytes<W: AsyncWrite + Unpin>(mut bytes: Vec<u8>, writer: &mut W) -> Result<bool> {
-    let disconnect = bytes.iter().position(|byte| *byte == 0x1d);
-    if let Some(end) = disconnect { bytes.truncate(end); }
-    if !bytes.is_empty() { write_frame(writer, &Frame::Stdin(bytes)).await?; }
-    Ok(disconnect.is_some())
+async fn forward_terminal_events<W: AsyncWrite + Unpin>(
+    events: &mut tokio::sync::mpsc::Receiver<Event>,
+    completion: tokio::sync::oneshot::Receiver<std::io::Result<()>>,
+    writer: &mut W,
+) -> Result<i32> {
+    let send = async {
+        while let Some(event) = events.recv().await {
+            let frame = match event {
+                Event::Resize(size) => Frame::Resize(size),
+                Event::Input(bytes) => Frame::Stdin(bytes),
+            };
+            write_frame(writer, &frame).await?;
+        }
+        // Completion owns EOF, cancellation, and explicit overload errors.
+        std::future::pending::<Result<i32>>().await
+    };
+    tokio::select! {
+        biased;
+        result = completion => { result.context("terminal input worker disappeared")??; Ok(0) }
+        result = send => result,
+    }
 }
 
 async fn forward_output<R: AsyncRead + Unpin, O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
@@ -194,16 +220,20 @@ mod tests {
     }
 
     #[test]
-    fn terminal_keys_are_bytes_and_only_disconnect_is_local() {
+    fn terminal_disconnect_bypasses_a_backpressured_byte_writer() {
         engine_test!({
-            let mut frames = Vec::new();
-            let keys = b"\x1b[A\x1b[D\x03\r".to_vec();
-            assert!(!terminal_bytes(keys.clone(), &mut frames).await.unwrap());
-            assert!(terminal_bytes(b"last\x1dnot sent".to_vec(), &mut frames).await.unwrap());
-            let mut reader = frames.as_slice();
-            assert_eq!(read_frame(&mut reader).await.unwrap(), Some(Frame::Stdin(keys)));
-            assert_eq!(read_frame(&mut reader).await.unwrap(), Some(Frame::Stdin(b"last".to_vec())));
-            assert_eq!(read_frame(&mut reader).await.unwrap(), None);
+            for failed in [false, true] {
+                let (events, mut input) = tokio::sync::mpsc::channel(1);
+                let (done, completion) = tokio::sync::oneshot::channel();
+                let (mut writer, _reader) = tokio::io::duplex(1);
+                events.send(Event::Input(vec![b'x'; MAX_DATA])).await.unwrap();
+                let pump = forward_terminal_events(&mut input, completion, &mut writer);
+                tokio::pin!(pump);
+                assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(pump.as_mut().poll(cx))).await.is_pending());
+                done.send(if failed { Err(std::io::ErrorKind::WouldBlock.into()) } else { Ok(()) }).unwrap();
+                let result = pump.await;
+                if failed { assert!(result.is_err()); } else { assert_eq!(result.unwrap(), 0); }
+            }
         });
     }
 }

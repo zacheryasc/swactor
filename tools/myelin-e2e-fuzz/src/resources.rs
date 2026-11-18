@@ -1551,6 +1551,15 @@ pub(crate) fn build_workload_image(
     build_backend_image(workspace, image, WorkloadBackend::Native, budget)
 }
 
+/// Build a binding-conformance image on the same native readiness substrate.
+pub fn build_python_conformance_image(
+    workspace: &Path,
+    image: &str,
+    budget: &Budget,
+) -> Result<(), String> {
+    build_backend_image(workspace, image, WorkloadBackend::PythonConformance, budget)
+}
+
 fn build_backend_image(
     workspace: &Path,
     image: &str,

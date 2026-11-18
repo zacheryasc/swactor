@@ -33,7 +33,7 @@ use swactor::runtime::Ctx;
 
 use crate::crypto::verify_directory_entry;
 use crate::messages::{DirectoryGossip, DirectoryRouteAck, DirectoryRouteOffer};
-use crate::swim::actor::{MembershipChanged, PeerDirectory};
+use crate::swim::actor::{MembershipChanged, MembershipVersions, PeerDirectory};
 use crate::transport_bridge::{RouteBinder, RouteView};
 use crate::types::{DirectoryEntry, MemberState, NodeId};
 
@@ -144,6 +144,7 @@ pub struct DirectoryActor {
     /// Alive peers (excludes self), folded from the membership stream — the
     /// dissemination fan-out set and the `cluster_size` budget basis.
     alive: BTreeSet<NodeId>,
+    membership_versions: MembershipVersions,
     /// Changed claims waiting for dissemination. Values count remaining sends
     /// in timed mode; event mode ignores them and drains each changed key once.
     hot: HashMap<ActorAddress, u32>,
@@ -198,6 +199,7 @@ impl DirectoryActor {
             self_id,
             map: DirectoryClaims::default(),
             alive: BTreeSet::new(),
+            membership_versions: MembershipVersions::default(),
             hot: HashMap::new(),
             cursor: 0,
             peer_directory,
@@ -408,6 +410,9 @@ impl DirectoryActor {
     }
 
     fn on_membership(&mut self, ctx: &Ctx, change: MembershipChanged) {
+        if self.event_dissemination && !self.membership_versions.accept(&change) {
+            return;
+        }
         match change.state {
             MemberState::Alive if change.node_id != self.self_id => {
                 if self.alive.insert(change.node_id) && !self.event_dissemination {

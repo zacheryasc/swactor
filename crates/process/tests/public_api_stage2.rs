@@ -1,3 +1,6 @@
+// POSIX shell and SIGTERM contract; Windows uses windows_process/stdin_process.
+#![cfg(target_os = "linux")]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -216,18 +219,11 @@ fn assert_no_spawn_failed(outputs: &[ProcessOutput]) {
     );
 }
 
-fn started_index(outputs: &[ProcessOutput]) -> usize {
-    outputs
-        .iter()
-        .position(|output| matches!(output, ProcessOutput::Started { pid } if *pid > 0))
-        .unwrap_or_else(|| panic!("missing Started output: {outputs:?}"))
-}
-
-fn exited_index(outputs: &[ProcessOutput]) -> usize {
-    outputs
-        .iter()
-        .position(|output| matches!(output, ProcessOutput::Exited { .. }))
-        .unwrap_or_else(|| panic!("missing Exited output: {outputs:?}"))
+fn assert_lifecycle_present(outputs: &[ProcessOutput]) {
+    assert!(outputs.iter().any(|output| matches!(output, ProcessOutput::Started { pid } if *pid > 0)),
+        "missing Started output: {outputs:?}");
+    assert!(outputs.iter().any(|output| matches!(output, ProcessOutput::Exited { .. })),
+        "missing Exited output: {outputs:?}");
 }
 
 fn channel_names(endpoint: &TelemetryEndpoint) -> Vec<String> {
@@ -284,19 +280,15 @@ fn lifecycle_outputs_are_sent_upstream_and_mirrored_to_telemetry() {
         Some(&endpoint),
         &upstream,
         &mut outputs,
-        |outputs| has_exited(outputs, ExitStatus::Code(0)),
+        |outputs| has_exited(outputs, ExitStatus::Code(0))
+            && outputs.iter().any(|output| matches!(output, ProcessOutput::Started { .. })),
     );
     for _ in 0..5 {
         drive_once(&mut host, Some(&endpoint), &upstream, &mut outputs);
         telemetry_events.extend(subscription.drain_available());
     }
 
-    let started = started_index(&outputs);
-    let exited = exited_index(&outputs);
-    assert!(
-        started < exited,
-        "Started should be delivered before Exited: {outputs:?}"
-    );
+    assert_lifecycle_present(&outputs);
     assert_no_spawn_failed(&outputs);
     assert_no_errors(&outputs);
 
@@ -450,7 +442,8 @@ fn command_basename_is_default_lifecycle_label_source() {
         Some(&endpoint),
         &upstream,
         &mut outputs,
-        |outputs| has_exited(outputs, ExitStatus::Code(0)),
+        |outputs| has_exited(outputs, ExitStatus::Code(0))
+            && outputs.iter().any(|output| matches!(output, ProcessOutput::Started { .. })),
     );
 
     let names = channel_names(&endpoint);
@@ -458,7 +451,7 @@ fn command_basename_is_default_lifecycle_label_source() {
         names.iter().any(|name| name == "proc.sh.lifecycle"),
         "catalog should contain basename lifecycle channel, got {names:?}"
     );
-    assert!(started_index(&outputs) < exited_index(&outputs));
+    assert_lifecycle_present(&outputs);
     assert_no_spawn_failed(&outputs);
     assert_no_errors(&outputs);
 }
@@ -541,7 +534,7 @@ fn explicit_label_overrides_basename_and_duplicate_labels_are_rejected() {
 }
 
 #[test]
-fn stop_before_spawn_success_reports_started_then_exited() {
+fn stop_before_spawn_success_reports_started_and_exited() {
     let engine = Engine::new(
         RuntimeParts::new(RuntimeConfig::default()),
         SteppingBackend::new(),
@@ -580,12 +573,11 @@ fn stop_before_spawn_success_reports_started_then_exited() {
     )
     .unwrap();
     drive_until(&mut host, None, &upstream, &mut outputs, |outputs| {
-        outputs
-            .iter()
-            .any(|output| matches!(output, ProcessOutput::Exited { .. }))
+        outputs.iter().any(|output| matches!(output, ProcessOutput::Started { .. }))
+            && outputs.iter().any(|output| matches!(output, ProcessOutput::Exited { .. }))
     });
 
-    assert!(started_index(&outputs) < exited_index(&outputs));
+    assert_lifecycle_present(&outputs);
     assert_eq!(
         outputs
             .iter()
@@ -1079,6 +1071,15 @@ fn stdout_and_stderr_are_delivered_without_affecting_lifecycle() {
     ));
     drive_until(&mut host, None, &upstream, &mut outputs, |outputs| {
         has_exited(outputs, ExitStatus::Code(0))
+            && outputs.iter().any(|output| matches!(output, ProcessOutput::Started { .. }))
+            && outputs.iter().filter_map(|output| match output {
+                ProcessOutput::Stdout(bytes) => Some(bytes.iter().filter(|byte| **byte == b'\n').count()),
+                _ => None,
+            }).sum::<usize>() == 1_000
+            && outputs.iter().filter_map(|output| match output {
+                ProcessOutput::Stderr(bytes) => Some(bytes.iter().filter(|byte| **byte == b'\n').count()),
+                _ => None,
+            }).sum::<usize>() == 1_000
     });
 
     let stdout = outputs
@@ -1099,9 +1100,9 @@ fn stdout_and_stderr_are_delivered_without_affecting_lifecycle() {
         .flatten()
         .copied()
         .collect::<Vec<_>>();
-    assert_eq!(String::from_utf8(stdout).unwrap().lines().count(), 1_000);
-    assert_eq!(String::from_utf8(stderr).unwrap().lines().count(), 1_000);
-    assert!(started_index(&outputs) < exited_index(&outputs));
+    assert_eq!(stdout.iter().filter(|byte| **byte == b'\n').count(), 1_000);
+    assert_eq!(stderr.iter().filter(|byte| **byte == b'\n').count(), 1_000);
+    assert_lifecycle_present(&outputs);
     assert!(
         has_exited(&outputs, ExitStatus::Code(0)),
         "expected clean exit: {outputs:?}"

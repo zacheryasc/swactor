@@ -1,14 +1,15 @@
 (() => {
   const NODE_CONTROL_ID = 'myelin-fleet-control';
   const NODE_STATUS_ID = 'myelin-node-status';
-  const EXECUTION_CONTROL_ID = 'myelin-contextual-execution';
   const BULK_CONTROL_ID = 'myelin-fleet-bulk-control';
   const CONFIRM_ID = 'myelin-confirm-dialog';
   const STYLE_ID = 'myelin-fleet-control-style';
   const selectedNodes = new Set();
   let lastModel = null;
   let syncing = false;
-  let executionPoll = null;
+  let invalidated = false;
+  let notifications = null;
+  let requests = new AbortController();
   const page = document.getElementById('page');
   if (!page) return;
 
@@ -29,11 +30,6 @@
       .myelin-node-status dt { color:var(--muted) }
       .myelin-node-status dd { margin:0;min-width:0;overflow-wrap:anywhere;color:var(--text) }
       .myelin-node-status dd[data-error]:not(:empty) { color:var(--bad) }
-      .myelin-execution { display:grid;gap:8px;width:min(720px,100%);padding:10px 12px;border:1px solid var(--divider);border-radius:var(--r);background:var(--ghost) }
-      .myelin-execution-row { display:flex;align-items:center;flex-wrap:wrap;gap:8px }
-      .myelin-execution input[type="file"] { max-width:100%;color:var(--text);font:12px var(--mono) }
-      .myelin-execution-output { display:none;max-height:260px;overflow:auto;margin:0;padding:9px;background:var(--inset);border:1px solid var(--divider);white-space:pre-wrap;word-break:break-word;color:var(--text);font:12px/1.45 var(--mono) }
-      .myelin-execution-output[data-active="true"] { display:block }
       .myelin-confirm { width:min(440px,calc(100vw - 32px));padding:0;color:var(--text);background:var(--panel);border:1px solid var(--bad);border-radius:var(--r);box-shadow:0 18px 60px rgba(0,0,0,.55) }
       .myelin-confirm::backdrop { background:rgba(0,6,12,.78) }
       .myelin-confirm form { display:grid;gap:14px;padding:18px }
@@ -83,7 +79,10 @@
   }
 
   function commandId(logicalNodeId) {
-    return `fleet-kill-${logicalNodeId}-${globalThis.crypto?.randomUUID?.() || Date.now()}`;
+    const identity = globalThis.crypto.randomUUID?.()
+      || [...globalThis.crypto.getRandomValues(new Uint32Array(4))]
+        .map(word => word.toString(16).padStart(8, '0')).join('');
+    return `fleet-kill-${logicalNodeId}-${identity}`;
   }
 
   async function submitKills(logicalNodeIds) {
@@ -91,6 +90,7 @@
       try {
         const response = await fetch(`/api/control/nodes/${logicalNodeId}/kill`, {
           method: 'POST',
+          signal: requests.signal,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ command_id: commandId(logicalNodeId) }),
         });
@@ -218,151 +218,11 @@
     message.textContent = resultMessage(results);
   }
 
-  function stopExecutionPoll() {
-    if (executionPoll?.timer) clearTimeout(executionPoll.timer);
-    executionPoll = null;
-  }
 
-  function appendExecutionEvent(panel, observation) {
-    const event = observation?.event || {};
-    const type = event.type || 'unknown';
-    const status = panel.querySelector('[data-execution-status]');
-    const output = panel.querySelector('[data-execution-output]');
-    if (type === 'stdout' || type === 'stderr') {
-      const bytes = Array.isArray(event.bytes) ? new Uint8Array(event.bytes) : new Uint8Array();
-      output.dataset.active = 'true';
-      output.textContent += new TextDecoder().decode(bytes);
-      output.scrollTop = output.scrollHeight;
-    } else if (type === 'context_ready') {
-      status.textContent = 'Swactor context ready';
-    } else if (type === 'process_started') {
-      status.textContent = `Python started · pid ${event.pid}`;
-    } else if (type === 'spawned') {
-      status.textContent = 'Program transferred; starting Python…';
-    } else if (type === 'exited') {
-      status.textContent = `Exited · ${JSON.stringify(event.status)}`;
-    } else if (event.error) {
-      status.textContent = event.error;
-    }
-    return ['spawn_rejected', 'spawn_failed', 'bootstrap_failed', 'exited', 'process_error'].includes(type);
-  }
 
-  async function pollExecution(panel, requestId, afterSequence) {
-    if (!panel.isConnected || executionPoll?.requestId !== requestId) return;
-    try {
-      const response = await fetch(
-        `/api/control/contextual/${encodeURIComponent(requestId)}/events?after_sequence=${afterSequence}`,
-        { cache: 'no-store' },
-      );
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-      const execution = body.execution;
-      if (Number(execution?.truncated_before || 0) > afterSequence) {
-        throw new Error('Execution event history has a gap; output is incomplete');
-      }
-      let terminal = Boolean(execution?.terminal);
-      for (const record of execution?.events || []) {
-        terminal = appendExecutionEvent(panel, record.observation) || terminal;
-      }
-      if (terminal) {
-        const acknowledged = await fetch(
-          `/api/control/contextual/${encodeURIComponent(requestId)}/ack`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              schema_version: 1, payload: {
-                execution_incarnation: execution.execution_incarnation,
-                through_sequence: execution.next_sequence,
-              },
-            }),
-          },
-        );
-        if (!acknowledged.ok) throw new Error(`Execution acknowledgement failed: HTTP ${acknowledged.status}`);
-        const acknowledgement = await acknowledged.json();
-        if (acknowledgement.schema_version !== 1
-            || acknowledgement.payload?.type !== 'acknowledged') {
-          throw new Error('Unsupported execution acknowledgement response');
-        }
-        stopExecutionPoll();
-        panel.querySelector('[data-run]').disabled = false;
-        return;
-      }
-      executionPoll.afterSequence = Number(execution?.next_sequence || afterSequence);
-      executionPoll.timer = setTimeout(
-        () => pollExecution(panel, requestId, executionPoll.afterSequence),
-        300,
-      );
-    } catch (error) {
-      panel.querySelector('[data-execution-status]').textContent = error.message;
-      panel.querySelector('[data-run]').disabled = false;
-      stopExecutionPoll();
-    }
-  }
 
-  function ensureExecutionControl(nodeView, logicalNodeId, disabled) {
-    let panel = document.getElementById(EXECUTION_CONTROL_ID);
-    if (!panel) {
-      panel = document.createElement('div');
-      panel.id = EXECUTION_CONTROL_ID;
-      panel.className = 'myelin-control myelin-execution';
-      panel.innerHTML = `<div class="myelin-execution-row">
-          <input type="file" accept=".py,text/x-python" data-file aria-label="Python file">
-          <button type="button" data-run disabled>Run with Swactor context</button>
-          <span class="myelin-control-message" data-execution-status role="status">Select one Python file</span>
-        </div>
-        <pre class="myelin-execution-output" data-execution-output data-active="false"></pre>`;
-      const control = document.getElementById(NODE_CONTROL_ID);
-      control.after(panel);
-      const input = panel.querySelector('[data-file]');
-      const run = panel.querySelector('[data-run]');
-      input.onchange = () => {
-        const file = input.files?.[0];
-        run.disabled = !file || disabled;
-        panel.querySelector('[data-execution-status]').textContent =
-          file ? `${file.name} · ${file.size} bytes` : 'Select one Python file';
-      };
-      run.onclick = async () => {
-        const file = input.files?.[0];
-        if (!file) return;
-        stopExecutionPoll();
-        run.disabled = true;
-        const status = panel.querySelector('[data-execution-status]');
-        const output = panel.querySelector('[data-execution-output]');
-        output.textContent = '';
-        output.dataset.active = 'false';
-        status.textContent = 'Uploading program…';
-        try {
-          const response = await fetch(
-            `/api/control/contextual/nodes/${logicalNodeId}/python?filename=${encodeURIComponent(file.name)}`,
-            {
-              method: 'POST',
-              headers: { 'content-type': 'application/octet-stream' },
-              body: file,
-            },
-          );
-          const body = await response.json().catch(() => ({}));
-          if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-          const observation = body.observation;
-          const requestId = observation?.request_id;
-          if (!requestId) throw new Error('spawn response did not include a request ID');
-          // Even terminal spawn responses must drain the retained cursor and
-          // acknowledge its exact incarnation; the spawn reply is not a drain.
-          appendExecutionEvent(panel, observation);
-          executionPoll = { requestId, afterSequence: 0, timer: null };
-          pollExecution(panel, requestId, 0);
-        } catch (error) {
-          status.textContent = error.message;
-          run.disabled = false;
-        }
-      };
-    }
-    const input = panel.querySelector('[data-file]');
-    input.disabled = disabled;
-    if (disabled) panel.querySelector('[data-run]').disabled = true;
-  }
 
-  async function syncManagedNodeControl(nodeView, model, logicalNodeId) {
+  function syncManagedNodeControl(nodeView, model, logicalNodeId) {
     const node = managedNodes(model).find(candidate => candidate.logical_node_id === logicalNodeId);
     if (!node) return;
 
@@ -386,7 +246,6 @@
     killButton.disabled = pending;
     killButton.textContent = pending ? 'Kill requested' : 'Kill';
     message.textContent = `managed node ${logicalNodeId}: ${node.phase}`;
-    ensureExecutionControl(nodeView, logicalNodeId, terminal || pending);
     let status = document.getElementById(NODE_STATUS_ID);
     if (!status) {
       status = document.createElement('dl');
@@ -395,16 +254,12 @@
       status.innerHTML = `<dt>Phase</dt><dd data-phase></dd>
         <dt>Offer</dt><dd data-offer></dd>
         <dt>Provider ref</dt><dd data-provider-ref></dd>
-        <dt>Last transition</dt><dd data-transition></dd>
         <dt>Error</dt><dd data-error></dd>`;
       control.after(status);
     }
     status.querySelector('[data-phase]').textContent = node.phase || 'unknown';
     status.querySelector('[data-offer]').textContent = node.selected_offer_id ?? '—';
     status.querySelector('[data-provider-ref]').textContent = node.provider_ref || 'not created';
-    status.querySelector('[data-transition]').textContent = Number.isFinite(node.last_seen_unix_ms)
-      ? new Date(node.last_seen_unix_ms).toISOString()
-      : '—';
     status.querySelector('[data-error]').textContent = node.last_error || '';
 
     killButton.onclick = async () => {
@@ -421,37 +276,65 @@
     };
   }
 
+  function renderControl() {
+    if (!lastModel) return;
+    const nodeView = document.querySelector('.node-view[data-node]');
+    if (!nodeView) {
+      syncFleetControl(lastModel);
+      return;
+    }
+    if (nodeView.dataset.origin === 'orchestrator') {
+      ensureOrchestratorControl(nodeView, lastModel);
+      return;
+    }
+    const rawNodeId = nodeView.dataset.node || '';
+    if (/^\d+$/.test(rawNodeId)) syncManagedNodeControl(nodeView, lastModel, Number(rawNodeId));
+  }
+
+  function connectionError(error) {
+    for (const message of page.querySelectorAll('.myelin-control [data-message]')) {
+      message.textContent = error;
+    }
+  }
+
   async function syncControl() {
-    if (syncing) return;
+    invalidated = true;
+    if (syncing || requests.signal.aborted) return;
     syncing = true;
+    invalidated = false;
+    const signal = requests.signal;
     try {
-      let model;
-      try {
-        const response = await fetch('/api/control/fleet', { cache: 'no-store' });
-        if (!response.ok) return;
-        model = (await response.json()).FleetStatus;
-      } catch (_) {
-        return;
-      }
+      const response = await fetch('/api/control/fleet', { cache: 'no-store', signal });
+      if (!response.ok) throw new Error(`Fleet status unavailable: HTTP ${response.status}`);
+      const model = (await response.json()).FleetStatus;
+      if (signal.aborted) return;
       lastModel = model;
       window.dispatchEvent(new CustomEvent('dashboard-hardware-source', {
         detail: { source: model?.provider?.provisioning_mode === 'mock' ? 'orchestrator' : 'node' },
       }));
-
-      const nodeView = document.querySelector('.node-view[data-node]');
-      if (!nodeView) {
-        syncFleetControl(model);
-        return;
-      }
-      if (nodeView.dataset.origin === 'orchestrator') {
-        ensureOrchestratorControl(nodeView, model);
-        return;
-      }
-      const rawNodeId = nodeView.dataset.node || '';
-      if (/^\d+$/.test(rawNodeId)) await syncManagedNodeControl(nodeView, model, Number(rawNodeId));
+      renderControl();
+    } catch (error) {
+      if (!signal.aborted) connectionError(error.message);
     } finally {
       syncing = false;
+      if (invalidated && !requests.signal.aborted) syncControl();
     }
+  }
+
+  function subscribe() {
+    if (notifications || requests.signal.aborted) return;
+    const source = new EventSource('/api/control/notifications');
+    notifications = source;
+    source.addEventListener('control-change', () => {
+      if (notifications === source) syncControl();
+    });
+    source.onerror = () => {
+      // Reconnect only after a concrete browser/user event, never by retry cadence.
+      source.close();
+      if (notifications !== source) return;
+      notifications = null;
+      connectionError('Control updates disconnected; focus this page to reconnect.');
+    };
   }
 
   installUi();
@@ -469,17 +352,30 @@
     else selectedNodes.add(logicalNodeId);
     syncFleetControl(lastModel);
   });
-  new MutationObserver(mutations => {
+  const dashboardObserver = new MutationObserver(mutations => {
     const dashboardChanged = mutations.some(mutation => {
       const element = mutation.target.nodeType === Node.ELEMENT_NODE
         ? mutation.target
         : mutation.target.parentElement;
       return !element?.closest(
-        `#${NODE_CONTROL_ID}, #${NODE_STATUS_ID}, #${EXECUTION_CONTROL_ID}, #${BULK_CONTROL_ID}`,
+        `#${NODE_CONTROL_ID}, #${NODE_STATUS_ID}, #${BULK_CONTROL_ID}`,
       );
     });
-    if (dashboardChanged) syncControl();
-  }).observe(page, { childList: true, subtree: true });
-  syncControl();
-  setInterval(syncControl, 1000);
+    if (dashboardChanged) renderControl();
+  });
+  function resume() {
+    if (requests.signal.aborted) requests = new AbortController();
+    dashboardObserver.observe(page, { childList: true, subtree: true });
+    subscribe();
+  }
+  window.addEventListener('pagehide', () => {
+    notifications?.close();
+    notifications = null;
+    requests.abort();
+    dashboardObserver.disconnect();
+  });
+  window.addEventListener('pageshow', resume);
+  window.addEventListener('online', subscribe);
+  window.addEventListener('focus', subscribe);
+  resume();
 })();

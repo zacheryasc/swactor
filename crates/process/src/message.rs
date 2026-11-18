@@ -10,7 +10,8 @@ pub enum ProcessCommand {
     Cancel,
 }
 
-/// Public managed-process outputs.
+/// Public managed-process observations. Actor delivery is unordered; use
+/// `ProcessOutputStream` when bytes and terminal status must be consumed in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessOutput {
     Stdout(Vec<u8>),

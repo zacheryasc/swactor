@@ -1,4 +1,4 @@
-# Myelin node agent with the Python Swactor binding used by contextual scripts.
+# Myelin node agent with the manually stepped Python actor binding.
 # Build from the workspace root:
 #   docker build -f apps/myelin/node-image/Dockerfile.base -t myelin-node-base:cuda12.6 .
 #   docker build -f apps/myelin/node-image/Dockerfile -t myelin-node:latest .
@@ -24,6 +24,7 @@ WORKDIR /workspace
 COPY . .
 RUN --mount=type=cache,id=myelin-python-cargo-registry,target=/root/.cargo/registry \
     --mount=type=cache,id=myelin-python-target,target=/workspace/target \
+    cargo test -p actor-control-flow-lint-tests --test contracts && \
     cargo build --release -p myelin --bin myelin-worker && \
     install -Dm0755 target/release/myelin-worker /out/myelin-worker && \
     maturin build \

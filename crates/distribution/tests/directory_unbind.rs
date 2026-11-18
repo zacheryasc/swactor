@@ -33,10 +33,14 @@ impl RouteBinder for RecordingBinder {
 }
 
 fn membership(node: NodeId, state: MemberState) -> DirectoryIn {
+    membership_at(node, state, 0)
+}
+
+fn membership_at(node: NodeId, state: MemberState, incarnation: u64) -> DirectoryIn {
     DirectoryIn::Membership(MembershipChanged {
         node_id: node,
         state,
-        incarnation: 0,
+        incarnation,
     })
 }
 
@@ -182,7 +186,7 @@ fn verified_generation_changes_wake_observers_without_route_or_clock_changes() {
 }
 
 mod reply_route_handshake {
-    use super::{RecordingBinder, membership};
+    use super::{RecordingBinder, membership, membership_at};
     use std::any::TypeId;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -400,7 +404,7 @@ mod reply_route_handshake {
             attempt: 2,
         });
         receiver.send(DirectoryIn::Register(owner.sign_directory_entry(actor, 2)));
-        receiver.send(membership(owner.node_id(), MemberState::Alive));
+        receiver.send(membership_at(owner.node_id(), MemberState::Alive, 1));
         assert!(receiver.drain(DirectoryRouteAck::type_tag()).is_empty());
         receiver.offer(DirectoryRouteOffer {
             claim: owner.sign_directory_entry(actor, 1),
@@ -408,13 +412,15 @@ mod reply_route_handshake {
         });
         assert!(receiver.drain(DirectoryRouteAck::type_tag()).is_empty());
 
-        receiver.send(membership(owner.node_id(), MemberState::Dead));
+        receiver.send(membership_at(owner.node_id(), MemberState::Dead, 1));
         receiver.offer(DirectoryRouteOffer {
             claim: owner.sign_directory_entry(actor, 2),
             attempt: 4,
         });
-        receiver.send(membership(owner.node_id(), MemberState::Dead));
-        receiver.send(membership(owner.node_id(), MemberState::Alive));
+        // A later terminal observation clears offers made during the outage;
+        // re-admission must carry a strictly newer connection generation.
+        receiver.send(membership_at(owner.node_id(), MemberState::Dead, 2));
+        receiver.send(membership_at(owner.node_id(), MemberState::Alive, 3));
         assert!(receiver.drain(DirectoryRouteAck::type_tag()).is_empty());
         receiver.offer(DirectoryRouteOffer {
             claim: owner.sign_directory_entry(actor, 2),
@@ -637,9 +643,9 @@ mod reply_route_handshake {
             receiver.drain(DirectoryRouteAck::type_tag()).is_empty(),
             "send failure must not schedule its own retry"
         );
-        receiver.send(membership(owner.node_id(), MemberState::Alive));
+        receiver.send(membership_at(owner.node_id(), MemberState::Alive, 1));
         receiver.expect_ack(owner.node_id(), actor, 1, 4);
-        receiver.send(membership(owner.node_id(), MemberState::Alive));
+        receiver.send(membership_at(owner.node_id(), MemberState::Alive, 1));
         assert!(receiver.drain(DirectoryRouteAck::type_tag()).is_empty());
     }
 }

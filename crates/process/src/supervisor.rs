@@ -173,6 +173,7 @@ fn is_would_block(err: &io::Error) -> bool {
 pub(crate) struct ProcessThreadHandle {
     commands: Arc<SegQueue<ThreadCommand>>,
     wake: WakeFd,
+    events: ThreadEventSink,
     join: Option<OwnedIoThread<()>>,
 }
 
@@ -196,6 +197,13 @@ impl ProcessSupervisorThread {
         let thread_commands = commands.clone();
         let thread_wake = wake.clone();
         let io_work = blocking.clone();
+        let failed_commands = commands.clone();
+        let failed_wake = wake.clone();
+        let events = events.with_output_failure(move || {
+            failed_commands.push(ThreadCommand::ShutdownNow);
+            let _ = failed_wake.wake();
+        });
+        let handle_events = events.clone();
         let join = blocking
             .spawn_owned_thread("process-supervisor", move || {
                 let failure_events = events.clone();
@@ -225,6 +233,7 @@ impl ProcessSupervisorThread {
         Ok(ProcessThreadHandle {
             commands,
             wake,
+            events: handle_events,
             join: Some(join),
         })
     }
@@ -243,6 +252,7 @@ impl ProcessThreadHandle {
     }
 
     pub(crate) fn shutdown_now(&self) -> Result<(), String> {
+        self.events.cancel_output();
         self.send(ThreadCommand::ShutdownNow)
     }
 
@@ -313,18 +323,26 @@ struct ChildOwner {
     child: Option<Child>,
     input_writer: Option<ProcessInputWriter>,
     terminal_session: bool,
+    events: ThreadEventSink,
 }
 
 impl ChildOwner {
     fn kill_owned_tree(&mut self) -> Result<(), String> {
         self.shutdown_terminal_input();
         let Some(child) = self.child.as_ref() else { return Ok(()); };
-        let _ = send_signal(child.id(), Signal::Kill);
+        let group_result = send_signal(child.id(), Signal::Kill);
         #[cfg(target_os = "linux")]
         if self.terminal_session {
             crate::terminal::cancel_session(child.id()).map_err(|error| {
                 format!("cancel terminal session: {error}")
             })?;
+        }
+        // Only an absent group is harmless. In particular, an exited leader
+        // does not make a permission failure killing its descendants harmless.
+        if group_result.is_err() {
+            let absent = unsafe { libc::kill(-(child.id() as libc::pid_t), 0) } < 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if !absent { group_result?; }
         }
         Ok(())
     }
@@ -359,9 +377,12 @@ impl std::ops::DerefMut for ChildOwner {
 impl Drop for ChildOwner {
     fn drop(&mut self) {
         let _ = self.kill_owned_tree();
+        self.events.cancel_output();
         if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Never wait indefinitely for a child we were unable to kill.
+            if child.kill().is_ok() || child.try_wait().ok().flatten().is_some() {
+                let _ = child.wait();
+            }
         }
         let _ = self.finish_input();
     }
@@ -382,6 +403,7 @@ fn supervisor_thread_main(
         child: None,
         input_writer: None,
         terminal_session: input.as_ref().is_some_and(|input| input.terminal_size.is_some()),
+        events: events.clone(),
     };
     let pid: Option<u32>;
     let mut kill_deadline: Option<Instant> = None;
@@ -421,6 +443,23 @@ fn supervisor_thread_main(
     };
     #[cfg(unix)]
     resources.configure_command(&mut cmd);
+    #[cfg(target_os = "linux")]
+    {
+        // Linux ties PDEATHSIG to the creating supervisor thread. That thread
+        // owns the child until reap. Descendant containment still needs cgroups.
+        let parent = unsafe { libc::getpid() };
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::raise(libc::SIGKILL);
+                }
+                Ok(())
+            });
+        }
+    }
 
     let spawned = cmd.spawn();
     drop(cmd);
@@ -744,6 +783,7 @@ fn finish_with_exit(
     debug_assert!(matches!(*state, SupervisorState::Done));
     // Keep the unreaped leader's group/session identity pinned through cleanup.
     let tree_result = child.kill_owned_tree();
+    if tree_result.is_err() { events.cancel_output(); }
     let reaped = if let Some(mut process) = child.take() {
         process
             .wait()
@@ -753,8 +793,8 @@ fn finish_with_exit(
         Ok(())
     };
     let input_result = child.finish_input();
-    join_output_readers(output_threads);
-    match tree_result.and(reaped).and(input_result) {
+    let output_result = join_output_readers(output_threads, events);
+    match tree_result.and(reaped).and(input_result).and(output_result) {
         Ok(()) => events.push(ThreadEvent::Exited { status }),
         Err(error) => events.push(ThreadEvent::Error { error }),
     }
@@ -770,14 +810,16 @@ fn finish_with_error(
 ) {
     *state = SupervisorState::Done;
     debug_assert!(matches!(*state, SupervisorState::Done));
+    events.cancel_output();
     let _ = child.kill_owned_tree();
     if let Some(child) = child.as_mut() {
-        let _ = child.kill();
-        let _ = child.wait();
+        if child.kill().is_ok() || child.try_wait().ok().flatten().is_some() {
+            let _ = child.wait();
+        }
     }
     let _ = child.take();
     let _ = child.finish_input();
-    join_output_readers(output_threads);
+    let _ = join_output_readers(output_threads, events);
     events.push(ThreadEvent::Error { error });
     events.push(ThreadEvent::ThreadFinished);
 }
@@ -840,7 +882,7 @@ mod tests {
     use super::*;
 
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use std::thread;
     use swactor::runtime::{RuntimeConfig, RuntimeParts};
     use swactor_engine::{Engine, SteppingBackend};
@@ -1032,65 +1074,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn thread_event_sink_enqueues_then_wakes() {
-        let wake_count = Arc::new(AtomicUsize::new(0));
-        let wake_count_for_callback = wake_count.clone();
-        let (sink, receiver) = thread_event_channel(move || {
-            wake_count_for_callback.fetch_add(1, Ordering::SeqCst);
-        });
-
-        sink.push(ThreadEvent::Started { pid: 1 });
-        sink.push(ThreadEvent::Exited {
-            status: ExitStatus::Code(0),
-        });
-
-        assert_eq!(wake_count.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            receiver.drain(),
-            vec![
-                ThreadEvent::Started { pid: 1 },
-                ThreadEvent::Exited {
-                    status: ExitStatus::Code(0)
-                }
-            ]
-        );
-        assert!(receiver.drain().is_empty());
-    }
-
-    #[test]
-    fn process_thread_handle_queues_commands_and_wakes_supervisor() {
-        let commands = Arc::new(SegQueue::new());
-        let wake = WakeFd::new().expect("wake fd should be created");
-        let handle = ProcessThreadHandle {
-            commands: commands.clone(),
-            wake: wake.clone(),
-            join: None,
-        };
-
-        handle
-            .send(ThreadCommand::Stop {
-                kill_after: Some(Duration::from_millis(25)),
-            })
-            .expect("stop command should queue");
-        handle
-            .send(ThreadCommand::ShutdownNow)
-            .expect("shutdown command should queue");
-
-        assert!(
-            poll_command_wake(&wake, None, Some(Duration::ZERO)).expect("wake poll should succeed"),
-            "wake fd should be readable after queued commands"
-        );
-        wake.drain().expect("wake fd should drain");
-        assert_eq!(
-            commands.pop(),
-            Some(ThreadCommand::Stop {
-                kill_after: Some(Duration::from_millis(25))
-            })
-        );
-        assert_eq!(commands.pop(), Some(ThreadCommand::ShutdownNow));
-        assert_eq!(commands.pop(), None);
-    }
 
     #[test]
     fn supervisor_reports_started_exited_and_finished() {

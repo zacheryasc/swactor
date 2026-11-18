@@ -1,7 +1,7 @@
 # swactor engine — specification
 
 Id: 1
-Last modified: b887e941cbe6f1e209339abd0375507aca9bfe52
+Last modified: efdf2ea4bd9330831e814057ef2ccc7135d07d4c
 Last reviewed: f8fc594b95871813a890b5d60f60dee505ef93bc
 > Any edit to this spec must update `Last modified` above to the current `git HEAD` commit.
 
@@ -37,7 +37,7 @@ This spec defines the **engine**: a swactor-owned composite that retains a selec
 
 **Out of scope**
 
-- Actor execution semantics — single-writer, per-(sender,target) FIFO, fairness, panic isolation. Those belong to the actor-worker / core.
+- Actor execution semantics — single-writer, fairness, panic isolation. Those belong to the actor-worker / core. Actor delivery is unordered; protocols requiring order must provide it explicitly.
 - Backpressure policy. Producers and consumers share one engine; pressure handling is the application's decision, not swactor's.
 - Cancellation and shutdown lifecycle (deferred; nice-to-have).
 - Failure / observability propagation from engine-hosted work.
@@ -53,7 +53,7 @@ This spec defines the **engine**: a swactor-owned composite that retains a selec
   2. **Runs supporting work** — schedules the I/O, blocking calls, retries, and other long-lived flows that back actors.
 - **The engine owns all progression.** Actor handlers never `.await`. Every handler is a synchronous transition that returns control immediately; the engine carries control flow across time.
 - Actor execution and supporting work are not independently driven systems. They share one engine, one execution policy, and one lifecycle. An engine may use multiple internal pools, threads, scheduler domains, or substrate-native facilities to meet its progression and performance requirements.
-- Integrations receive a cloneable engine handle through which they schedule supporting work. They do not receive or own the underlying Tokio, thread-pool, or host-runtime handle.
+- Composition roots mint a cloneable `TaskSpawner` through `Engine::task_spawner()` and explicitly supply it to execution adapters. `EngineHandle` provides time and substrate access, not general task creation. Neither capability exposes the underlying Tokio, thread-pool, or host-runtime handle.
 
 ## 4. The engine interface
 
@@ -65,10 +65,19 @@ Constructing a swactor engine consumes configured `RuntimeParts` and the selecte
 
 | operation | meaning |
 |---|---|
-| `spawn(task)` | Schedule an async unit of work on the substrate. |
 | `blocking_work_sender().submit(work)` | Route blocking I/O work to the substrate's dedicated blocking pool. |
 | `timer(delay)` / `interval(period)` | Schedule future or recurring work. |
 | `now()` | The engine's monotonic clock. |
+
+**Task authority is separate:** `TaskSpawner::spawn(task)` schedules cooperative engine-owned work. Its fields are private, it holds only a weak backend reference, and it cannot be constructed from a raw executor. Dropping the engine invalidates both handle types; later task submissions are discarded rather than retaining the backend.
+
+The compiler policy permits minting only at a resolved binary entrypoint or test composition root. Helpers receive authority explicitly; actors, incoming actor messages, and actor handlers cannot own or acquire it, including through aliases or nested fields. Raw task/thread scheduling is restricted to resolved implementation functions in the engine substrate, never an entire package.
+
+Blocking I/O remains a separate capability. `BlockingWorkSender::submit` submits detached work; `submit_joinable` returns a `BlockingWorkHandle` whose `join` observes a result, panic, or queued-work cancellation. Actors use completion messages rather than blocking on `join`.
+
+`BlockingWorkSender::spawn_owned_thread(name, work)` starts engine-accounted resource I/O that cannot depend on progress in the caller's bounded blocking pool. It rejects work after engine shutdown and returns an `OwnedIoThread`: both explicit `join` and handle drop join the actual thread, including panic completion. The adapter must first release the resource's cancellation/EOF condition; it must never discard that ownership or join a live reader before stopping its producer. Process supervisors, pipe readers/writers, and cancellable exit subscriptions use this capability so a caller occupying the only blocking-pool slot cannot prevent its own completion. Thread-creation failure and panic release engine accounting. Raw thread creation is admitted only at this exact engine implementation boundary, not in process adapters or domain code.
+
+Native backend shutdown requests async task cancellation without waiting for running blocking syscalls. This prevents engine drop from hanging on process signals, stdin, or a non-closing peer. Running blocking work is not forcibly cancelled: adapters that promise quiescence must arrange cancellation/EOF and join before engine shutdown.
 
 Time belongs to the engine rather than actor core. Engine-hosted work needs delays, intervals, retry deadlines, and timeouts; leaving those operations outside the contract would keep integrations such as Iroh and Myelin coupled to `tokio::time` or `std::thread::sleep`. An engine-owned monotonic clock also gives all hosted work one time source and allows a deterministic engine to substitute virtual time without changing integration code.
 
@@ -129,14 +138,14 @@ Illustrations of how each environment satisfies the contract — not prescriptio
 
 1. `apps/myelin` constructs a swactor engine with a Tokio substrate.
 2. The swactor engine retains Tokio, owns the core runtime, and drives actor execution.
-3. `IrohDriver` receives a swactor engine handle rather than a raw Tokio `Handle`; accepts, reads, dials, writes, and blocking work are scheduled through that handle.
+3. `IrohDriver::with_engine(tasks, engine.handle(), config)` receives explicitly supplied task authority and clock/substrate access, never a raw Tokio `Handle`. Its I/O pumps use `TaskSpawner`; actor-facing command/observation ports do not carry task authority.
 4. Actor execution and Iroh work therefore share one engine and lifecycle. Myelin does not assemble an independent actor driver beside an independent task runtime.
 
 ## 10. What this spec does not define
 
 The boundary, stated plainly:
 
-- Actor execution semantics (single-writer, FIFO, fairness, panic isolation).
+- Actor execution semantics (single-writer, fairness, panic isolation). The engine does not add FIFO delivery.
 - Backpressure.
 - Cancellation and shutdown.
 - Failure / observability propagation across integration boundaries.

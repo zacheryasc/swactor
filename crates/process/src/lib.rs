@@ -4,6 +4,7 @@ mod actor;
 mod lifecycle;
 mod message;
 mod operations;
+mod output;
 #[cfg(unix)]
 mod resources;
 mod spawn;
@@ -19,6 +20,7 @@ mod types;
 
 pub use lifecycle::{ProcessLifecycleObservability, ProcessOutputConfig};
 pub use message::{ProcessCommand, ProcessOutput};
+pub use output::{ProcessOutputStream, spawn_process_stream, spawn_terminal_stream};
 #[cfg(unix)]
 pub use operations::request_child_termination;
 #[cfg(target_os = "linux")]

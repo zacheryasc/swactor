@@ -3,10 +3,11 @@ use distribution::directory_actor::DirectoryActor;
 use distribution::membership_actor::TransportMembershipActor;
 use distribution::registry::RegistryConfig;
 use distribution::registry_actor::{RegistryActor, RegistryView};
-use distribution::swim::actor::MembershipChanged;
+use distribution::swim::actor::{MembershipChanged, MembershipVersions};
 use distribution::transport_bridge::{OutboxPeerDirectory, OutboxRouteBinder, RouteViewTransport};
 use distribution::types::MemberState;
 use std::sync::{RwLock, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
 use swactor::actor::ActorInterface;
 use swactor::runtime::{Ctx, RuntimeConfig, RuntimeParts};
 use swactor::std::StdExtension;
@@ -61,6 +62,7 @@ struct MembershipFanout {
     directory: ActorAddress,
     registry: ActorAddress,
     events: mpsc::Sender<MembershipChanged>,
+    versions: MembershipVersions,
 }
 
 impl ActorInterface for MembershipFanout {
@@ -68,6 +70,9 @@ impl ActorInterface for MembershipFanout {
     type Response = ();
 
     fn handle(&mut self, ctx: &Ctx<'_>, message: MembershipChanged) {
+        if !self.versions.accept(&message) {
+            return;
+        }
         ctx.send(self.directory, DirectoryIn::Membership(message.clone()))
             .unwrap();
         ctx.send(self.registry, RegistryIn::Membership(message.clone()))
@@ -81,6 +86,7 @@ struct EventNode {
     rt: Runtime,
     directory: ActorAddress,
     registry: ActorAddress,
+    swim: ActorAddress,
     application: ActorAddress,
     received: mpsc::Receiver<u64>,
     membership: mpsc::Receiver<MembershipChanged>,
@@ -98,11 +104,21 @@ impl EventNode {
     }
 
     fn with_adapter(tasks: TaskSpawner, engine: Engine, rt: Runtime, start: bool) -> Self {
+        Self::with_identity(tasks, engine, rt, start, None)
+    }
+
+    fn with_identity(
+        tasks: TaskSpawner,
+        engine: Engine,
+        rt: Runtime,
+        start: bool,
+        secret_key: Option<SecretKey>,
+    ) -> Self {
         let mut driver = IrohDriver::with_engine(
             tasks,
             engine.handle(),
             IrohDriverConfig {
-                secret_key: None,
+                secret_key,
                 relay_mode: RelayMode::Disabled,
                 bind_port: None,
                 node: DistributedNodeConfig::default(),
@@ -129,20 +145,21 @@ impl EventNode {
             router,
             Arc::new(RouteViewTransport::new(routes.clone(), outbox.clone())),
         ));
-        // Default dissemination has no registration-triggered broadcasts. No
-        // tick task is installed: new maps can cross only via causal SyncTo.
+        // Transport membership uses event-mode consumers, not classic SWIM
+        // incarnation resets. No protocol tick task is installed.
         let directory = rt
             .spawn(DirectoryActor::new(
                 node,
                 peers.clone(),
                 routes.clone(),
                 binder,
-            ))
+            ).with_event_dissemination())
             .unwrap();
         let names: RegistryView = Arc::new(RwLock::new(Default::default()));
         let registry = rt
             .spawn(
                 RegistryActor::new(node, RegistryConfig::default(), peers.clone())
+                    .with_event_dissemination()
                     .with_view(names.clone()),
             )
             .unwrap();
@@ -161,6 +178,7 @@ impl EventNode {
                 directory,
                 registry,
                 events: membership_tx,
+                versions: MembershipVersions::default(),
             })
             .unwrap();
         rt.send_to(swim, SwimIn::Subscribe { observer: fanout })
@@ -193,6 +211,7 @@ impl EventNode {
             rt,
             directory,
             registry,
+            swim,
             application,
             received,
             membership,
@@ -205,9 +224,10 @@ impl EventNode {
         }
     }
 
-    fn expect_membership(&self, peer: NodeId, state: MemberState) {
+    fn expect_membership(&self, peer: NodeId, state: MemberState) -> u64 {
         let event = self.membership.recv().expect("transport membership event");
         assert_eq!((event.node_id, event.state), (peer, state));
+        event.incarnation
     }
 
     fn send_application(&self, to: &Self, sequence: u64) {
@@ -279,6 +299,26 @@ impl EventNode {
                 .any(|entry| entry.name == name && entry.actor_addr == actor && !entry.tombstone)
     }
 
+    fn expect_unmapped(&self, actor: ActorAddress, name: &str) {
+        let (changed, changes) = mpsc::channel();
+        let changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = changed.send(());
+        });
+        self.rt.send_to(self.directory, DirectoryIn::WatchRoutes {
+            changed: Arc::downgrade(&changed),
+        }).unwrap();
+        self.rt.send_to(self.registry, RegistryIn::WatchName {
+            name: name.to_owned(),
+            changed: Arc::downgrade(&changed),
+        }).unwrap();
+        while self.routes.read().unwrap().contains_key(&actor)
+            || self.names.read().unwrap().entries.iter()
+                .any(|entry| entry.name == name && !entry.tombstone)
+        {
+            changes.recv().expect("departure publication");
+        }
+    }
+
     fn connection(&self, peer: NodeId) -> CachedConnection {
         self.driver.conns.lock().connections[&peer].clone()
     }
@@ -316,7 +356,7 @@ fn known_cluster_app_reconnect_rehandshakes_and_syncs_without_ticks() {
         let old = a.connection(b_id);
         old.conn
             .close(iroh::endpoint::VarInt::from_u32(0), b"test reconnect");
-        a.expect_membership(b_id, MemberState::Dead);
+        assert_eq!(a.expect_membership(b_id, MemberState::Dead), old.generation);
         b.expect_membership(a_id, MemberState::Dead);
         assert!(!a.driver.conns.lock().connections.contains_key(&b_id));
         assert!(!b.driver.conns.lock().connections.contains_key(&a_id));
@@ -333,7 +373,7 @@ fn known_cluster_app_reconnect_rehandshakes_and_syncs_without_ticks() {
         }
         a.send_application(&b, u64::from(round));
         assert_eq!(b.received.recv().unwrap(), u64::from(round));
-        a.expect_membership(b_id, MemberState::Alive);
+        assert!(a.expect_membership(b_id, MemberState::Alive) > old.generation);
         b.expect_membership(a_id, MemberState::Alive);
         a.expect_maps(b_actor, b_id, &b_name);
         b.expect_maps(a_actor, a_id, &a_name);
@@ -352,6 +392,11 @@ fn known_cluster_app_reconnect_rehandshakes_and_syncs_without_ticks() {
         a.send_application(&b, 100 + u64::from(round));
         assert_eq!(b.received.recv().unwrap(), 100 + u64::from(round));
         assert_eq!(a.connection(b_id).generation, current.generation);
+        a.rt.send_to(a.swim, SwimIn::TransportDisconnected {
+            peer: b_id,
+            generation: old.generation,
+        }).unwrap();
+        a.expect_maps(b_actor, b_id, &b_name);
         assert!(a.membership.try_recv().is_err());
     }
 }
@@ -441,4 +486,57 @@ fn route_readiness_frames_require_the_authenticated_carrier() {
         assert!(directory_sender_is_verified(&message, owner.node_id()));
         assert!(!directory_sender_is_verified(&message, other));
     }
+}
+
+#[test]
+fn explicit_leave_and_stable_identity_rejoin_preserve_source_revisions() {
+    let (engine, rt) = node_engine();
+    let a = EventNode::new(engine.task_spawner(), engine, rt);
+    let (engine, rt) = node_engine();
+    let b = EventNode::with_identity(
+        engine.task_spawner(), engine, rt, true, Some(SecretKey::from_bytes(&[73; 32])),
+    );
+    let a_id = a.driver.node_id();
+    let b_id = b.driver.node_id();
+    a.driver.join(&[b.driver.endpoint_addr()]);
+    let old_generation = a.expect_membership(b_id, MemberState::Alive);
+    b.expect_membership(a_id, MemberState::Alive);
+    let old_actor = ActorAddress([74; 32]);
+    b.register(old_actor, "before-leave");
+    a.expect_maps(old_actor, b_id, "before-leave");
+    b.rt.send_to(b.swim, SwimIn::Leave).unwrap();
+    assert_eq!(a.expect_membership(b_id, MemberState::Dead), old_generation);
+    a.expect_unmapped(old_actor, "before-leave");
+    drop(b);
+
+    let (engine, rt) = node_engine();
+    let replacement = EventNode::with_identity(
+        engine.task_spawner(), engine, rt, true, Some(SecretKey::from_bytes(&[73; 32])),
+    );
+    replacement.driver.join(&[a.driver.endpoint_addr()]);
+    let current = a.expect_membership(b_id, MemberState::Alive);
+    assert!(current > old_generation);
+    replacement.expect_membership(a_id, MemberState::Alive);
+    let new_actor = ActorAddress([75; 32]);
+    replacement.register(new_actor, "after-rejoin");
+    a.expect_maps(new_actor, b_id, "after-rejoin");
+
+    // Inject a delayed authenticated old-carrier leave and old reader eviction
+    // into the real pump, then send an application frame on the replacement.
+    let leave = MembershipGossip {
+        from: MembershipPeer { node_id: b_id, direct_addrs: Vec::new(), relay_url: None },
+        peers: Vec::new(),
+        leaving: true,
+    };
+    a.driver.incoming.lock().push((
+        peer_addr(a_id), "swactor_dist::MembershipGossip".into(),
+        serde_json::to_vec(&leave).unwrap(), b_id, old_generation,
+    ));
+    a.driver.evict.lock().push(FailedConnection { node_id: b_id, generation: old_generation });
+    a.driver.wake.notify_one();
+    a.send_application(&replacement, 99);
+    assert_eq!(replacement.received.recv().unwrap(), 99);
+    assert_eq!(a.connection(b_id).generation, current);
+    a.expect_maps(new_actor, b_id, "after-rejoin");
+    assert!(a.membership.try_recv().is_err());
 }

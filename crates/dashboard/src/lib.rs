@@ -73,6 +73,8 @@ impl DashboardPlugin {
 /// Configuration for the telemetry dashboard server.
 #[derive(Debug, Clone)]
 pub struct DashboardConfig {
+    /// Interface to listen on; defaults to IPv4 loopback.
+    pub bind: std::net::IpAddr,
     pub port: u16,
     /// Number of raw frame events retained by the SSE channel for slow clients.
     pub frame_buffer: usize,
@@ -86,6 +88,7 @@ pub struct DashboardConfig {
 impl Default for DashboardConfig {
     fn default() -> Self {
         Self {
+            bind: std::net::Ipv4Addr::LOCALHOST.into(),
             port: 9090,
             frame_buffer: 1024,
             raw_frame_history: 1024,
@@ -187,7 +190,7 @@ impl Serialize for FrameEvent {
 /// runtime state.
 #[derive(Clone)]
 pub struct DashboardHandle {
-    port: u16,
+    address: SocketAddr,
     frames: broadcast::Sender<FrameEvent>,
     store: Arc<DashboardStore>,
     views: Arc<ViewRegistry>,
@@ -213,7 +216,7 @@ impl DashboardHandle {
         ));
         let (frames, _) = broadcast::channel(config.frame_buffer.max(1));
         Self {
-            port: config.port,
+            address: SocketAddr::new(config.bind, config.port),
             frames,
             store,
             page_script_urls: Arc::new(config.page_script_urls),
@@ -273,9 +276,9 @@ impl DashboardHandle {
             shutdown_requested: self.shutdown_requested.clone(),
             ready: self.ready.clone(),
         };
-        let port = self.port;
+        let address = self.address;
         async move {
-            server::run_server(state, port).await;
+            server::run_server(state, address).await;
         }
     }
 
@@ -295,9 +298,9 @@ impl DashboardHandle {
             shutdown_requested: self.shutdown_requested.clone(),
             ready: self.ready.clone(),
         };
-        let port = self.port;
+        let address = self.address;
         async move {
-            server::run_server_with_routes(state, port, routes).await;
+            server::run_server_with_routes(state, address, routes).await;
         }
     }
 
@@ -322,9 +325,9 @@ impl DashboardHandle {
             shutdown_requested: self.shutdown_requested.clone(),
             ready: self.ready.clone(),
         };
-        let port = self.port;
+        let address = self.address;
         async move {
-            server::run_server_with_routes(state, port, routes).await;
+            server::run_server_with_routes(state, address, routes).await;
         }
     }
     /// Schedule the dashboard HTTP server through an explicitly supplied task capability.

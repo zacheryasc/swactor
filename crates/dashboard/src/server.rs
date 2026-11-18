@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, State};
@@ -27,17 +28,17 @@ pub(crate) struct AppState {
         tokio::sync::watch::Sender<Option<Result<std::net::SocketAddr, Arc<std::io::Error>>>>,
 }
 
-async fn bind_listener(port: u16) -> std::io::Result<tokio::net::TcpListener> {
-    tokio::net::TcpListener::bind(("127.0.0.1", port)).await
+async fn bind_listener(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(address).await
 }
 
-pub(crate) async fn run_server(state: AppState, port: u16) {
-    run_server_with_routes(state, port, Router::new()).await;
+pub(crate) async fn run_server(state: AppState, address: SocketAddr) {
+    run_server_with_routes(state, address, Router::new()).await;
 }
 
-pub(crate) async fn run_server_with_routes(state: AppState, port: u16, extra: Router) {
+pub(crate) async fn run_server_with_routes(state: AppState, address: SocketAddr, extra: Router) {
     let startup = async {
-        let listener = bind_listener(port).await?;
+        let listener = bind_listener(address).await?;
         let address = listener.local_addr()?;
         Ok::<_, std::io::Error>((listener, address))
     }
@@ -358,8 +359,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dashboard_listener_is_loopback_only() {
-        let listener = bind_listener(0).await.expect("bind dashboard listener");
+    async fn dashboard_listener_defaults_to_loopback() {
+        let config = crate::DashboardConfig::default();
+        let listener = bind_listener(SocketAddr::new(config.bind, 0)).await.expect("bind dashboard listener");
         let address = listener.local_addr().expect("read dashboard address");
         assert!(address.ip().is_loopback(), "dashboard bound to {address}");
     }

@@ -129,10 +129,14 @@ pub enum SwimIn {
     TransportConnected {
         peer: MembershipPeer,
         local: MembershipPeer,
+        /// Allocated by the transport cache before actor delivery.
+        generation: u64,
     },
     /// The current authenticated cluster transport was closed or evicted.
     TransportDisconnected {
         peer: NodeId,
+        /// The closed connection's generation, not an actor-arrival counter.
+        generation: u64,
     },
     /// The clock. The only source of `now`; every temporal guard keys off it (§4.2).
     Tick {
@@ -158,15 +162,32 @@ pub enum SwimIn {
 
 /// The actor's only externally-observable membership output (§6.3).
 ///
-/// Delivered to every subscriber, unbounded and in-order, with no coalescing —
-/// one notification per membership change. Replaces the old
-/// `NodeAction::MembershipChanged` and the removed diagnostics as the membership
-/// observable at the actor boundary.
+/// Delivery is unordered. Event-mode consumers retain the latest
+/// `(incarnation, state)`, where incarnation is the local transport generation.
+/// Classic SWIM retains its peer-authored incarnation and re-admission rules;
+/// those incarnations are not a persistent local transport revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MembershipChanged {
     pub node_id: NodeId,
     pub state: MemberState,
     pub incarnation: u64,
+}
+
+/// Latest event-mode membership version per peer, including terminal tombstones.
+/// State priority makes closure terminal within a transport generation.
+/// Do not use this across classic SWIM's explicit incarnation resets.
+#[derive(Default)]
+pub struct MembershipVersions(BTreeMap<NodeId, (u64, MemberState)>);
+
+impl MembershipVersions {
+    pub fn accept(&mut self, change: &MembershipChanged) -> bool {
+        let version = (change.incarnation, change.state);
+        if self.0.get(&change.node_id).is_some_and(|current| *current >= version) {
+            return false;
+        }
+        self.0.insert(change.node_id, version);
+        true
+    }
 }
 
 // ─── The actor ─────────────────────────────────────────────────────────────────

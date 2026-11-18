@@ -1,0 +1,14 @@
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -198,6 +198,11 @@
+         {
+             params->ConsoleHandle = NtCurrentTeb()->Peb->ProcessParameters->ConsoleHandle;
+             if (!params->ConsoleHandle) params->ConsoleHandle = CONSOLE_HANDLE_ALLOC;
++            /* A Unix launch with redirected stdio has no console to inherit.
++             * Give CUI children a real, headless console, without replacing
++             * their STARTF_USESTDHANDLES pipes or creating a terminal. */
++            else if (params->ConsoleHandle == CONSOLE_HANDLE_SHELL_NO_WINDOW)
++                params->ConsoleHandle = CONSOLE_HANDLE_ALLOC_NO_WINDOW;
+         }
+     }
+ 
