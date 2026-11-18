@@ -36,6 +36,32 @@ identity, trusted peers, relay connectivity, event-driven membership and
 distribution actors, a read-only dashboard, and an operator-only piped shell.
 No provisioning, SSH, or Docker dependency in the app.
 
+Switchboard builds require Git and a native SHA-256 checkout, not a Gitless
+source archive or the old SHA-1 repository:
+
+```sh
+git clone --branch development ssh://git@zachery.lol:2223/zacheryasc/swactor-sha256.git
+cd swactor-sha256
+```
+
+The [original SHA-1 repository](https://zachery.lol/code/zacheryasc/swactor)
+remains available for historical links and PR discussions. Converted hosted
+branches and PR heads are preserved under `refs/archive/`; ordinary clones do
+not fetch these refs. Fetch them explicitly when historical PR code is needed:
+
+```sh
+git fetch origin '+refs/archive/*:refs/archive/*'
+```
+
+`switchboard --version` (or `-V`) prints the full 64-character Git commit ID,
+with `-dirty` appended if the build checkout contains staged, unstaged, or
+non-ignored untracked changes anywhere in the repository. This is source
+provenance, not a binary/toolchain fingerprint; dirty builds do not identify
+their uncommitted contents. Install only builds from clean commits.
+Cargo refreshes the identity on every build, including Git-only changes and
+linked worktrees, without `cargo clean`. The executable needs neither Git nor
+bootstrap/state files to report its embedded version.
+
 Build the app and place its public bootstrap configuration beside the executable:
 
 ```sh
@@ -52,7 +78,8 @@ Members keep a local dashboard and serve their telemetry to the operator.
 The shared Telemetry live explorer at `/view/telemetry/live` exposes local and
 collected remote streams, including `runtime.actors` and `switchboard.node`.
 The latter contains node identity, operator/member role, relay, peer connectivity,
-membership, and join status. JSON snapshots are at `/api/view/fleet` and
+membership, join status, and build provenance (`version`, `git_commit`,
+`git_dirty`). Startup logs also print `version`. JSON snapshots are at `/api/view/fleet` and
 `/api/view/telemetry/live`; `/events` streams live frames over SSE.
 HTTP defaults to loopback; remote telemetry uses the existing authenticated
 QUIC transport. Switchboard owns no custom dashboard HTML.

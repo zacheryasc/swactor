@@ -125,6 +125,9 @@ impl NodeTelemetry {
                         visible.remove(&driver.node_id());
                         let snapshot = json!({
                             "name": self.name,
+                            "version": crate::build_info::VERSION,
+                            "git_commit": crate::build_info::COMMIT,
+                            "git_dirty": crate::build_info::DIRTY,
                             "node_id": driver.listen_addr(),
                             "relay_url": relay.as_str(),
                             "operator_public_key": operator.to_string(),
