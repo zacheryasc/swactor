@@ -40,12 +40,12 @@ Switchboard builds require Git and a native SHA-256 checkout, not a Gitless
 source archive or the old SHA-1 repository:
 
 ```sh
-git clone --branch development ssh://git@zachery.lol:2223/zacheryasc/swactor-sha256.git
-cd swactor-sha256
+git clone --branch development ssh://git@zachery.lol:2223/zacheryasc/swactor.git
+cd swactor
 ```
 
-The [original SHA-1 repository](https://zachery.lol/code/zacheryasc/swactor)
-remains available for historical links and PR discussions. Converted hosted
+The [archived SHA-1 repository](https://zachery.lol/code/zacheryasc/swactor-archive)
+retains historical code and PR discussions. Converted hosted
 branches and PR heads are preserved under `refs/archive/`; ordinary clones do
 not fetch these refs. Fetch them explicitly when historical PR code is needed:
 
