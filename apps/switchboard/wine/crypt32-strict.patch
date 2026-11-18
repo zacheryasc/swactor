@@ -1,0 +1,388 @@
+--- a/dlls/crypt32/base64.c
++++ b/dlls/crypt32/base64.c
+@@ -718,10 +718,10 @@
+  * string to convert.
+  */
+ typedef LONG (*StringToBinaryAFunc)(LPCSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags);
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags);
+ 
+ static LONG Base64ToBinary(const void* pszString, BOOL wide, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     DWORD cbIn, cbValid, cbOut, hasPadding;
+     BYTE block[4];
+@@ -732,7 +732,11 @@
+         if (d == BASE64_DECODE_INVALID)
+             goto invalid;
+         if (d == BASE64_DECODE_WHITESPACE)
++        {
++            if ((flags & CRYPT_STRING_STRICT) && hasPadding)
++                goto invalid;
+             continue;
++        }
+ 
+         /* When padding starts, data is not acceptable */
+         if (hasPadding && d != BASE64_DECODE_PADDING)
+@@ -749,7 +753,10 @@
+             hasPadding = 1;
+             /* When padding reaches a full block, stop decoding */
+             if ((cbValid & 3) == 0)
++            {
++                ++cbIn;
+                 break;
++            }
+             continue;
+         }
+ 
+@@ -760,6 +767,29 @@
+     /* Fail if the block has bad padding; omitting padding is fine */
+     if ((cbValid & 3) != 0 && hasPadding)
+         goto invalid;
++    if (flags & CRYPT_STRING_STRICT)
++    {
++        DWORD padding = 0;
++
++        /* A padded block has already been consumed. Only whitespace and up to
++         * three further '=' characters may follow it (or a complete block). */
++        if (!cbValid && cbIn < cchString)
++            goto invalid;
++        for (; cbIn < cchString; ++cbIn)
++        {
++            int c = wide ? (int)((const WCHAR *)pszString)[cbIn] :
++                           (int)((const char *)pszString)[cbIn];
++            int d = decodeBase64Byte(c);
++
++            if (d == BASE64_DECODE_PADDING)
++            {
++                if (++padding > 3)
++                    goto invalid;
++            }
++            else if (d != BASE64_DECODE_WHITESPACE)
++                goto invalid;
++        }
++    }
+     /* Check available buffer size */
+     if (pbBinary && *pcbBinary && cbOut > *pcbBinary)
+         goto overflow;
+@@ -798,19 +828,26 @@
+ overflow:
+     return ERROR_INSUFFICIENT_BUFFER;
+ invalid:
+-    *pcbBinary = cbOut;
++    if (!(flags & CRYPT_STRING_STRICT))
++        *pcbBinary = cbOut;
++    else
++    {
++        if (!pbBinary) *pcbBinary = 0;
++        if (pdwSkip) *pdwSkip = 0;
++        if (pdwFlags) *pdwFlags = 0;
++    }
+     return ERROR_INVALID_DATA;
+ }
+ 
+ static LONG Base64ToBinaryA(LPCSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
+-{
+-    return Base64ToBinary(pszString, FALSE, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags);
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
++{
++    return Base64ToBinary(pszString, FALSE, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags, flags);
+ }
+ 
+ static LONG Base64WithHeaderAndTrailerToBinaryA(LPCSTR pszString,
+  DWORD cchString, BYTE *pbBinary,
+- DWORD *pcbBinary, DWORD *pdwSkip)
++ DWORD *pcbBinary, DWORD *pdwSkip, DWORD flags)
+ {
+     LONG ret;
+     LPCSTR header = CERT_HEADER_START;
+@@ -854,16 +891,16 @@
+     dataLength = trailerBegins - dataBegins;
+ 
+     ret = Base64ToBinaryA(dataBegins, dataLength, pbBinary, pcbBinary, NULL,
+-          NULL);
++          NULL, flags);
+ 
+     return ret;
+ }
+ 
+ static LONG Base64HeaderToBinaryA(LPCSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret = Base64WithHeaderAndTrailerToBinaryA(pszString, cchString,
+-     pbBinary, pcbBinary, pdwSkip);
++     pbBinary, pcbBinary, pdwSkip, flags);
+ 
+     if (!ret && pdwFlags)
+         *pdwFlags = CRYPT_STRING_BASE64HEADER;
+@@ -871,10 +908,10 @@
+ }
+ 
+ static LONG Base64RequestHeaderToBinaryA(LPCSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret = Base64WithHeaderAndTrailerToBinaryA(pszString, cchString,
+-     pbBinary, pcbBinary, pdwSkip);
++     pbBinary, pcbBinary, pdwSkip, flags);
+ 
+     if (!ret && pdwFlags)
+         *pdwFlags = CRYPT_STRING_BASE64REQUESTHEADER;
+@@ -882,10 +919,10 @@
+ }
+ 
+ static LONG Base64X509HeaderToBinaryA(LPCSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret = Base64WithHeaderAndTrailerToBinaryA(pszString, cchString,
+-     pbBinary, pcbBinary, pdwSkip);
++     pbBinary, pcbBinary, pdwSkip, flags);
+ 
+     if (!ret && pdwFlags)
+         *pdwFlags = CRYPT_STRING_BASE64X509CRLHEADER;
+@@ -893,20 +930,20 @@
+ }
+ 
+ static LONG Base64AnyToBinaryA(LPCSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret;
+ 
+     ret = Base64HeaderToBinaryA(pszString, cchString, pbBinary, pcbBinary,
+-     pdwSkip, pdwFlags);
++     pdwSkip, pdwFlags, flags);
+     if (ret == ERROR_INVALID_DATA)
+         ret = Base64ToBinaryA(pszString, cchString, pbBinary, pcbBinary,
+-         pdwSkip, pdwFlags);
++         pdwSkip, pdwFlags, flags);
+     return ret;
+ }
+ 
+ static LONG DecodeBinaryToBinaryA(LPCSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret = ERROR_SUCCESS;
+ 
+@@ -930,18 +967,18 @@
+ }
+ 
+ static LONG DecodeAnyA(LPCSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret;
+ 
+     ret = Base64HeaderToBinaryA(pszString, cchString, pbBinary, pcbBinary,
+-     pdwSkip, pdwFlags);
++     pdwSkip, pdwFlags, flags);
+     if (ret == ERROR_INVALID_DATA)
+         ret = Base64ToBinaryA(pszString, cchString, pbBinary, pcbBinary,
+-         pdwSkip, pdwFlags);
++         pdwSkip, pdwFlags, flags);
+     if (ret == ERROR_INVALID_DATA)
+         ret = DecodeBinaryToBinaryA(pszString, cchString, pbBinary, pcbBinary,
+-         pdwSkip, pdwFlags);
++         pdwSkip, pdwFlags, flags);
+     return ret;
+ }
+ 
+@@ -1054,7 +1091,7 @@
+     return ERROR_SUCCESS;
+ }
+ 
+-static LONG string_to_hexA(const char *str, DWORD len, BYTE *hex, DWORD *hex_len, DWORD *skipped, DWORD *ret_flags)
++static LONG string_to_hexA(const char *str, DWORD len, BYTE *hex, DWORD *hex_len, DWORD *skipped, DWORD *ret_flags, DWORD flags)
+ {
+     return string_to_hex(str, FALSE, len, hex, hex_len, skipped, ret_flags);
+ }
+@@ -1075,12 +1112,12 @@
+         return FALSE;
+     }
+     /* Only the bottom byte contains valid types */
+-    if (dwFlags & 0xfffffff0)
++    if (dwFlags & ~(CRYPT_STRING_STRICT | 0x0000000f))
+     {
+         SetLastError(ERROR_INVALID_DATA);
+         return FALSE;
+     }
+-    switch (dwFlags)
++    switch (dwFlags & ~CRYPT_STRING_STRICT)
+     {
+     case CRYPT_STRING_BASE64_ANY:
+         decoder = Base64AnyToBinaryA;
+@@ -1112,12 +1149,12 @@
+         FIXME("Unimplemented type %ld\n", dwFlags & 0x7fffffff);
+         /* fall through */
+     default:
+-        SetLastError(ERROR_INVALID_PARAMETER);
++        SetLastError(dwFlags & CRYPT_STRING_STRICT ? ERROR_INVALID_DATA : ERROR_INVALID_PARAMETER);
+         return FALSE;
+     }
+     if (!cchString)
+         cchString = strlen(pszString);
+-    ret = decoder(pszString, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags);
++    ret = decoder(pszString, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags, dwFlags);
+     if (ret)
+         SetLastError(ret);
+     return ret == ERROR_SUCCESS;
+@@ -1127,17 +1164,17 @@
+  * string to convert.
+  */
+ typedef LONG (*StringToBinaryWFunc)(LPCWSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags);
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags);
+ 
+ static LONG Base64ToBinaryW(LPCWSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
+-{
+-    return Base64ToBinary(pszString, TRUE, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags);
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
++{
++    return Base64ToBinary(pszString, TRUE, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags, flags);
+ }
+ 
+ static LONG Base64WithHeaderAndTrailerToBinaryW(LPCWSTR pszString,
+  DWORD cchString, BYTE *pbBinary,
+- DWORD *pcbBinary, DWORD *pdwSkip)
++ DWORD *pcbBinary, DWORD *pdwSkip, DWORD flags)
+ {
+     LONG ret;
+     LPCWSTR header = CERT_HEADER_START_W;
+@@ -1181,16 +1218,16 @@
+     dataLength = trailerBegins - dataBegins;
+ 
+     ret = Base64ToBinaryW(dataBegins, dataLength, pbBinary, pcbBinary, NULL,
+-          NULL);
++          NULL, flags);
+ 
+     return ret;
+ }
+ 
+ static LONG Base64HeaderToBinaryW(LPCWSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret = Base64WithHeaderAndTrailerToBinaryW(pszString, cchString,
+-     pbBinary, pcbBinary, pdwSkip);
++     pbBinary, pcbBinary, pdwSkip, flags);
+ 
+     if (!ret && pdwFlags)
+         *pdwFlags = CRYPT_STRING_BASE64HEADER;
+@@ -1198,10 +1235,10 @@
+ }
+ 
+ static LONG Base64RequestHeaderToBinaryW(LPCWSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret = Base64WithHeaderAndTrailerToBinaryW(pszString, cchString,
+-     pbBinary, pcbBinary, pdwSkip);
++     pbBinary, pcbBinary, pdwSkip, flags);
+ 
+     if (!ret && pdwFlags)
+         *pdwFlags = CRYPT_STRING_BASE64REQUESTHEADER;
+@@ -1209,10 +1246,10 @@
+ }
+ 
+ static LONG Base64X509HeaderToBinaryW(LPCWSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret = Base64WithHeaderAndTrailerToBinaryW(pszString, cchString,
+-     pbBinary, pcbBinary, pdwSkip);
++     pbBinary, pcbBinary, pdwSkip, flags);
+ 
+     if (!ret && pdwFlags)
+         *pdwFlags = CRYPT_STRING_BASE64X509CRLHEADER;
+@@ -1220,20 +1257,20 @@
+ }
+ 
+ static LONG Base64AnyToBinaryW(LPCWSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret;
+ 
+     ret = Base64HeaderToBinaryW(pszString, cchString, pbBinary, pcbBinary,
+-     pdwSkip, pdwFlags);
++     pdwSkip, pdwFlags, flags);
+     if (ret == ERROR_INVALID_DATA)
+         ret = Base64ToBinaryW(pszString, cchString, pbBinary, pcbBinary,
+-         pdwSkip, pdwFlags);
++         pdwSkip, pdwFlags, flags);
+     return ret;
+ }
+ 
+ static LONG DecodeBinaryToBinaryW(LPCWSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret = ERROR_SUCCESS;
+ 
+@@ -1257,22 +1294,22 @@
+ }
+ 
+ static LONG DecodeAnyW(LPCWSTR pszString, DWORD cchString,
+- BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags, DWORD flags)
+ {
+     LONG ret;
+ 
+     ret = Base64HeaderToBinaryW(pszString, cchString, pbBinary, pcbBinary,
+-     pdwSkip, pdwFlags);
++     pdwSkip, pdwFlags, flags);
+     if (ret == ERROR_INVALID_DATA)
+         ret = Base64ToBinaryW(pszString, cchString, pbBinary, pcbBinary,
+-         pdwSkip, pdwFlags);
++         pdwSkip, pdwFlags, flags);
+     if (ret == ERROR_INVALID_DATA)
+         ret = DecodeBinaryToBinaryW(pszString, cchString, pbBinary, pcbBinary,
+-         pdwSkip, pdwFlags);
+-    return ret;
+-}
+-
+-static LONG string_to_hexW(const WCHAR *str, DWORD len, BYTE *hex, DWORD *hex_len, DWORD *skipped, DWORD *ret_flags)
++         pdwSkip, pdwFlags, flags);
++    return ret;
++}
++
++static LONG string_to_hexW(const WCHAR *str, DWORD len, BYTE *hex, DWORD *hex_len, DWORD *skipped, DWORD *ret_flags, DWORD flags)
+ {
+     return string_to_hex(str, TRUE, len, hex, hex_len, skipped, ret_flags);
+ }
+@@ -1293,12 +1330,12 @@
+         return FALSE;
+     }
+     /* Only the bottom byte contains valid types */
+-    if (dwFlags & 0xfffffff0)
++    if (dwFlags & ~(CRYPT_STRING_STRICT | 0x0000000f))
+     {
+         SetLastError(ERROR_INVALID_DATA);
+         return FALSE;
+     }
+-    switch (dwFlags)
++    switch (dwFlags & ~CRYPT_STRING_STRICT)
+     {
+     case CRYPT_STRING_BASE64_ANY:
+         decoder = Base64AnyToBinaryW;
+@@ -1330,12 +1367,12 @@
+         FIXME("Unimplemented type %ld\n", dwFlags & 0x7fffffff);
+         /* fall through */
+     default:
+-        SetLastError(ERROR_INVALID_PARAMETER);
++        SetLastError(dwFlags & CRYPT_STRING_STRICT ? ERROR_INVALID_DATA : ERROR_INVALID_PARAMETER);
+         return FALSE;
+     }
+     if (!cchString)
+         cchString = lstrlenW(pszString);
+-    ret = decoder(pszString, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags);
++    ret = decoder(pszString, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags, dwFlags);
+     if (ret)
+         SetLastError(ret);
+     return ret == ERROR_SUCCESS;

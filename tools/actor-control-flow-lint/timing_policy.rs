@@ -94,6 +94,13 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "external path publication polling",
     ),
     timing(
+        "swactor-process",
+        "supervisor_common::readable",
+        "std::thread::sleep",
+        1,
+        "owned Windows pipe readiness polling with independent reader cancellation",
+    ),
+    timing(
         "iroh-driver",
         "iroh_driver::EdgeConnector::connect",
         "std::sync::mpsc::Receiver::recv_timeout",
@@ -218,6 +225,34 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "std::sync::mpsc::Receiver::recv_timeout",
         1,
         "test-only owned stdin child cleanup fuse, independent of a possibly blocked process-owner join",
+    ),
+    timing(
+        "swactor-process",
+        "output::process_tests::Fixture::new::{closure#0}",
+        "std::sync::mpsc::Receiver::recv_timeout",
+        1,
+        "test-only ordered stream cleanup fuse, independent of a blocked native owner join",
+    ),
+    timing(
+        "switchboard",
+        "tick",
+        "std::thread::sleep",
+        1,
+        "isolated fleet test pacing while observing owned processes, pipes, and pidfds",
+    ),
+    timing(
+        "switchboard",
+        "dashboard_snapshot",
+        "std::net::TcpStream::set_read_timeout",
+        1,
+        "isolated fleet test loopback telemetry read deadline",
+    ),
+    timing(
+        "switchboard",
+        "production_fleet_and_seeded_chaos",
+        "std::sync::mpsc::Receiver::recv_timeout",
+        1,
+        "isolated fleet test owned relay startup deadline",
     ),
     timing(
         "swactor-vastai",

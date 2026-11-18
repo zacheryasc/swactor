@@ -1,0 +1,7 @@
+**
+!apps/
+!apps/switchboard/
+!apps/switchboard/bootstrap.json
+!target/
+!target/debug/
+!target/debug/switchboard

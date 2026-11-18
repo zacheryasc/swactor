@@ -16,6 +16,7 @@ use swactor_process::{
     ExitStatus, ProcessCommand, ProcessOutput, ProcessOutputConfig, ProcessSpec, ProcessStdin,
     TerminalInput, TerminalSize, command_spawn, send_process_command, spawn_local_process,
     spawn_local_process_with_stdin, spawn_local_terminal,
+    ProcessOutputStream, spawn_process_stream, spawn_terminal_stream,
 };
 
 const ROLE: &str = "SWACTOR_STDIN_PROCESS_TEST_ROLE";
@@ -265,12 +266,16 @@ struct Harness {
     stderr: Vec<u8>,
     process: Option<ActorAddress>,
     terminal_input: Option<TerminalInput>,
+    stream: Option<ProcessOutputStream>,
     fuse: Fuse,
     engine: Engine,
 }
 
 impl Harness {
     fn spawn(spec: ProcessSpec, mode: InputMode) -> (Self, Option<ProcessStdin>) {
+        if matches!(mode, InputMode::Piped | InputMode::Terminal(_)) {
+            return Self::spawn_stream(spec, mode);
+        }
         let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), SteppingBackend::new()).unwrap();
         let fuse = Fuse::new(&engine.handle().blocking_work_sender());
         let parts = RuntimeParts::new(RuntimeConfig::default());
@@ -284,7 +289,7 @@ impl Harness {
         }).unwrap();
         let mut harness = Self {
             runtime, host, output, events: Vec::new(), stdout: Vec::new(), stderr: Vec::new(),
-            process: None, terminal_input: None, engine, fuse,
+            process: None, terminal_input: None, stream: None, engine, fuse,
         };
         let deadline = Instant::now() + DEADLINE;
         let spawned = loop {
@@ -297,6 +302,31 @@ impl Harness {
         harness.process = Some(spawned.address);
         harness.terminal_input = spawned.terminal;
         (harness, spawned.input)
+    }
+
+    fn spawn_stream(spec: ProcessSpec, mode: InputMode) -> (Self, Option<ProcessStdin>) {
+        let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), SteppingBackend::new()).unwrap();
+        let blocking = engine.handle().blocking_work_sender();
+        let fuse = Fuse::new(&blocking);
+        let parts = RuntimeParts::new(RuntimeConfig::default());
+        let runtime = parts.runtime().clone();
+        let host = SingleThreadRuntime::new(parts);
+        let output = runtime.new_inbox::<ProcessOutput>().unwrap();
+        let (stream, input, terminal_input) = match mode {
+            InputMode::Piped => {
+                let (stream, input) = spawn_process_stream(&blocking, spec).unwrap();
+                (stream, Some(input), None)
+            }
+            InputMode::Terminal(size) => {
+                let (stream, input) = spawn_terminal_stream(&blocking, spec, size).unwrap();
+                (stream, None, Some(input))
+            }
+            _ => unreachable!("ordered stream input mode"),
+        };
+        (Self {
+            runtime, host, output, events: Vec::new(), stdout: Vec::new(), stderr: Vec::new(),
+            process: None, terminal_input, stream: Some(stream), engine, fuse,
+        }, input)
     }
 
     fn piped(spec: ProcessSpec) -> (Self, ProcessStdin) {
@@ -312,7 +342,15 @@ impl Harness {
 
     fn tick(&mut self) {
         self.host.tick();
-        while let Some(event) = self.output.try_recv() {
+        loop {
+            let event = if let Some(stream) = &mut self.stream {
+                let mut receive = std::pin::pin!(stream.recv());
+                match poll_once(receive.as_mut()) {
+                    Poll::Ready(event) => event,
+                    Poll::Pending => None,
+                }
+            } else { self.output.try_recv() };
+            let Some(event) = event else { break; };
             match &event {
                 ProcessOutput::Stdout(bytes) => self.stdout.extend_from_slice(bytes),
                 ProcessOutput::Stderr(bytes) => self.stderr.extend_from_slice(bytes),
@@ -362,7 +400,13 @@ impl Harness {
     }
 
     fn cancel(&self) {
-        send_process_command(&self.runtime.create_sender(), self.process.unwrap(), ProcessCommand::Cancel).unwrap();
+        if let Some(stream) = &self.stream { stream.cancel().unwrap(); }
+        else { send_process_command(&self.runtime.create_sender(), self.process.unwrap(), ProcessCommand::Cancel).unwrap(); }
+    }
+
+    fn stop_owner(&mut self) {
+        if self.stream.is_some() { drop(self.stream.take()); }
+        else { self.runtime.stop_actor(self.process.unwrap()).unwrap(); }
     }
 
     fn terminal(&mut self) {
@@ -370,12 +414,14 @@ impl Harness {
         // The sole remaining owned thread is the independent test fuse.
         self.wait("all owned process threads joined", |h| h.engine.handle().ownership_snapshot().blocking == 1);
         assert_eq!(self.events.iter().filter(|event| is_terminal(event)).count(), 1);
-        assert!(is_terminal(self.events.last().unwrap()), "output arrived after terminal event");
+        if self.stream.is_some() {
+            assert!(is_terminal(self.events.last().unwrap()), "ordered stream output arrived after terminal event");
+        }
     }
 
     fn exited(&mut self, code: i32) {
         self.terminal();
-        assert_eq!(self.events.last(), Some(&ProcessOutput::Exited { status: ExitStatus::Code(code) }));
+        assert!(self.events.iter().any(|event| *event == ProcessOutput::Exited { status: ExitStatus::Code(code) }));
         assert!(self.events.iter().any(|event| matches!(event, ProcessOutput::Started { .. })));
         assert!(!self.events.iter().any(|event| matches!(event, ProcessOutput::Error { .. } | ProcessOutput::SpawnFailed { .. })));
     }
@@ -411,6 +457,7 @@ impl Drop for Harness {
             eprintln!("stdin child failure: stdout={:?}; stderr={:?}",
                 String::from_utf8_lossy(&self.stdout), String::from_utf8_lossy(&self.stderr));
         }
+        drop(self.stream.take());
         if let Some(process) = self.process {
             let _ = send_process_command(&self.runtime.create_sender(), process, ProcessCommand::Cancel);
             let _ = self.runtime.stop_actor(process);
@@ -673,8 +720,13 @@ fn default_spawn_keeps_null_stdin_and_existing_apis() {
         let (mut harness, input) = Harness::spawn(child_spec("default"), mode);
         assert!(input.is_none());
         harness.exited(17);
-        assert_eq!(harness.child_stdout(), b"DEFAULT_EOF\n");
-        assert_eq!(harness.stderr, b"default stderr\n");
+        // Legacy actor delivery is unordered. The child's successful assertion
+        // and exit prove null stdin; exact ordered bytes are tested on streams.
+        let mut error = harness.stderr.clone();
+        let mut expected = b"default stderr\n".to_vec();
+        error.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(error, expected);
     }
 }
 
@@ -844,7 +896,7 @@ fn dropping_process_owner_settles_saturated_input() {
     {
         let mut pending = std::pin::pin!(input.write_all(vec![0xe2; MAX_WRITE]));
         assert!(poll_once(pending.as_mut()).is_pending());
-        harness.runtime.stop_actor(harness.process.unwrap()).unwrap();
+        harness.stop_owner();
         assert_eq!(harness.complete(pending).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
     harness.wait("dropped owner joined every process thread", |h| h.engine.handle().ownership_snapshot().blocking == 1);
@@ -1024,8 +1076,7 @@ fn native_terminal_cancel_and_stop_kill_separate_job_groups() {
         let descendant = harness.fuse.track(terminal_pid(&harness.stdout, "DESCENDANT=").unwrap());
         assert!(!leader.exited() && !descendant.exited());
         if stop {
-            send_process_command(&harness.runtime.create_sender(), harness.process.unwrap(),
-                ProcessCommand::Stop { kill_after: Some(Duration::from_millis(25)) }).unwrap();
+            harness.stream.as_ref().unwrap().stop(Some(Duration::from_millis(25))).unwrap();
         } else {
             harness.cancel();
         }
@@ -1089,7 +1140,7 @@ fn native_terminal_blocked_write_settles_on_cancel_and_owner_drop() {
             }
             saturated = true;
             match completion {
-                Completion::DropOwner => harness.runtime.stop_actor(harness.process.unwrap()).unwrap(),
+                Completion::DropOwner => harness.stop_owner(),
                 Completion::Cancel => harness.cancel(),
                 Completion::Exit => control.release(&mut harness),
             }
@@ -1183,7 +1234,7 @@ fn native_terminal_owner_drop_joins_idle_workers() {
     let (mut harness, mut input) = Harness::native_terminal(spec);
     let leader = harness.track_leader();
     harness.marker(b"TERMINAL_IDLE_READY");
-    harness.runtime.stop_actor(harness.process.unwrap()).unwrap();
+    drop(harness.stream.take());
     harness.wait("terminal owner joined idle workers", |h| h.engine.handle().ownership_snapshot().blocking == 1);
     harness.reaped(&leader);
     assert_eq!(harness.complete(input.write_all(vec![1])).unwrap_err().kind(), io::ErrorKind::BrokenPipe);

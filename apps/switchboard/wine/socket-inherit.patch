@@ -1,0 +1,43 @@
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -712,6 +712,7 @@
+ static INT WS_DuplicateSocket(BOOL unicode, SOCKET s, DWORD dwProcessId, LPWSAPROTOCOL_INFOW lpProtocolInfo)
+ {
+     HANDLE hProcess;
++    DWORD err;
+     int size;
+     WSAPROTOCOL_INFOW infow;
+ 
+@@ -739,8 +740,14 @@
+      * and let the target duplicate it from us, but let's do it as simple as possible */
+     memcpy(lpProtocolInfo, &infow, size);
+-    DuplicateHandle(GetCurrentProcess(), SOCKET2HANDLE(s),
+-                    hProcess, (LPHANDLE)&lpProtocolInfo->dwServiceFlags3,
+-                    0, FALSE, DUPLICATE_SAME_ACCESS);
++    if (!DuplicateHandle(GetCurrentProcess(), SOCKET2HANDLE(s),
++                         hProcess, (LPHANDLE)&lpProtocolInfo->dwServiceFlags3,
++                         0, FALSE, DUPLICATE_SAME_ACCESS))
++    {
++        err = GetLastError();
++        CloseHandle(hProcess);
++        SetLastError(err);
++        return SOCKET_ERROR;
++    }
+     CloseHandle(hProcess);
+     lpProtocolInfo->dwServiceFlags4 = 0xff00ff00; /* magic */
+     return 0;
+@@ -3966,6 +3973,14 @@
+     {
+         ret = lpProtocolInfo->dwServiceFlags3;
+         TRACE( "got duplicate %#Ix\n", ret );
++        if (!SetHandleInformation(SOCKET2HANDLE(ret), HANDLE_FLAG_INHERIT,
++                                  (flags & WSA_FLAG_NO_HANDLE_INHERIT) ? 0 : HANDLE_FLAG_INHERIT))
++        {
++            err = GetLastError();
++            CloseHandle(SOCKET2HANDLE(ret));
++            SetLastError(err);
++            return INVALID_SOCKET;
++        }
+         if (!socket_list_add(ret))
+         {
+             CloseHandle(SOCKET2HANDLE(ret));

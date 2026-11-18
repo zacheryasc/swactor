@@ -164,6 +164,7 @@ fn send_failure_preserves_established_membership() {
     harness.send(SwimIn::TransportConnected {
         peer: peer(PEER),
         local: peer(LOCAL),
+        generation: 1,
     });
     assert!(matches!(
         harness.wire.lock().as_slice(),
@@ -202,4 +203,91 @@ fn send_failure_preserves_established_membership() {
             .iter()
             .any(|member| { member.node_id == PEER && member.state == MemberState::Alive })
     );
+}
+
+#[test]
+fn connection_observations_converge_for_every_order_and_duplicate() {
+    // All permutations of open/terminal observations across two generations.
+    // A terminal can arrive before its open; every message is also duplicated.
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    let order = [a, b, c, d];
+                    if (0..4).any(|i| order[..i].contains(&order[i])) {
+                        continue;
+                    }
+                    for latest_closed in [false, true] {
+                        let harness = MembershipHarness::new();
+                        let mut expected = None;
+                        for index in order {
+                            if index == 3 && !latest_closed {
+                                continue;
+                            }
+                            let generation = 1 + index / 2;
+                            let state = if index % 2 == 0 { MemberState::Alive } else { MemberState::Dead };
+                            let version = (generation, state);
+                            for _ in 0..2 {
+                                let before = harness.transitions.lock().len();
+                                let message = if state == MemberState::Alive {
+                                    SwimIn::TransportConnected {
+                                        peer: peer(PEER),
+                                        local: peer(LOCAL),
+                                        generation,
+                                    }
+                                } else {
+                                    SwimIn::TransportDisconnected { peer: PEER, generation }
+                                };
+                                harness.send(message);
+                                if expected.is_none_or(|current| version > current) {
+                                    expected = Some(version);
+                                    let transitions = harness.transitions.lock();
+                                    assert_eq!(transitions.len(), before + 1);
+                                    let transition = transitions.last().unwrap();
+                                    assert_eq!((transition.incarnation, transition.to), version);
+                                } else {
+                                    assert_eq!(harness.transitions.lock().len(), before);
+                                }
+                            }
+                        }
+                        harness.wire.lock().clear();
+                        harness.send(SwimIn::JoinRequest(JoinRequest { from: PEER }));
+                        let wire = harness.wire.lock();
+                        let [SwimIn::JoinResponse(response)] = wire.as_slice() else {
+                            panic!("expected current roster");
+                        };
+                        assert_eq!(
+                            response.members.iter().any(|member| member.node_id == PEER),
+                            !latest_closed,
+                            "order {order:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unversioned_delayed_leave_cannot_remove_a_reconnected_peer() {
+    let harness = MembershipHarness::new();
+    harness.send(SwimIn::TransportConnected {
+        peer: peer(PEER),
+        local: peer(LOCAL),
+        generation: 2,
+    });
+    harness.send(SwimIn::MembershipGossip(MembershipGossip {
+        from: peer(PEER),
+        peers: Vec::new(),
+        leaving: true,
+    }));
+    harness.send(SwimIn::TransportDisconnected { peer: PEER, generation: 1 });
+    assert_eq!(harness.transitions.lock().len(), 1);
+    harness.wire.lock().clear();
+    harness.send(SwimIn::JoinRequest(JoinRequest { from: PEER }));
+    let wire = harness.wire.lock();
+    let [SwimIn::JoinResponse(response)] = wire.as_slice() else {
+        panic!("expected current roster");
+    };
+    assert!(response.members.iter().any(|member| member.node_id == PEER));
 }

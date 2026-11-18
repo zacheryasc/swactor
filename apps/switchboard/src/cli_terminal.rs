@@ -1,11 +1,13 @@
 //! Native console input, owned by the CLI engine and restored before it exits.
 
 use std::io;
+#[cfg(not(test))]
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
+#[cfg(not(test))]
 use swactor_engine::{BlockingWorkSender, OwnedIoThread};
 use swactor_process::TerminalSize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::protocol::MAX_DATA;
 
@@ -14,47 +16,82 @@ pub enum Event {
     Resize(TerminalSize),
 }
 
+#[cfg(not(test))]
 pub struct Terminal {
     // Drop joins the reader before this guard restores the console modes.
     _mode: platform::Mode,
-    events: mpsc::Receiver<io::Result<Event>>,
+    events: mpsc::Receiver<Event>,
+    completion: Option<oneshot::Receiver<io::Result<()>>>,
     stop: Arc<AtomicBool>,
     worker: Option<OwnedIoThread<()>>,
     pub size: TerminalSize,
 }
 
+#[cfg(not(test))]
 impl Terminal {
     pub fn open(blocking: &BlockingWorkSender) -> io::Result<Self> {
         let (mode, mut input, size) = platform::open()?;
         let (send, events) = mpsc::channel(16);
+        let (done, completion) = oneshot::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = blocking.spawn_owned_thread("shell-console-input", move || {
-            let result = input.run(&send, &stopping, size);
-            if let Err(error) = result { let _ = send.blocking_send(Err(error)); }
+            let mut send = EventSink { events: send, done: Some(done) };
+            let result = input.run(&mut send, &stopping, size);
+            send.finish(result);
         })?;
-        Ok(Self { _mode: mode, events, stop, worker: Some(worker), size })
+        Ok(Self { _mode: mode, events, completion: Some(completion), stop, worker: Some(worker), size })
     }
 
-    pub async fn next(&mut self) -> io::Result<Option<Event>> {
-        self.events.recv().await.transpose()
+    pub fn events(&mut self) -> &mut mpsc::Receiver<Event> {
+        &mut self.events
+    }
+
+    /// Separately selected from the byte writer, including when it is saturated.
+    pub fn take_completion(&mut self) -> oneshot::Receiver<io::Result<()>> {
+        self.completion.take().expect("console completion taken once")
     }
 }
 
+#[cfg(not(test))]
 impl Drop for Terminal {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Release a reader blocked by input backpressure before joining it.
+        // Close byte admission before joining the independently stopped reader.
         self.events.close();
         self.worker.take();
     }
 }
 
-fn send_event(send: &mpsc::Sender<io::Result<Event>>, event: Event) -> io::Result<()> {
-    send.blocking_send(Ok(event)).map_err(|_| io::ErrorKind::BrokenPipe.into())
+struct EventSink {
+    events: mpsc::Sender<Event>,
+    done: Option<oneshot::Sender<io::Result<()>>>,
 }
 
-fn send_resize(send: &mpsc::Sender<io::Result<Event>>, previous: &mut TerminalSize, size: TerminalSize) -> io::Result<()> {
+impl EventSink {
+    fn finish(&mut self, result: io::Result<()>) {
+        if let Some(done) = self.done.take() { let _ = done.send(result); }
+    }
+}
+
+fn send_event(send: &mut EventSink, event: Event) -> io::Result<()> {
+    if let Event::Input(bytes) = &event {
+        if bytes.contains(&0x1d) {
+            // Explicit local cancellation discards this pending input, rather
+            // than waiting to flush its prefix through a blocked transport.
+            send.finish(Ok(()));
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+    }
+    send.events.try_send(event).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => io::Error::new(
+            io::ErrorKind::WouldBlock, "terminal input backlog exceeded; disconnecting without dropping input silently",
+        ),
+        mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe.into(),
+    })
+}
+
+fn send_resize(send: &mut EventSink, previous: &mut TerminalSize, size: TerminalSize) -> io::Result<()> {
     // A minimized terminal may transiently report zero dimensions.
     if size.rows != 0 && size.cols != 0 && size != *previous {
         send_event(send, Event::Resize(size))?;
@@ -63,7 +100,7 @@ fn send_resize(send: &mpsc::Sender<io::Result<Event>>, previous: &mut TerminalSi
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 mod platform {
     use super::*;
     use std::fs::File;
@@ -119,7 +156,7 @@ mod platform {
             Ok(TerminalSize { rows: size.ws_row, cols: size.ws_col })
         }
 
-        pub fn run(&mut self, send: &mpsc::Sender<io::Result<Event>>, stop: &AtomicBool, mut size: TerminalSize) -> io::Result<()> {
+        pub fn run(&mut self, send: &mut EventSink, stop: &AtomicBool, mut size: TerminalSize) -> io::Result<()> {
             let mut bytes = [0; MAX_DATA];
             while !stop.load(Ordering::Acquire) {
                 let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -149,15 +186,19 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    #[cfg(not(test))]
     use std::fs::{File, OpenOptions};
     use std::io::Write;
+    #[cfg(not(test))]
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{System::Console::*, UI::Input::KeyboardAndMouse::*};
+    #[cfg(not(test))]
     use windows_sys::Win32::{
         Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
-        System::{Console::*, Threading::WaitForSingleObject},
-        UI::Input::KeyboardAndMouse::*,
+        System::Threading::WaitForSingleObject,
     };
 
+    #[cfg(not(test))]
     pub struct Mode {
         input: File,
         output: File,
@@ -166,6 +207,7 @@ mod platform {
         output_cp: u32,
     }
 
+    #[cfg(not(test))]
     impl Drop for Mode {
         fn drop(&mut self) {
             // SAFETY: the console handles are retained until after restoration.
@@ -177,16 +219,19 @@ mod platform {
         }
     }
 
+    #[cfg(not(test))]
     pub struct Input {
         input: File,
         output: File,
         encoder: KeyEncoder,
     }
 
+    #[cfg(not(test))]
     fn check(success: i32) -> io::Result<()> {
         if success == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
+    #[cfg(not(test))]
     pub fn open() -> io::Result<(Mode, Input, TerminalSize)> {
         let input = OpenOptions::new().read(true).write(true).open("CONIN$")?;
         let output = OpenOptions::new().read(true).write(true).open("CONOUT$")?;
@@ -212,6 +257,7 @@ mod platform {
         Ok((mode, reader, size))
     }
 
+    #[cfg(not(test))]
     impl Input {
         fn size(&self) -> io::Result<TerminalSize> {
             let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
@@ -223,7 +269,7 @@ mod platform {
             })
         }
 
-        pub fn run(&mut self, send: &mpsc::Sender<io::Result<Event>>, stop: &AtomicBool, mut size: TerminalSize) -> io::Result<()> {
+        pub fn run(&mut self, send: &mut EventSink, stop: &AtomicBool, mut size: TerminalSize) -> io::Result<()> {
             let mut records = [INPUT_RECORD::default(); 128];
             while !stop.load(Ordering::Acquire) {
                 // SAFETY: the input handle stays alive throughout the bounded wait.
@@ -409,6 +455,55 @@ mod platform {
                 let count = encoder.encode(event, &mut bytes).unwrap();
                 assert_eq!(&bytes[..count], expected);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_and_overload_bypass_a_full_byte_queue() {
+        for resize in [false, true] {
+            for disconnect in [false, true] {
+                let (events, mut receiver) = mpsc::channel(1);
+                let (done, mut completion) = oneshot::channel();
+                let mut sink = EventSink { events, done: Some(done) };
+                let mut size = TerminalSize { rows: 24, cols: 80 };
+                if resize {
+                    send_resize(&mut sink, &mut size, TerminalSize { rows: 30, cols: 100 }).unwrap();
+                } else {
+                    send_event(&mut sink, Event::Input(b"accepted".to_vec())).unwrap();
+                }
+                let next = if disconnect { b"prefix\x1d".to_vec() } else { b"next".to_vec() };
+                let result = send_event(&mut sink, Event::Input(next));
+                assert!(result.is_err());
+                sink.finish(result);
+                let result = completion.try_recv().expect("independent completion is ready");
+                if disconnect { result.unwrap(); }
+                else { assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock); }
+                match receiver.try_recv().unwrap() {
+                    Event::Input(bytes) if !resize => assert_eq!(bytes, b"accepted"),
+                    Event::Resize(received) if resize => assert_eq!(received, size),
+                    _ => panic!("previously accepted event was replaced"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_input_is_never_silently_discarded() {
+        let (events, mut receiver) = mpsc::channel(1);
+        let (done, _completion) = oneshot::channel();
+        let mut sink = EventSink { events, done: Some(done) };
+        let mut seed = 0x53a1_u32;
+        for _ in 0..512 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let bytes = vec![b'a' + (seed % 26) as u8; 1 + (seed as usize % MAX_DATA)];
+            send_event(&mut sink, Event::Input(bytes.clone())).unwrap();
+            let Event::Input(received) = receiver.try_recv().unwrap() else { panic!("expected input"); };
+            assert_eq!(received, bytes);
         }
     }
 }

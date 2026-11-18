@@ -7,8 +7,6 @@ import mmap
 import linecache
 import os
 import sys
-import threading
-import time
 import struct
 import traceback
 import shutil
@@ -30,83 +28,68 @@ next_handle = 42
 HEADER_LEN = 40
 FLAG_BEGIN_SEQUENCE = 1 << 1
 WORKER_GENERATION = 1
-BENCHMARK_SCHEMA = 1
-_benchmark_start = time.monotonic()
-_benchmark_seq = 0
+current_command_id: int | None = None
 
 
-class CpuLineSampler:
-    def __init__(
-        self,
-        *,
-        phase: str,
-        request_id: int | None,
-        model_id: str | None,
-        interval_secs: float,
-    ) -> None:
+class CpuLineProfiler:
+    """Count executed Python lines; never estimate CPU occupancy from a clock."""
+
+    def __init__(self, *, phase: str, request_id: int | None, model_id: str | None) -> None:
         self.phase = phase
         self.request_id = request_id
         self.model_id = model_id
-        self.interval_secs = interval_secs
-        self.target_thread_id = threading.get_ident()
-        self.samples: dict[tuple[str, int, str], int] = {}
-        self.wall_start = time.perf_counter()
-        self.process_cpu_start = time.process_time()
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="cpu-line-sampler", daemon=True)
-        self._thread.start()
+        self.lines: dict[tuple[str, int, str], int] = {}
+        self.previous_trace = sys.gettrace()
+        self.previous_frames: dict[int, Any] = {}
+        sys.settrace(self._trace)
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            frame = sys._current_frames().get(self.target_thread_id)
-            if frame is not None:
-                code = frame.f_code
-                key = (code.co_filename, frame.f_lineno, code.co_name)
-                self.samples[key] = self.samples.get(key, 0) + 1
-            self._stop.wait(self.interval_secs)
+    def _trace(self, frame: Any, event: str, arg: Any) -> Any:
+        if self.previous_trace is not None:
+            previous = self.previous_trace if event == "call" else self.previous_frames.get(id(frame))
+            if previous is not None:
+                self.previous_frames[id(frame)] = previous(frame, event, arg)
+            if event == "return":
+                self.previous_frames.pop(id(frame), None)
+        if event == "line":
+            code = frame.f_code
+            key = (code.co_filename, frame.f_lineno, code.co_name)
+            self.lines[key] = self.lines.get(key, 0) + 1
+        return self._trace
 
     def stop(self) -> None:
-        self._stop.set()
-        self._thread.join()
-        wall_elapsed_ms = (time.perf_counter() - self.wall_start) * 1000.0
-        process_cpu_elapsed_ms = (time.process_time() - self.process_cpu_start) * 1000.0
-        total_samples = sum(self.samples.values())
-        top = []
-        for (filename, line, function), count in sorted(
-            self.samples.items(), key=lambda item: item[1], reverse=True
-        )[:32]:
-            top.append(
-                {
-                    "file": filename,
-                    "line": line,
-                    "function": function,
-                    "source": linecache.getline(filename, line).strip(),
-                    "samples": count,
-                    "percent": round((count * 100.0 / total_samples), 2) if total_samples else 0.0,
-                }
-            )
+        sys.settrace(self.previous_trace)
+        self.previous_frames.clear()
+        total = sum(self.lines.values())
+        top = [
+            {
+                "file": filename,
+                "line": line,
+                "function": function,
+                "source": linecache.getline(filename, line).strip(),
+                "executions": count,
+                "percent": round(count * 100.0 / total, 2) if total else 0.0,
+            }
+            for (filename, line, function), count in sorted(
+                self.lines.items(), key=lambda item: item[1], reverse=True
+            )[:32]
+        ]
         control(
             type="CpuLineProfileSummary",
             phase=self.phase,
             request_id=self.request_id,
             model_id=self.model_id,
-            interval_ms=round(self.interval_secs * 1000.0, 3),
-            wall_elapsed_ms=round(wall_elapsed_ms, 3),
-            process_cpu_elapsed_ms=round(process_cpu_elapsed_ms, 3),
-            process_cpu_over_wall=round(process_cpu_elapsed_ms / wall_elapsed_ms, 4)
-            if wall_elapsed_ms > 0.0
-            else 0.0,
-            total_samples=total_samples,
+            measurement="executed_python_lines",
+            total_line_events=total,
             top=top,
         )
 
 
-def start_cpu_line_sampler(
+def start_cpu_line_profiler(
     *,
     phase: str,
     request_id: int | None,
     model_id: str | None,
-) -> CpuLineSampler | None:
+) -> CpuLineProfiler | None:
     raw = os.environ.get("MYELIN_CPU_LINE_PROFILE")
     if not env_flag("MYELIN_CPU_LINE_PROFILE", False):
         control(
@@ -117,26 +100,19 @@ def start_cpu_line_sampler(
             env_value=raw,
         )
         return None
-    interval_ms = float(os.environ.get("MYELIN_CPU_LINE_PROFILE_INTERVAL_MS", "2"))
-    interval_secs = max(0.0005, interval_ms / 1000.0)
     control(
         type="CpuLineProfileStarted",
         phase=phase,
         request_id=request_id,
         model_id=model_id,
-        interval_ms=round(interval_secs * 1000.0, 3),
+        measurement="executed_python_lines",
     )
-    return CpuLineSampler(
-        phase=phase,
-        request_id=request_id,
-        model_id=model_id,
-        interval_secs=interval_secs,
-    )
+    return CpuLineProfiler(phase=phase, request_id=request_id, model_id=model_id)
 
 
-def stop_cpu_line_sampler(sampler: CpuLineSampler | None) -> None:
-    if sampler is not None:
-        sampler.stop()
+def stop_cpu_line_profiler(profiler: CpuLineProfiler | None) -> None:
+    if profiler is not None:
+        profiler.stop()
 
 
 def env_flag(name: str, default: bool = True) -> bool:
@@ -144,36 +120,6 @@ def env_flag(name: str, default: bool = True) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() not in {"0", "false", "no", "off"}
-
-
-def benchmark_stamp() -> dict[str, Any]:
-    global _benchmark_seq
-    _benchmark_seq += 1
-    pid = os.getpid()
-    wall_ms = time.time_ns() // 1_000_000
-    mono_ms = int((time.monotonic() - _benchmark_start) * 1000)
-    return {
-        "schema": BENCHMARK_SCHEMA,
-        "schema_version": BENCHMARK_SCHEMA,
-        "component": "tinygrad-worker",
-        "producer_component": "tinygrad-worker",
-        "producer_instance_id": os.environ.get(
-            "MYELIN_BENCHMARK_PRODUCER_INSTANCE",
-            f"tinygrad-worker:{pid}",
-        ),
-        "producer_process_id": pid,
-        "pid": pid,
-        "seq": _benchmark_seq,
-        "producer_sequence": _benchmark_seq,
-        "wall_unix_ms": wall_ms,
-        "wall_clock_unix_ms": wall_ms,
-        "mono_ms": mono_ms,
-        "monotonic_ms": mono_ms,
-        "clock_source": {
-            "wall": "time.time_ns_unix_ms",
-            "monotonic": "time.monotonic_process_elapsed_ms",
-        },
-    }
 
 
 def env_int(name: str) -> int | None:
@@ -186,45 +132,9 @@ def env_int(name: str) -> int | None:
         return None
 
 
-def telemetry_endpoint_snapshot() -> dict[str, Any]:
-    return {
-        "role": "python-worker-stdio-json-bridge",
-        "transport": "stdout-json-lines",
-        "endpoint_identity": os.environ.get("MYELIN_TELEMETRY_ENDPOINT_ID", "worker-stdio-bridge"),
-        "configured_source": "worker-node-env",
-        "resolved_source": "TinygradWorker::spawn environment",
-        "authentication_present": False,
-        "tls_present": False,
-        "relay_mode": os.environ.get("MYELIN_IROH_RELAY_MODE"),
-        "endpoint_addr_mask": os.environ.get("MVP_IROH_ENDPOINT_ADDR_MASK"),
-        "connectivity_result": "configured",
-    }
-
-
-def apply_canonical_envelope(event: dict[str, Any]) -> None:
-    benchmark = event.setdefault("benchmark", benchmark_stamp())
-    event.setdefault("schema_version", BENCHMARK_SCHEMA)
-    event.setdefault("event_type", event.get("type"))
-    event.setdefault("event_name", event.get("phase", event.get("type")))
-    event.setdefault("producer_component", benchmark.get("producer_component", "tinygrad-worker"))
-    event.setdefault("producer_instance_id", benchmark.get("producer_instance_id"))
-    event.setdefault("producer_process_id", benchmark.get("producer_process_id", os.getpid()))
-    event.setdefault("producer_sequence", benchmark.get("producer_sequence", benchmark.get("seq")))
-    event.setdefault("wall_clock_unix_ms", benchmark.get("wall_clock_unix_ms", benchmark.get("wall_unix_ms")))
-    event.setdefault("monotonic_ms", benchmark.get("monotonic_ms", benchmark.get("mono_ms")))
-    event.setdefault("clock_source", benchmark.get("clock_source"))
-    event.setdefault("telemetry_endpoint", telemetry_endpoint_snapshot())
-    event.setdefault(
-        "span_id",
-        f"{event.get('producer_instance_id')}:{event.get('producer_sequence')}:{event.get('event_name')}",
-    )
-    if "parent_span_id" not in event:
-        request_id = event.get("request_id")
-        event["parent_span_id"] = f"request:{request_id}" if request_id is not None else None
-
-
 def control(**event: Any) -> None:
-    apply_canonical_envelope(event)
+    if current_command_id is not None:
+        event.setdefault("command_id", current_command_id)
     if (run_id := env_int("MYELIN_RUN_ID")) is not None:
         event.setdefault("run_id", run_id)
     if (node_id := env_int("MYELIN_LOGICAL_NODE_ID")) is not None:
@@ -278,7 +188,6 @@ def initialize(cmd: dict[str, Any]) -> None:
         arena_bytes = int(os.environ.get("MYELIN_ARENA_BYTES", "0") or "0")
         if arena_bytes > 0:
             arena = mmap.mmap(int(arena_fd), arena_bytes)
-    started = time.monotonic()
     control(type="TinygradImportStarted", requested_device=device, env_DEV=os.environ.get("DEV"))
     from tinygrad import Tensor as TinyTensor, dtypes as tiny_dtypes
 
@@ -293,7 +202,6 @@ def initialize(cmd: dict[str, Any]) -> None:
         pid=os.getpid(),
         backend={"requested_device": device, "env_DEV": os.environ.get("DEV"), "tinygrad_device": device},
         cuda_probe=value,
-        elapsed_ms=int((time.monotonic() - started) * 1000),
     )
 
 
@@ -377,29 +285,23 @@ def fetch_whole(source: dict[str, Any]) -> Path:
         return target
 
     partial = target.with_name(target.name + ".partial")
-    started = time.monotonic()
     req = urllib.request.Request(url, headers=request_headers())
     control(type="GgufDownloadStarted", url=url, path=str(target))
     try:
-        with urllib.request.urlopen(req, timeout=60) as response, partial.open("wb") as out:
+        with urllib.request.urlopen(req) as response, partial.open("wb") as out:
             total = int(response.headers.get("Content-Length") or 0)
             done = 0
-            last_event = 0.0
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
                 out.write(chunk)
                 done += len(chunk)
-                now = time.monotonic()
-                if now - last_event >= float(os.environ.get("MYELIN_DOWNLOAD_PROGRESS_SECS", "5")):
-                    control(
-                        type="GgufDownloadProgress",
-                        bytes_done=done,
-                        bytes_total=total,
-                        elapsed_ms=int((now - started) * 1000),
-                    )
-                    last_event = now
+                control(
+                    type="GgufDownloadProgress",
+                    bytes_done=done,
+                    bytes_total=total,
+                )
         partial.replace(target)
     except Exception as exc:
         try:
@@ -412,7 +314,6 @@ def fetch_whole(source: dict[str, Any]) -> Path:
         path=str(target),
         bytes=target.stat().st_size,
         cache_hit=False,
-        elapsed_ms=int((time.monotonic() - started) * 1000),
         url=url,
     )
     return target
@@ -642,7 +543,6 @@ def load_pipeline_stage_model(
 
 def load_weights(cmd: dict[str, Any]) -> None:
     global model, tokenizer
-    started = time.monotonic()
     model_id = str(cmd["model_id"])
     source = cmd["gguf_source"]
     control(
@@ -738,7 +638,6 @@ def load_weights(cmd: dict[str, Any]) -> None:
         path=str(path),
         layer_start=layer_start,
         layer_end_exclusive=layer_end_exclusive,
-        elapsed_ms=int((time.monotonic() - started) * 1000),
     )
 
 
@@ -805,7 +704,6 @@ def decode_greedy_device_resident(
     request_id: int | None,
     model_id: str | None,
     progress_every: int,
-    decode_started_at: float,
 ) -> list[int]:
     if max_tokens <= 0:
         return []
@@ -852,7 +750,6 @@ def decode_greedy_device_resident(
                 model_id=model_id,
                 token_index=1,
                 prompt_tokens=len(prompt_tokens),
-                first_token_elapsed_ms=int((time.monotonic() - decode_started_at) * 1000),
             )
         elif progress_every > 0 and tokens_generated % progress_every == 0:
             control(
@@ -883,7 +780,6 @@ def infer_prompt(cmd: dict[str, Any]) -> None:
     max_tokens = int(cmd.get("max_tokens", 1))
     request_id_raw = cmd.get("request_id")
     request_id = int(request_id_raw) if request_id_raw is not None else None
-    started = time.monotonic()
     control(
         type="PromptStarted",
         request_id=request_id,
@@ -892,7 +788,6 @@ def infer_prompt(cmd: dict[str, Any]) -> None:
         prompt_chars=len(prompt),
         max_tokens=max_tokens,
     )
-    encode_started = time.monotonic()
     model_prompt, prompt_template = model_prompt_text(prompt)
     control(
         type="PromptEncodeStarted",
@@ -909,10 +804,8 @@ def infer_prompt(cmd: dict[str, Any]) -> None:
         model_prompt_bytes=len(model_prompt.encode("utf-8")),
         prompt_template=prompt_template,
         prompt_tokens=len(prompt_tokens),
-        elapsed_ms=int((time.monotonic() - encode_started) * 1000),
     )
     progress_every = int(os.environ.get("MYELIN_TOKEN_PROGRESS_EVERY", "16") or "16")
-    decode_started = time.monotonic()
     control(
         type="DecodeStarted",
         request_id=request_id,
@@ -921,7 +814,7 @@ def infer_prompt(cmd: dict[str, Any]) -> None:
         max_tokens=max_tokens,
         decode_impl="device_resident_greedy",
     )
-    cpu_sampler = start_cpu_line_sampler(
+    cpu_profiler = start_cpu_line_profiler(
         phase="decode",
         request_id=request_id,
         model_id=loaded.get("model_id"),
@@ -933,19 +826,16 @@ def infer_prompt(cmd: dict[str, Any]) -> None:
             request_id=request_id,
             model_id=loaded.get("model_id"),
             progress_every=progress_every,
-            decode_started_at=decode_started,
         )
     finally:
-        stop_cpu_line_sampler(cpu_sampler)
+        stop_cpu_line_profiler(cpu_profiler)
     control(
         type="DecodeReady",
         request_id=request_id,
         model_id=loaded.get("model_id"),
         prompt_tokens=len(prompt_tokens),
         tokens_generated=len(generated),
-        elapsed_ms=int((time.monotonic() - decode_started) * 1000),
     )
-    text_decode_started = time.monotonic()
     control(type="TextDecodeStarted", request_id=request_id, model_id=loaded.get("model_id"), tokens_generated=len(generated))
     raw_text = tokenizer.decode(generated) if generated else ""
     text = strip_chat_stop_markers(raw_text)
@@ -955,7 +845,6 @@ def infer_prompt(cmd: dict[str, Any]) -> None:
         model_id=loaded.get("model_id"),
         tokens_generated=len(generated),
         text_bytes=len(text.encode("utf-8")),
-        elapsed_ms=int((time.monotonic() - text_decode_started) * 1000),
     )
     control(
         type="PromptCompleted",
@@ -964,7 +853,6 @@ def infer_prompt(cmd: dict[str, Any]) -> None:
         prompt_tokens=prompt_tokens,
         generated_tokens=generated,
         text=text,
-        elapsed_ms=int((time.monotonic() - started) * 1000),
     )
 
 
@@ -1108,7 +996,6 @@ def ring_readable(cmd: dict[str, Any]) -> None:
     ring = rings[ring_id]
     if ring["direction"] != "ingress":
         fatal("WrongRingDirection", ring_id=ring_id, direction=ring["direction"])
-    started = time.monotonic()
     object_id, sequence, extent, flags, payload = parse_record(ring)
     handle = next_handle
     next_handle += 1
@@ -1134,7 +1021,6 @@ def ring_readable(cmd: dict[str, Any]) -> None:
         token_count=materialized.get("token_count"),
         hidden_dim=materialized.get("hidden_dim"),
         start_pos=materialized.get("start_pos"),
-        elapsed_ms=int((time.monotonic() - started) * 1000),
     )
 
 
@@ -1168,7 +1054,6 @@ def write_record(ring: dict[str, Any], object_id: int, sequence: int, payload: b
 def execute_step(cmd: dict[str, Any]) -> None:
     if not role:
         fatal("RoleNotConfigured")
-    step_started = time.monotonic()
     handle = int(cmd["input_handle_id"])
     obj = device_objects.get(handle)
     if obj is None:
@@ -1182,11 +1067,6 @@ def execute_step(cmd: dict[str, Any]) -> None:
     final_stage = bool(cmd.get("final_stage"))
     input_kind = obj.get("kind")
     input_extent = int(obj.get("extent", 0))
-    validation_ready = time.monotonic()
-    input_prepare_ms = 0
-    forward_ms = 0
-    realize_ms = 0
-    payload_pack_ms = 0
     execution_backend = "pipeline_stage"
     if not isinstance(model, PipelineStageTinygradModel):
         execution_backend = "full_transformer"
@@ -1196,51 +1076,29 @@ def execute_step(cmd: dict[str, Any]) -> None:
             fatal("FullTransformerInputUnsupported", step_id=int(cmd["step_id"]), kind=input_kind)
         if int(obj.get("flags", 0)) & FLAG_BEGIN_SEQUENCE and hasattr(model, "forward_jit"):
             model.forward_jit.reset()
-        forward_started = time.monotonic()
         token_array = model(obj["tensor"], int(obj.get("start_pos", 0))).realize().numpy().reshape(-1)
-        forward_ready = time.monotonic()
-        forward_ms = int((forward_ready - forward_started) * 1000)
         token = int(token_array[0])
-        payload_started = time.monotonic()
         payload = struct.pack("<I", token)
         output_kind = "token"
         flags = 1 if token == int(loaded.get("eos_token_id", 0)) else 0
-        payload_pack_ms = int((time.monotonic() - payload_started) * 1000)
     else:
         if final_stage != bool(getattr(model, "final_stage", False)):
             fatal("FinalStageMismatch", command_final_stage=final_stage, model_final_stage=bool(getattr(model, "final_stage", False)))
-        input_started = time.monotonic()
         input_tensor = model.token_hidden(obj["tensor"]) if input_kind == "tokens" else obj["tensor"]
-        input_ready = time.monotonic()
-        input_prepare_ms = int((input_ready - input_started) * 1000)
-        forward_started = time.monotonic()
         hidden = model.forward_hidden(input_tensor, int(obj.get("start_pos", 0)))
-        forward_ready = time.monotonic()
-        forward_ms = int((forward_ready - forward_started) * 1000)
         if final_stage:
-            realize_started = time.monotonic()
             token_array = model.next_token(hidden).realize().numpy().reshape(-1)
-            realize_ready = time.monotonic()
-            realize_ms = int((realize_ready - realize_started) * 1000)
             token = int(token_array[0])
-            payload_started = time.monotonic()
             payload = struct.pack("<I", token)
             output_kind = "token"
             flags = 1 if token == int(loaded.get("eos_token_id", 0)) else 0
-            payload_pack_ms = int((time.monotonic() - payload_started) * 1000)
         else:
             import numpy as np
 
-            realize_started = time.monotonic()
             activation = hidden.realize().numpy().astype(np.float16, copy=False)
-            realize_ready = time.monotonic()
-            realize_ms = int((realize_ready - realize_started) * 1000)
-            payload_started = time.monotonic()
             payload = activation.tobytes()
             output_kind = "activation"
             flags = 0
-            payload_pack_ms = int((time.monotonic() - payload_started) * 1000)
-    compute_ready = time.monotonic()
     committed = write_record(
         ring,
         int(cmd["output_object_id"]),
@@ -1248,7 +1106,6 @@ def execute_step(cmd: dict[str, Any]) -> None:
         payload,
         flags,
     )
-    write_ready = time.monotonic()
     control(
         type="StepExecuted",
         step_id=int(cmd["step_id"]),
@@ -1269,14 +1126,6 @@ def execute_step(cmd: dict[str, Any]) -> None:
         input_object_id=int(cmd["input_object_id"]),
         input_sequence=int(cmd["input_sequence"]),
         input_edge_id=obj.get("edge_id"),
-        input_prepare_ms=input_prepare_ms,
-        model_forward_ms=forward_ms,
-        output_realize_ms=realize_ms,
-        payload_pack_ms=payload_pack_ms,
-        validation_ms=int((validation_ready - step_started) * 1000),
-        stage_execution_ms=int((compute_ready - step_started) * 1000),
-        record_write_ms=int((write_ready - compute_ready) * 1000),
-        elapsed_ms=int((write_ready - step_started) * 1000),
     )
 
 
@@ -1287,7 +1136,6 @@ def release_device_object(cmd: dict[str, Any]) -> None:
 
 
 def encode_prompt(cmd: dict[str, Any]) -> None:
-    started = time.monotonic()
     prompt = str(cmd.get("prompt", ""))
     if tokenizer is not None:
         model_prompt, _ = model_prompt_text(prompt)
@@ -1301,12 +1149,10 @@ def encode_prompt(cmd: dict[str, Any]) -> None:
         tokens=tokens,
         prompt_bytes=len(prompt.encode("utf-8")),
         model_prompt_bytes=len(model_prompt.encode("utf-8")),
-        elapsed_ms=int((time.monotonic() - started) * 1000),
     )
 
 
 def decode_tokens(cmd: dict[str, Any]) -> None:
-    started = time.monotonic()
     tokens = [int(token) for token in cmd.get("tokens", [])]
     if tokenizer is not None:
         text = strip_chat_stop_markers(tokenizer.decode(tokens))
@@ -1318,44 +1164,12 @@ def decode_tokens(cmd: dict[str, Any]) -> None:
         text=text,
         tokens=len(tokens),
         text_bytes=len(text.encode("utf-8")),
-        elapsed_ms=int((time.monotonic() - started) * 1000),
     )
 
 
 def shutdown_worker(_: dict[str, Any]) -> None:
     control(type="WorkerStopped", reason="Graceful")
     raise SystemExit(0)
-
-
-def emit_python_telemetry_preflight() -> None:
-    endpoint = telemetry_endpoint_snapshot()
-    control(
-        type="PythonTelemetryConfigured",
-        phase="PythonTelemetryConfigured",
-        status="configured",
-        endpoint=endpoint,
-    )
-    control(
-        type="PythonTelemetryConnected",
-        phase="PythonTelemetryConnected",
-        status="ready",
-        endpoint=endpoint,
-    )
-    synthetic_id = f"python-{os.getpid()}-{_benchmark_seq + 1}"
-    control(
-        type="PythonTelemetrySyntheticEventSent",
-        phase="PythonTelemetrySyntheticEventSent",
-        status="sent",
-        endpoint=endpoint,
-        synthetic_id=synthetic_id,
-    )
-    control(
-        type="PythonTelemetrySyntheticEventObserved",
-        phase="PythonTelemetrySyntheticEventObserved",
-        status="observed",
-        endpoint=endpoint,
-        synthetic_id=synthetic_id,
-    )
 
 
 HANDLERS = {
@@ -1373,13 +1187,12 @@ HANDLERS = {
     "ShutdownWorker": shutdown_worker,
 }
 
-emit_python_telemetry_preflight()
-
 for raw in sys.stdin:
     if not raw.strip():
         continue
     try:
         command = json.loads(raw)
+        current_command_id = command.get("command_id")
         handler = HANDLERS.get(command.get("type"))
         if handler is None:
             fatal("UnknownCommand", command=command.get("type"))

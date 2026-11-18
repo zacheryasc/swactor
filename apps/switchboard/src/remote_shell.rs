@@ -12,16 +12,12 @@ use iroh::{EndpointAddr, RelayUrl};
 #[cfg(not(test))]
 use iroh::endpoint::Connection;
 use iroh_driver::IrohDriver;
-use swactor::actor::{ActorAddress, ActorInterface, Ctx};
-use swactor::runtime::{ExternalSender, Runtime};
 use swactor_engine::{BlockingWorkSender, EngineHandle, TaskSpawner};
 use swactor_process::{
-    ExitStatus, ProcessCommand, ProcessOutput, ProcessOutputConfig, ProcessSpec, ProcessStdin,
-    TerminalInput, TerminalSize, send_process_command, spawn_local_process_with_stdin,
-    spawn_local_terminal,
+    ExitStatus, ProcessOutput, ProcessOutputStream, ProcessSpec, ProcessStdin,
+    TerminalInput, TerminalSize, spawn_process_stream, spawn_terminal_stream,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
 
 #[cfg(not(test))]
 use crate::cluster::Membership;
@@ -36,12 +32,13 @@ pub struct Service {
     #[cfg(not(test))]
     pub tasks: TaskSpawner,
     pub clock: EngineHandle,
-    pub runtime: Runtime,
     pub driver: Arc<IrohDriver>,
     #[cfg(not(test))]
     pub membership: Membership,
     #[cfg(not(test))]
     pub operator: PublicKey,
+    #[cfg(not(test))]
+    pub names: Option<Arc<crate::names::NameBindings>>,
     pub name: String,
     pub shell: String,
 }
@@ -106,9 +103,9 @@ impl Service {
         };
         ensure!(target == self.driver.listen_addr(), "shell request targets another node");
         let mut session = start_session(
-            &self.runtime, self.clock.blocking_work_sender(), shell_spec(&self.shell, size.is_some()), size,
-        ).await?;
-        match session.events.next().await? {
+            self.clock.blocking_work_sender(), shell_spec(&self.shell, size.is_some()), size,
+        )?;
+        match session.events.recv().await.context("remote shell ended before starting")? {
             ProcessOutput::Started { .. } => {}
             ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error } => bail!("{error}"),
             _ => bail!("remote shell ended before starting"),
@@ -118,7 +115,7 @@ impl Service {
         // independent output pump. Dropping either request cancels its child.
         tokio::select! {
             result = receive_input(recv, &mut session.input) => result,
-            result = session_output(send, &mut session.events, &mut session.cancel) => result,
+            result = session_output(send, &mut session.events) => result,
         }
     }
 
@@ -147,6 +144,10 @@ impl Service {
     #[cfg(not(test))]
     async fn resolve(&self, target: &str) -> Result<PublicKey> {
         if let Ok(peer) = target.parse::<PublicKey>() { return Ok(peer); }
+        let names = self.names.as_ref().context("name selection requires the operator")?;
+        if let Some(peer) = names.lookup(target) {
+            return Ok(peer);
+        }
         let peers: Vec<_> = self.membership.borrow().iter()
             .filter(|(peer, state)| **state == MemberState::Alive && **peer != self.driver.node_id())
             .map(|(peer, _)| *peer).collect();
@@ -160,7 +161,23 @@ impl Service {
                 }
             }
         }
-        found.with_context(|| format!("no reachable node named {target}; check the dashboard or use its public node ID"))
+        let peer = found.with_context(|| format!("no reachable node named {target}; check the dashboard or use its public node ID"))?;
+        self.update_name(target.to_owned(), Some(peer)).await?;
+        Ok(peer)
+    }
+
+    #[cfg(not(test))]
+    async fn update_name(&self, name: String, peer: Option<PublicKey>) -> Result<()> {
+        let names = self.names.as_ref().context("name changes require the operator")?.clone();
+        let (done, receive) = tokio::sync::oneshot::channel();
+        self.clock.blocking_work_sender().submit(Box::new(move || {
+            let result = match peer {
+                Some(peer) => names.remember(name, peer).map(|_| ()),
+                None => names.forget(&name),
+            };
+            let _ = done.send(result);
+        })).map_err(|_| anyhow::anyhow!("operator engine stopped before persisting the name"))?;
+        receive.await.context("operator name persistence stopped")?
     }
 
     #[cfg(not(test))]
@@ -171,6 +188,11 @@ impl Service {
             let (target, size) = match request {
                 Some(Frame::Open { target }) => (target, None),
                 Some(Frame::OpenTerminal { target, size }) => (target, Some(size)),
+                Some(Frame::ForgetName { name }) => {
+                    self.update_name(name, None).await?;
+                    write_frame(&mut stream, &Frame::Ready).await?;
+                    return Ok(());
+                }
                 _ => bail!("expected a shell open request"),
             };
             let peer = self.resolve(&target).await?;
@@ -282,147 +304,21 @@ impl Drop for ConnectionGuard {
     fn drop(&mut self) { self.0.close(0u32.into(), b"shell request complete"); }
 }
 
-struct ProcessGuard {
-    sender: ExternalSender,
-    process: Option<ActorAddress>,
-}
-impl Drop for ProcessGuard {
-    fn drop(&mut self) {
-        if let Some(process) = self.process.take() {
-            let _ = send_process_command(&self.sender, process, ProcessCommand::Cancel);
-        }
-    }
-}
-
-struct SessionActorGuard {
-    runtime: Runtime,
-    actor: ActorAddress,
-}
-impl Drop for SessionActorGuard {
-    fn drop(&mut self) { let _ = self.runtime.stop_actor(self.actor); }
-}
-
-struct SessionInput {
-    input: ShellInput,
-    cancel: ProcessGuard,
-}
-
 struct ShellSession {
-    _actor: SessionActorGuard,
     input: ShellInput,
-    cancel: ProcessGuard,
-    events: SessionEvents,
+    events: ProcessOutputStream,
 }
 
-struct SessionEvents {
-    events: mpsc::Receiver<ProcessOutput>,
-    failure: Option<oneshot::Receiver<String>>,
-}
-impl SessionEvents {
-    async fn next(&mut self) -> Result<ProcessOutput> {
-        loop {
-            let failure = async {
-                match self.failure.as_mut() {
-                    Some(failure) => failure.await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                biased;
-                result = failure => {
-                    self.failure = None;
-                    // Normal actor completion drops the notifier. Its ordered
-                    // event channel still owns all output and the actual exit.
-                    if let Ok(error) = result { bail!("{error}"); }
-                }
-                event = self.events.recv() => return event.context("remote shell ended without an exit status"),
-            }
-        }
-    }
-}
-
-async fn start_session(
-    runtime: &Runtime, blocking: BlockingWorkSender, spec: ProcessSpec, size: Option<TerminalSize>,
+fn start_session(
+    blocking: BlockingWorkSender, spec: ProcessSpec, size: Option<TerminalSize>,
 ) -> Result<ShellSession> {
-    let (handoff, receive) = oneshot::channel();
-    let (events, output) = mpsc::channel(256);
-    let (failure, failed) = oneshot::channel();
-    let actor = runtime.spawn(ShellSessionActor {
-        blocking, sender: runtime.create_sender(), spec: Some(spec), size,
-        handoff: Some(handoff), events, failure: Some(failure), process: None, cancel: None,
-    }).map_err(|error| anyhow::anyhow!("start shell session actor: {error:?}"))?;
-    let actor = SessionActorGuard { runtime: runtime.clone(), actor };
-    let input = receive.await.context("shell startup abandoned")?.map_err(anyhow::Error::msg)?;
-    Ok(ShellSession {
-        _actor: actor, input: input.input, cancel: input.cancel,
-        events: SessionEvents { events: output, failure: Some(failed) },
-    })
-}
-
-struct ShellSessionActor {
-    blocking: BlockingWorkSender,
-    sender: ExternalSender,
-    spec: Option<ProcessSpec>,
-    size: Option<TerminalSize>,
-    handoff: Option<oneshot::Sender<Result<SessionInput, String>>>,
-    events: mpsc::Sender<ProcessOutput>,
-    failure: Option<oneshot::Sender<String>>,
-    process: Option<ActorAddress>,
-    cancel: Option<ProcessGuard>,
-}
-
-impl ActorInterface for ShellSessionActor {
-    type Incoming = ProcessOutput;
-    type Response = ();
-
-    fn on_start(&mut self, ctx: &Ctx<'_>) {
-        let spec = self.spec.take().expect("single session start");
-        let output = ProcessOutputConfig::disabled(ctx.self_addr());
-        let spawned = match self.size {
-            Some(size) => spawn_local_terminal(&self.blocking, ctx, &self.sender, spec, size, output)
-                .map(|(process, input)| (process, ShellInput::Terminal(input))),
-            None => spawn_local_process_with_stdin(&self.blocking, ctx, &self.sender, spec, output)
-                .map(|(process, input)| (process, ShellInput::Pipe(input))),
-        };
-        match spawned {
-            Ok((process, input)) => {
-                // Own cancellation before the handoff can fail or be abandoned.
-                self.cancel = Some(ProcessGuard { sender: self.sender.clone(), process: Some(process) });
-                self.process = Some(process);
-                let input = SessionInput { input, cancel: self.cancel.take().expect("installed process guard") };
-                if self.handoff.take().expect("single startup handoff").send(Ok(input)).is_err() {
-                    ctx.stop_self();
-                }
-            }
-            Err(error) => {
-                let _ = self.handoff.take().expect("single startup handoff").send(Err(format!("start remote shell: {error:?}")));
-                ctx.stop_self();
-            }
-        }
-    }
-
-    fn handle(&mut self, ctx: &Ctx<'_>, message: ProcessOutput) {
-        let terminal = matches!(message, ProcessOutput::Exited { .. } | ProcessOutput::SpawnFailed { .. } | ProcessOutput::Error { .. });
-        if terminal { self.process = None; }
-        match self.events.try_send(message) {
-            Ok(()) if !terminal => return,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                if let Some(failure) = self.failure.take() {
-                    let _ = failure.send("remote output consumer stalled".to_owned());
-                }
-            }
-            _ => {}
-        }
-        ctx.stop_self();
-    }
-
-    fn on_stop(&mut self, _ctx: &Ctx<'_>) {
-        self.handoff.take();
-        self.cancel.take();
-        if let Some(process) = self.process.take() {
-            let _ = send_process_command(&self.sender, process, ProcessCommand::Cancel);
-        }
-    }
+    let (events, input) = match size {
+        Some(size) => spawn_terminal_stream(&blocking, spec, size)
+            .map(|(events, input)| (events, ShellInput::Terminal(input))),
+        None => spawn_process_stream(&blocking, spec)
+            .map(|(events, input)| (events, ShellInput::Pipe(input))),
+    }.map_err(|error| anyhow::anyhow!("start remote shell: {error}"))?;
+    Ok(ShellSession { input, events })
 }
 
 async fn receive_input<R: AsyncRead + Unpin>(reader: &mut R, input: &mut ShellInput) -> Result<()> {
@@ -459,14 +355,13 @@ async fn receive_input<R: AsyncRead + Unpin>(reader: &mut R, input: &mut ShellIn
 }
 
 async fn session_output<W: AsyncWrite + Unpin>(
-    writer: &mut W, events: &mut SessionEvents, cancel: &mut ProcessGuard,
+    writer: &mut W, events: &mut ProcessOutputStream,
 ) -> Result<()> {
     loop {
-        let frame = match events.next().await? {
+        let frame = match events.recv().await.context("remote shell ended without an exit status")? {
             ProcessOutput::Stdout(bytes) => Frame::Stdout(bytes),
             ProcessOutput::Stderr(bytes) => Frame::Stderr(bytes),
             ProcessOutput::Exited { status } => {
-                cancel.process = None;
                 let code = match status { ExitStatus::Code(code) => code, ExitStatus::Signal(signal) => 128 + signal, ExitStatus::Unknown => 1 };
                 write_frame(writer, &Frame::Exit(code)).await?;
                 return Ok(());
@@ -518,6 +413,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use swactor::runtime::RuntimeParts;
+    use swactor::runtime::Runtime;
     use swactor_engine::{Engine, TokioBackend, TokioConfig};
     use tokio::io::AsyncWriteExt;
 
@@ -536,7 +432,7 @@ mod tests {
     }
 
     fn run<F: Future<Output = ()> + Send + 'static>(
-        engine: &Engine, runtime: Runtime, tasks: TaskSpawner,
+        engine: &Engine, _runtime: Runtime, tasks: TaskSpawner,
         test: impl FnOnce(Arc<Service>) -> F + Send + 'static,
     ) {
         let driver = Arc::new(IrohDriver::with_engine(tasks.clone(), engine.handle(),
@@ -546,7 +442,7 @@ mod tests {
             }
         ).unwrap());
         let service = Arc::new(Service {
-            clock: engine.handle(), runtime,
+            clock: engine.handle(),
             driver, name: "test".to_owned(), shell: String::new(),
         });
         crate::test_support::run(tasks, async move {
@@ -572,9 +468,8 @@ mod tests {
         match role.as_str() {
             "overflow" => {
                 let mut output = std::io::stdout().lock();
-                // A finite burst exceeds the adapter's 256 events even at the
-                // process reader's maximum chunk size, then leaves a live child
-                // to cancel. Do not turn this into a core-queue throughput test.
+                // Exceeds the native-reader admission bound, without requiring
+                // any actor mailbox to transport the burst.
                 for _ in 0..1024 { output.write_all(&[b'x'; 4096]).unwrap(); }
                 output.flush().unwrap();
                 let mut eof = Vec::new();
@@ -735,15 +630,15 @@ mod tests {
     #[test]
     fn terminal_session_keeps_shell_state_and_applies_resize() {
         run!(|service| async move {
-            let mut session = start_session(&service.runtime, service.clock.blocking_work_sender(),
-                shell_spec("/bin/sh", true), Some(TerminalSize { rows: 24, cols: 80 })).await.unwrap();
-            assert!(matches!(session.events.next().await.unwrap(), ProcessOutput::Started { .. }));
+            let mut session = start_session(service.clock.blocking_work_sender(),
+                shell_spec("/bin/sh", true), Some(TerminalSize { rows: 24, cols: 80 })).unwrap();
+            assert!(matches!(session.events.recv().await.unwrap(), ProcessOutput::Started { .. }));
             let (mut source, mut reader) = tokio::io::duplex(128);
             let (mut writer, mut destination) = tokio::io::duplex(128);
             let pump = async {
                 tokio::select! {
                     result = receive_input(&mut reader, &mut session.input) => panic!("input preempted terminal output: {result:?}"),
-                    result = session_output(&mut writer, &mut session.events, &mut session.cancel) => result.unwrap(),
+                    result = session_output(&mut writer, &mut session.events) => result.unwrap(),
                 }
             };
             let peer = async {
@@ -777,9 +672,9 @@ mod tests {
     #[test]
     fn terminal_eof_cancels_instead_of_leaving_an_interactive_child() {
         run!(|service| async move {
-            let mut session = start_session(&service.runtime, service.clock.blocking_work_sender(),
-                shell_spec("/bin/sh", true), Some(TerminalSize { rows: 24, cols: 80 })).await.unwrap();
-            let ProcessOutput::Started { pid } = session.events.next().await.unwrap() else { panic!("not started"); };
+            let mut session = start_session(service.clock.blocking_work_sender(),
+                shell_spec("/bin/sh", true), Some(TerminalSize { rows: 24, cols: 80 })).unwrap();
+            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else { panic!("not started"); };
             let identity = ChildIdentity::open(pid);
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &Frame::StdinClosed).await.unwrap();
@@ -792,14 +687,14 @@ mod tests {
     #[test]
     fn member_output_remains_live_and_eof_drains_the_real_exit() {
         run!(|service| async move {
-            let mut session = start_session(&service.runtime, service.clock.blocking_work_sender(), child_spec("echo"), None).await.unwrap();
-            assert!(matches!(session.events.next().await.unwrap(), ProcessOutput::Started { .. }));
+            let mut session = start_session(service.clock.blocking_work_sender(), child_spec("echo"), None).unwrap();
+            assert!(matches!(session.events.recv().await.unwrap(), ProcessOutput::Started { .. }));
             let (mut source, mut reader) = tokio::io::duplex(64);
             let (mut writer, mut destination) = tokio::io::duplex(64);
             let pump = async {
                 tokio::select! {
                     result = receive_input(&mut reader, &mut session.input) => panic!("stdin preempted output: {result:?}"),
-                    result = session_output(&mut writer, &mut session.events, &mut session.cancel) => result.unwrap(),
+                    result = session_output(&mut writer, &mut session.events) => result.unwrap(),
                 }
             };
             let peer = async {
@@ -832,8 +727,8 @@ mod tests {
     #[test]
     fn broken_stdin_does_not_mask_a_real_nonzero_exit() {
         run!(|service| async move {
-            let mut session = start_session(&service.runtime, service.clock.blocking_work_sender(), child_spec("exit"), None).await.unwrap();
-            let ProcessOutput::Started { pid } = session.events.next().await.unwrap() else { panic!("not started"); };
+            let mut session = start_session(service.clock.blocking_work_sender(), child_spec("exit"), None).unwrap();
+            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else { panic!("not started"); };
             let identity = ChildIdentity::open(pid);
             session.input.write_all(b"x".to_vec()).await.unwrap();
             identity.wait();
@@ -843,7 +738,7 @@ mod tests {
             tokio::select! {
                 biased;
                 result = receive_input(&mut reader, &mut session.input) => panic!("input masked exit: {result:?}"),
-                result = session_output(&mut bytes, &mut session.events, &mut session.cancel) => result.unwrap(),
+                result = session_output(&mut bytes, &mut session.events) => result.unwrap(),
             }
             let mut reader = bytes.as_slice();
             while let Some(frame) = read_frame(&mut reader).await.unwrap() {
@@ -859,15 +754,15 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]
-    fn unconsumed_output_bridge_fails_explicitly_and_reaps_the_child() {
+    fn unconsumed_output_backpressures_and_owner_drop_reaps_the_child() {
         run!(|service| async move {
-            let mut session = start_session(&service.runtime, service.clock.blocking_work_sender(), child_spec("overflow"), None).await.unwrap();
-            let ProcessOutput::Started { pid } = session.events.next().await.unwrap() else { panic!("not started"); };
+            let mut session = start_session(service.clock.blocking_work_sender(), child_spec("overflow"), None).unwrap();
+            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else { panic!("not started"); };
             let identity = ChildIdentity::open(pid);
             session.input.write_all(b"x".to_vec()).await.unwrap();
-            // Deliberately do not consume the real child's bounded event bridge.
-            let failure = session.events.failure.take().unwrap().await.unwrap();
-            assert_eq!(failure, "remote output consumer stalled");
+            // The independent stream owner releases blocked output even while
+            // the caller retains the input endpoint.
+            drop(session.events);
             identity.wait();
             assert!(session.input.write_all(b"late".to_vec()).await.is_err());
         });

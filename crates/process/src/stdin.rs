@@ -134,9 +134,35 @@ enum InputTarget {
 }
 
 impl InputTarget {
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write_all(&mut self, bytes: &[u8], control: &InputControl) -> io::Result<()> {
         match self {
-            Self::Pipe(pipe) => pipe.write_all(bytes),
+            #[cfg(unix)]
+            Self::Pipe(pipe) => {
+                use std::os::fd::AsRawFd;
+                let mut remaining = bytes;
+                while !remaining.is_empty() {
+                    if control.closed.load(Ordering::Acquire) { return Err(closed_error()); }
+                    match pipe.write(remaining) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(count) => remaining = &remaining[count..],
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            let mut fd = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                            if unsafe { libc::poll(&mut fd, 1, 25) } < 0 {
+                                let error = io::Error::last_os_error();
+                                if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(windows)]
+            Self::Pipe(pipe) => {
+                let _ = control;
+                pipe.write_all(bytes)
+            }
             Self::Terminal(terminal) => terminal.write_all(bytes),
         }
     }
@@ -155,6 +181,15 @@ impl ProcessInput {
         blocking: &BlockingWorkSender,
         stdin: ChildStdin,
     ) -> io::Result<ProcessInputWriter> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = stdin.as_raw_fd();
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         self.spawn_target(blocking, InputTarget::Pipe(stdin))
     }
 
@@ -203,7 +238,7 @@ impl ProcessInput {
             match request {
                 InputRequest::Write(bytes, acknowledge) => {
                     // std::io::Write::write_all retries Interrupted without copying.
-                    let result = stdin.write_all(&bytes).and_then(|()| {
+                    let result = stdin.write_all(&bytes, &self.control).and_then(|()| {
                         if self.control.closed.load(Ordering::Acquire) {
                             Err(closed_error())
                         } else {

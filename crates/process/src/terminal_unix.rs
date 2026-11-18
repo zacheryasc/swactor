@@ -83,6 +83,10 @@ impl TerminalSession {
 
 pub(crate) struct TerminalReader(File);
 
+impl AsRawFd for TerminalReader {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd { self.0.as_raw_fd() }
+}
+
 impl Read for TerminalReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         loop {

@@ -53,6 +53,7 @@ impl CommandWake {
 pub(crate) struct ProcessThreadHandle {
     commands: Arc<SegQueue<ThreadCommand>>,
     wake: CommandWake,
+    events: ThreadEventSink,
     join: Option<OwnedIoThread<()>>,
 }
 
@@ -71,6 +72,13 @@ impl ProcessSupervisorThread {
         let thread_commands = Arc::clone(&commands);
         let thread_wake = wake.clone();
         let io_work = blocking.clone();
+        let failed_commands = commands.clone();
+        let failed_wake = wake.clone();
+        let events = events.with_output_failure(move || {
+            failed_commands.push(ThreadCommand::ShutdownNow);
+            let _ = failed_wake.wake();
+        });
+        let handle_events = events.clone();
         let join = blocking
             .spawn_owned_thread("process-supervisor", move || {
                 let failure_events = events.clone();
@@ -95,6 +103,7 @@ impl ProcessSupervisorThread {
         Ok(ProcessThreadHandle {
             commands,
             wake,
+            events: handle_events,
             join: Some(join),
         })
     }
@@ -113,6 +122,7 @@ impl ProcessThreadHandle {
     }
 
     pub(crate) fn shutdown_now(&self) -> Result<(), String> {
+        self.events.cancel_output();
         self.send(ThreadCommand::ShutdownNow)
     }
 
@@ -184,10 +194,11 @@ struct ProcessOwner {
     readers: Vec<OwnedIoThread<()>>,
     input_writer: Option<ProcessInputWriter>,
     terminal: Option<TerminalSession>,
+    events: ThreadEventSink,
 }
 
 impl ProcessOwner {
-    fn spawn(spec: &ProcessSpec, piped_stdin: bool, size: Option<TerminalSize>) -> io::Result<Self> {
+    fn spawn(spec: &ProcessSpec, piped_stdin: bool, size: Option<TerminalSize>, events: ThreadEventSink) -> io::Result<Self> {
         let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
@@ -241,6 +252,7 @@ impl ProcessOwner {
             readers: Vec::new(),
             input_writer: None,
             terminal,
+            events,
         })
     }
 
@@ -255,13 +267,16 @@ impl ProcessOwner {
             terminal.close();
         }
         let input_result = self.input_writer.take().map_or(Ok(()), |mut writer| writer.finish());
-        join_output_readers(&mut self.readers);
+        join_output_readers(&mut self.readers, &self.events).map_err(io::Error::other)?;
         result.and_then(|status| input_result.map(|()| status))
     }
 }
 
 impl Drop for ProcessOwner {
     fn drop(&mut self) {
+        // Unwinding/setup failure must release a reader blocked on admission
+        // before synchronous ConPTY close can wait for output pipe drainage.
+        if !self.readers.is_empty() { self.events.cancel_output(); }
         let _ = self.finish();
     }
 }
@@ -275,7 +290,7 @@ fn supervisor_thread_main(
     wake: CommandWake,
 ) {
     let size = input.as_ref().and_then(|input| input.terminal_size);
-    let mut owner = match ProcessOwner::spawn(&spec, input.is_some(), size) {
+    let mut owner = match ProcessOwner::spawn(&spec, input.is_some(), size, events.clone()) {
         Ok(owner) => owner,
         Err(error) => {
             drop(input);
@@ -286,6 +301,7 @@ fn supervisor_thread_main(
     };
     events.push(ThreadEvent::Started { pid: owner.child.id() });
     let result = supervise(blocking, &mut owner, input, &events, &commands, &wake);
+    if result.is_err() { events.cancel_output(); }
     // Cleanup and output completion precede the terminal event, including errors.
     drop(owner);
     match result {

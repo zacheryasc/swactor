@@ -20,6 +20,7 @@ pub struct ObservedMembershipTransition {
     pub from: Option<MemberState>,
     pub to: MemberState,
     pub reason: &'static str,
+    /// Authoritative local transport generation, unchanged by actor arrival order.
     pub incarnation: u64,
 }
 
@@ -56,12 +57,18 @@ impl TransportMembershipActor {
         }
     }
 
-    fn observe(&mut self, ctx: &Ctx<'_>, peer: NodeId, state: MemberState, reason: &'static str) {
+    fn observe(
+        &mut self,
+        ctx: &Ctx<'_>,
+        peer: NodeId,
+        state: MemberState,
+        incarnation: u64,
+        reason: &'static str,
+    ) -> bool {
         let previous = self.states.get(&peer).copied();
-        if previous.is_some_and(|(current, _)| current == state) {
-            return;
+        if previous.is_some_and(|(current, revision)| (revision, current) >= (incarnation, state)) {
+            return false;
         }
-        let incarnation = previous.map_or(1, |(_, revision)| revision.saturating_add(1));
         self.states.insert(peer, (state, incarnation));
         let _ = ctx.send(
             self.observer,
@@ -83,6 +90,7 @@ impl TransportMembershipActor {
                 },
             );
         }
+        true
     }
 
     fn discover(&mut self, ctx: &Ctx<'_>, peer: NodeId) {
@@ -120,24 +128,27 @@ impl ActorInterface for TransportMembershipActor {
 
     fn handle(&mut self, ctx: &Ctx<'_>, message: SwimIn) {
         match message {
-            SwimIn::TransportConnected { peer, local } => {
-                self.local = Some(local);
+            SwimIn::TransportConnected { peer, local, generation } => {
                 let node_id = peer.node_id;
+                if self.leaving || node_id == self.self_id
+                    || !self.observe(ctx, node_id, MemberState::Alive, generation, "transport_connected")
+                {
+                    return;
+                }
+                self.local = Some(local);
                 self.pending.remove(&node_id);
-                if !self.leaving && node_id != self.self_id {
-                    let previous = self.connected.insert(node_id, peer);
-                    if previous.is_none() {
-                        self.observe(ctx, node_id, MemberState::Alive, "transport_connected");
-                    }
-                    self.gossip(ctx);
-                }
+                self.connected.insert(node_id, peer);
+                self.gossip(ctx);
             }
-            SwimIn::TransportDisconnected { peer } => {
-                self.pending.remove(&peer);
-                if self.connected.remove(&peer).is_some() {
-                    self.observe(ctx, peer, MemberState::Dead, "transport_closed");
-                    self.gossip(ctx);
+            SwimIn::TransportDisconnected { peer, generation } => {
+                if peer == self.self_id
+                    || !self.observe(ctx, peer, MemberState::Dead, generation, "transport_closed")
+                {
+                    return;
                 }
+                self.pending.remove(&peer);
+                self.connected.remove(&peer);
+                self.gossip(ctx);
             }
             SwimIn::SendFailed { to } => {
                 // A later discovery may retry admission; send failure is not disconnection.
@@ -173,13 +184,10 @@ impl ActorInterface for TransportMembershipActor {
             }
             SwimIn::MembershipGossip(gossip) => {
                 let from = gossip.from.node_id;
-                if gossip.leaving {
-                    self.pending.remove(&from);
-                    if self.connected.remove(&from).is_some() {
-                        self.observe(ctx, from, MemberState::Dead, "peer_left");
-                        self.gossip(ctx);
-                    }
-                } else {
+                // A leave becomes a generation-scoped TransportDisconnected at
+                // authenticated ingress. Raw rosters have no local connection
+                // version and must never remove a replacement connection.
+                if !gossip.leaving {
                     if let Some(known) = self.connected.get_mut(&from) {
                         let mut advertised = gossip.from;
                         if advertised.direct_addrs.is_empty() {

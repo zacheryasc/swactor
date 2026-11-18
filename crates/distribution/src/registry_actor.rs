@@ -15,7 +15,7 @@ use swactor::runtime::Ctx;
 
 use crate::messages::{RegistryDelivery, RegistryGossip};
 use crate::registry::{ClusterRegistry, RegistryConfig, RegistryEntry, RegistrySnapshot};
-use crate::swim::actor::{MembershipChanged, PeerDirectory};
+use crate::swim::actor::{MembershipChanged, MembershipVersions, PeerDirectory};
 use crate::types::{MemberState, NodeId};
 
 /// A single-writer read-mirror of the registry's observable state, published by
@@ -93,6 +93,7 @@ pub struct RegistryActor {
     /// Alive peers (excludes self), folded from the membership stream — the basis
     /// for `cluster_size` (dissemination budget) and the gossip fan-out set.
     alive: BTreeSet<NodeId>,
+    membership_versions: MembershipVersions,
     /// Round-robins the gossip target across alive peers, one per `Tick` — the
     /// standalone analog of "piggyback on the next probe".
     fanout_cursor: usize,
@@ -114,6 +115,7 @@ impl RegistryActor {
             registry: ClusterRegistry::new(config),
             peer_directory,
             alive: BTreeSet::new(),
+            membership_versions: MembershipVersions::default(),
             fanout_cursor: 0,
             view: None,
             watchers: Vec::new(),
@@ -240,6 +242,12 @@ impl ActorInterface for RegistryActor {
     type Response = ();
 
     fn handle(&mut self, ctx: &Ctx, msg: RegistryIn) {
+        if self.event_dissemination
+            && let RegistryIn::Membership(change) = &msg
+            && !self.membership_versions.accept(change)
+        {
+            return;
+        }
         match msg {
             RegistryIn::Membership(m) => match m.state {
                 MemberState::Alive => {

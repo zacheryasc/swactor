@@ -1,0 +1,16 @@
+**
+!apps/
+!apps/switchboard/
+!apps/switchboard/wine/
+!apps/switchboard/wine/crypt32-strict.patch
+!apps/switchboard/wine/socket-inherit.patch
+!apps/switchboard/wine/headless-console.patch
+!apps/switchboard/wine/conpty-control.patch
+!apps/switchboard/wine/conpty-render.patch
+!apps/switchboard/wine/check-crypto.c
+!apps/switchboard/wine/check-socket.c
+!apps/switchboard/wine/check-headless.c
+!apps/switchboard/wine/entrypoint.sh
+!target/
+!target/switchboard-dist/
+!target/switchboard-dist/switchboard-windows-x86_64.zip

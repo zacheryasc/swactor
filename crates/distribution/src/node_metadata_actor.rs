@@ -20,7 +20,7 @@ use swactor::runtime::Ctx;
 
 use crate::messages::MetadataGossip;
 use crate::node_metadata::{NodeMetadataDisseminator, NodeMetadataEntry};
-use crate::swim::actor::{MembershipChanged, PeerDirectory};
+use crate::swim::actor::{MembershipChanged, MembershipVersions, PeerDirectory};
 use crate::transport_bridge::RelayMirror;
 use crate::types::{MemberState, NodeId};
 
@@ -57,6 +57,7 @@ pub struct MetadataActor {
     peer_directory: Arc<dyn PeerDirectory>,
     relay_mirror: RelayMirror,
     alive: BTreeSet<NodeId>,
+    membership_versions: MembershipVersions,
     fanout_cursor: usize,
     event_dissemination: bool,
     /// Event mode retains generations after death to reject stale gossip, while
@@ -85,6 +86,7 @@ impl MetadataActor {
             peer_directory,
             relay_mirror,
             alive: BTreeSet::new(),
+            membership_versions: MembershipVersions::default(),
             fanout_cursor: 0,
             event_dissemination: false,
             dead: BTreeSet::new(),
@@ -214,6 +216,12 @@ impl ActorInterface for MetadataActor {
     type Response = ();
 
     fn handle(&mut self, ctx: &Ctx, msg: MetadataIn) {
+        if self.event_dissemination
+            && let MetadataIn::Membership(change) = &msg
+            && !self.membership_versions.accept(change)
+        {
+            return;
+        }
         match msg {
             MetadataIn::Membership(m) => match m.state {
                 MemberState::Alive => {

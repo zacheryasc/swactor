@@ -1,0 +1,207 @@
+//! Ordered output owned by a session, never transported through actor mailboxes.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use swactor_engine::BlockingWorkSender;
+use tokio::sync::Notify;
+
+use crate::message::ProcessOutput;
+use crate::stdin::{ProcessInput, ProcessStdin, process_input_channel, terminal_input_channel};
+use crate::supervisor::{ProcessSupervisorThread, ProcessThreadHandle};
+use crate::supervisor_common::{ThreadEvent, ThreadEventSink};
+use crate::terminal::{TerminalInput, TerminalSize};
+use crate::types::ProcessSpec;
+
+pub(crate) const OUTPUT_CHUNK_BYTES: usize = 4096;
+const OUTPUT_CHUNKS: usize = 64;
+
+#[derive(Default)]
+struct State {
+    chunks: VecDeque<ProcessOutput>,
+    started: Option<ProcessOutput>,
+    terminal: Option<ProcessOutput>,
+    finished: bool,
+    cancelled: bool,
+}
+
+pub(crate) struct OutputBuffer {
+    state: Mutex<State>,
+    space: Condvar,
+    changed: Notify,
+}
+
+impl OutputBuffer {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(State { chunks: VecDeque::with_capacity(OUTPUT_CHUNKS), ..State::default() }),
+            space: Condvar::new(), changed: Notify::new(),
+        }
+    }
+
+    pub(crate) fn output(&self, stderr: bool, bytes: Vec<u8>) -> bool {
+        debug_assert!(bytes.len() <= OUTPUT_CHUNK_BYTES);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while state.chunks.len() == OUTPUT_CHUNKS && !state.cancelled {
+            state = self.space.wait(state).unwrap_or_else(|error| error.into_inner());
+        }
+        if state.cancelled { return false; }
+        state.chunks.push_back(if stderr { ProcessOutput::Stderr(bytes) } else { ProcessOutput::Stdout(bytes) });
+        drop(state);
+        self.changed.notify_one();
+        true
+    }
+
+    pub(crate) fn event(&self, event: ThreadEvent) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        match event {
+            ThreadEvent::Started { pid } => state.started = Some(ProcessOutput::Started { pid }),
+            ThreadEvent::SpawnFailed { error } => state.terminal = Some(ProcessOutput::SpawnFailed { error }),
+            ThreadEvent::Exited { status } if state.terminal.is_none() => {
+                state.terminal = Some(ProcessOutput::Exited { status });
+            }
+            ThreadEvent::Error { error } if state.terminal.is_none() => {
+                state.terminal = Some(ProcessOutput::Error { error });
+            }
+            ThreadEvent::ThreadFinished => {
+                state.finished = true;
+                if state.terminal.is_none() {
+                    state.terminal = Some(ProcessOutput::Error { error: "process supervisor ended without a terminal status".to_owned() });
+                }
+            }
+            ThreadEvent::Output { .. } => unreachable!("output uses bounded admission"),
+            _ => {}
+        }
+        drop(state);
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).cancelled = true;
+        self.space.notify_all();
+    }
+
+    async fn recv(&self) -> Option<ProcessOutput> {
+        loop {
+            // Notify's retained permit covers a producer racing the state check.
+            // Only this non-cloneable receiver waits, and wake count is irrelevant.
+            let changed = self.changed.notified();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some(started) = state.started.take() { return Some(started); }
+                if let Some(chunk) = state.chunks.pop_front() {
+                    self.space.notify_one();
+                    return Some(chunk);
+                }
+                if state.finished { return state.terminal.take(); }
+            }
+            changed.await;
+        }
+    }
+}
+
+/// The unique owner of a managed process and its ordered output.
+///
+/// `Started` precedes bytes; one terminal status follows all drained bytes. Pipes
+/// preserve each descriptor's byte order, not a fictitious stdout/stderr global
+/// write order. A terminal has one merged stream. Native readers backpressure at
+/// 64 chunks of at most 4096 bytes, plus one pending chunk per reader and OS buffers.
+/// No actor delivery or executor task is needed for process supervision.
+///
+/// Dropping this owner cancels and joins the process and native I/O, independently
+/// of retained input handles or output consumption. Do not drop it in an actor
+/// callback: native teardown is a synchronous ownership barrier.
+pub struct ProcessOutputStream {
+    buffer: Arc<OutputBuffer>,
+    supervisor: ProcessThreadHandle,
+}
+
+impl ProcessOutputStream {
+    /// Cancellation-safe ordered receive. `None` follows the terminal event.
+    pub async fn recv(&mut self) -> Option<ProcessOutput> {
+        self.buffer.recv().await
+    }
+
+    /// Immediately release blocked output producers and cancel the process tree.
+    /// Already admitted chunks remain readable; unconsumed native output may be
+    /// truncated by this explicit cancellation. Does not wait for stdin/output.
+    pub fn cancel(&self) -> Result<(), String> {
+        self.supervisor.shutdown_now()
+    }
+
+    /// Request graceful termination, preserving output backpressure and draining.
+    /// Use `cancel` for teardown that must not depend on consumer progress.
+    pub fn stop(&self, kill_after: Option<Duration>) -> Result<(), String> {
+        self.supervisor.stop(kill_after)
+    }
+}
+
+/// Start an owned pipe session with bounded ordered output and independent stdin.
+/// Success admits the supervisor; OS startup is reported by `recv`.
+pub fn spawn_process_stream(
+    blocking: &BlockingWorkSender,
+    spec: ProcessSpec,
+) -> Result<(ProcessOutputStream, ProcessStdin), swactor::Error> {
+    let (stdin, input) = process_input_channel();
+    Ok((spawn_stream(blocking, spec, input)?, stdin))
+}
+
+/// Start an owned native terminal session with bounded merged output.
+pub fn spawn_terminal_stream(
+    blocking: &BlockingWorkSender,
+    spec: ProcessSpec,
+    size: TerminalSize,
+) -> Result<(ProcessOutputStream, TerminalInput), swactor::Error> {
+    size.validate().map_err(|error| swactor::Error::from(error.to_string()))?;
+    let (terminal, input) = terminal_input_channel(size);
+    Ok((spawn_stream(blocking, spec, input)?, terminal))
+}
+
+fn spawn_stream(
+    blocking: &BlockingWorkSender,
+    spec: ProcessSpec,
+    input: ProcessInput,
+) -> Result<ProcessOutputStream, swactor::Error> {
+    let buffer = Arc::new(OutputBuffer::new());
+    let supervisor = ProcessSupervisorThread::start(
+        blocking, spec,
+        #[cfg(unix)]
+        crate::resources::ProcessSpawnResources::new(),
+        Some(input), ThreadEventSink::stream(Arc::clone(&buffer)),
+    )?;
+    Ok(ProcessOutputStream { buffer, supervisor })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ExitStatus;
+
+    #[test]
+    fn coalesced_notifications_cannot_reorder_bytes_or_terminal_state() {
+        let buffer = OutputBuffer::new();
+        buffer.event(ThreadEvent::Started { pid: 42 });
+        for index in 0..OUTPUT_CHUNKS {
+            assert!(buffer.output(false, vec![index as u8]));
+        }
+        buffer.event(ThreadEvent::Exited { status: ExitStatus::Code(23) });
+        buffer.event(ThreadEvent::ThreadFinished);
+        // One retained notification for all events. Extra stale wakeups carry no
+        // data or state, just as unordered/coalesced actor notifications must not.
+        buffer.changed.notify_one();
+        let receive = |expected| {
+            let mut future = std::pin::pin!(buffer.recv());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert_eq!(future.as_mut().poll(&mut context), std::task::Poll::Ready(expected));
+        };
+        receive(Some(ProcessOutput::Started { pid: 42 }));
+        for index in 0..OUTPUT_CHUNKS { receive(Some(ProcessOutput::Stdout(vec![index as u8]))); }
+        receive(Some(ProcessOutput::Exited { status: ExitStatus::Code(23) }));
+        receive(None);
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[path = "output_tests.rs"]
+mod process_tests;

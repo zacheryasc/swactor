@@ -31,7 +31,6 @@ mod test_support {
 mod bootstrap;
 #[cfg(not(test))]
 mod cluster;
-#[cfg(any(not(test), windows))]
 mod cli_terminal;
 #[cfg(not(test))]
 mod telemetry;
@@ -42,6 +41,7 @@ mod local_control;
 mod protocol;
 mod remote_shell;
 mod shell_cli;
+mod names;
 
 #[cfg(not(test))]
 use std::fs::{self, OpenOptions};
@@ -82,13 +82,15 @@ use lifecycle::{Effect, Lifecycle, NodeIn, PeerObservation};
 const HELP: &str = "Switchboard — a standalone swactor node\n\
 Usage: switchboard [identity] [OPTIONS]\n\
        switchboard connect <computer>\n\
+       switchboard forget-name <computer>\n\
   connect COMPUTER         Open an interactive terminal (redirected I/O uses ordinary pipes)\n\
+  forget-name COMPUTER     Explicitly remove a remembered name-to-key binding\n\
   identity                 Create/load the identity and print its public node ID, then exit\n\
   --state PATH             Identity directory (default: per-user application data)\n\
   --name NAME              Dashboard node label (default: Switchboard)\n\
   --relay URL              Override the bootstrap relay URL\n\
   --peer NODE_ID           Trust and automatically join an additional peer (repeatable)\n\
-  --dashboard-port PORT    Loopback dashboard port (default: 9091; 0 chooses a free port)\n\
+  --dashboard-port PORT    Override dashboard.bind port (0 chooses a free port)\n\
   --shell PATH             Remote shell executable (default: PowerShell on Windows, $SHELL on Unix)\n\
   -h, --help               Show this help\n\n\
 Clients pin the operator identity from bootstrap.json. The operator accepts public enrollment.\n\
@@ -104,7 +106,7 @@ struct Options {
     bootstrap: PathBuf,
     relay: Option<RelayUrl>,
     peers: Vec<PublicKey>,
-    dashboard_port: u16,
+    dashboard_port: Option<u16>,
     shell: String,
 }
 
@@ -118,7 +120,7 @@ impl Options {
             bootstrap: Bootstrap::default_path()?,
             relay: None,
             peers: Vec::new(),
-            dashboard_port: 9091,
+            dashboard_port: None,
             shell: if cfg!(windows) { "powershell.exe".to_owned() }
                 else { std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned()) },
         };
@@ -142,7 +144,7 @@ impl Options {
                         options.peers.push(peer);
                     }
                 }
-                "--dashboard-port" => options.dashboard_port = value.parse().context("invalid dashboard port")?,
+                "--dashboard-port" => options.dashboard_port = Some(value.parse().context("invalid dashboard port")?),
                 "--shell" => options.shell = value,
                 _ => bail!("unknown option {arg}; use --help"),
             }
@@ -300,9 +302,12 @@ async fn stop_signal() -> Result<()> {
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
-    if first.as_deref() == Some("connect") {
-        let target = args.next().context("usage: switchboard connect <computer>")?;
-        ensure!(args.next().is_none(), "usage: switchboard connect <computer>");
+    if matches!(first.as_deref(), Some("connect" | "forget-name")) {
+        let forget_name = first.as_deref() == Some("forget-name");
+        let usage = if forget_name { "usage: switchboard forget-name <computer>" }
+            else { "usage: switchboard connect <computer>" };
+        let target = args.next().context(usage)?;
+        ensure!(args.next().is_none(), "{usage}");
         // The CLI has one I/O worker but no node identity, transport, or actors.
         // All async execution still belongs to the engine substrate.
         let engine = Engine::new(
@@ -316,7 +321,10 @@ fn main() -> Result<()> {
         tasks.spawn(async move {
             let mut observation = observation;
             observation.result = Some(tokio::select! {
-                result = shell_cli::run(target, &blocking) => result,
+                result = async {
+                    if forget_name { shell_cli::forget_name(target).await.map(|()| 0) }
+                    else { shell_cli::run(target, &blocking).await }
+                } => result,
                 result = stop_signal() => result.map(|()| 130),
             }.map_err(|error| format!("{error:#}")));
         });
@@ -334,6 +342,9 @@ fn main() -> Result<()> {
     let relay = options.relay.take().unwrap_or(bootstrap.relay_url);
     let operator = bootstrap.operator_public_key;
     let is_operator = secret.public() == operator;
+    let names = if is_operator {
+        Some(Arc::new(names::NameBindings::load(&options.state, operator)?))
+    } else { None };
     if !is_operator && !options.peers.contains(&operator) {
         options.peers.push(operator);
     }
@@ -373,12 +384,14 @@ fn main() -> Result<()> {
         clock.clone(), runtime.create_sender(), effects, completion.clone(),
     )).map_err(|error| anyhow::anyhow!("start node lifecycle: {error:?}"))?;
     let dashboard = DashboardHandle::new(DashboardConfig {
-        port: options.dashboard_port,
+        bind: bootstrap.dashboard.bind.ip(),
+        port: options.dashboard_port.unwrap_or(bootstrap.dashboard.bind.port()),
         ..Default::default()
     });
     let shell_service = Arc::new(remote_shell::Service {
-        tasks: engine.task_spawner(), clock: clock.clone(), runtime: runtime.clone(), driver: driver.clone(),
+        tasks: engine.task_spawner(), clock: clock.clone(), driver: driver.clone(),
         membership: membership.clone(), operator, name: options.name.clone(), shell: options.shell,
+        names,
     });
     let telemetry_wake = telemetry.spawn(
         &engine.task_spawner(), &clock, driver.clone(), dashboard.clone(), membership, operator,

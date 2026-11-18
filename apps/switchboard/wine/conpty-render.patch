@@ -1,0 +1,175 @@
+--- a/programs/conhost/conhost.c
++++ b/programs/conhost/conhost.c
+@@ -157,21 +157,60 @@
+     return console->is_unix ? CP_UNIXCP : CP_UTF8;
+ }
+ 
++static void tty_flush_now( struct console *console )
++{
++    if (console->tty_flush_pending)
++    {
++        CancelWaitableTimer( console->tty_flush_timer );
++        console->tty_flush_pending = FALSE;
++    }
++    if (!console->tty_output) return;
++    if (console->tty_buffer_count)
++    {
++        TRACE("%s\n", debugstr_an(console->tty_buffer, console->tty_buffer_count));
++        if (!WriteFile( console->tty_output, console->tty_buffer, console->tty_buffer_count,
++                        NULL, NULL ))
++            WARN( "write failed: %lu\n", GetLastError() );
++        console->tty_buffer_count = 0;
++    }
++    if (console->tty_flush_timer && console->tty_cursor_visible != !!console->active->cursor_visible)
++    {
++        BOOL visible = !!console->active->cursor_visible;
++
++        if (!WriteFile( console->tty_output, visible ? "\x1b[?25h" : "\x1b[?25l", 6, NULL, NULL ))
++            WARN( "cursor write failed: %lu\n", GetLastError() );
++        console->tty_cursor_visible = visible;
++    }
++}
++
++/* A ConPTY frame spans multiple native console calls (hide, draw, show).
++ * Flush once per frame, not once per call. The fixed deadline is not extended
++ * by more output, and an idle console has no active timer. */
+ static void tty_flush( struct console *console )
+ {
+-    if (!console->tty_output || !console->tty_buffer_count) return;
+-    TRACE("%s\n", debugstr_an(console->tty_buffer, console->tty_buffer_count));
+-    if (!WriteFile( console->tty_output, console->tty_buffer, console->tty_buffer_count,
+-                    NULL, NULL ))
+-        WARN( "write failed: %lu\n", GetLastError() );
+-    console->tty_buffer_count = 0;
++    LARGE_INTEGER due;
++
++    if (!console->tty_output || console->tty_flush_pending) return;
++    if (!console->tty_buffer_count && (!console->tty_flush_timer ||
++        console->tty_cursor_visible == !!console->active->cursor_visible)) return;
++    if (console->tty_flush_timer)
++    {
++        due.QuadPart = -16 * 10000;
++        if (SetWaitableTimer( console->tty_flush_timer, &due, 0, NULL, NULL, FALSE ))
++        {
++            console->tty_flush_pending = TRUE;
++            return;
++        }
++        WARN( "frame timer failed: %lu\n", GetLastError() );
++    }
++    tty_flush_now( console );
+ }
+ 
+ static void tty_write( struct console *console, const char *buffer, size_t size )
+ {
+     if (!size || !console->tty_output) return;
+     if (console->tty_buffer_count + size > sizeof(console->tty_buffer))
+-        tty_flush( console );
++        tty_flush_now( console );
+     if (console->tty_buffer_count + size <= sizeof(console->tty_buffer))
+     {
+         memcpy( console->tty_buffer + console->tty_buffer_count, buffer, size );
+@@ -197,6 +236,6 @@
+ static void hide_tty_cursor( struct console *console )
+ {
+-    if (console->tty_cursor_visible)
++    if (!console->tty_flush_timer && console->tty_cursor_visible)
+     {
+         tty_write(  console, "\x1b[?25l", 6 );
+         console->tty_cursor_visible = FALSE;
+@@ -305,7 +344,7 @@
+     if (console->active->cursor_visible)
+     {
+         set_tty_cursor( console, get_bounded_cursor_x( console->active ), console->active->cursor_y );
+-        if (!console->tty_cursor_visible)
++        if (!console->tty_flush_timer && !console->tty_cursor_visible)
+         {
+             tty_write( console, "\x1b[?25h", 6 ); /* show cursor */
+             console->tty_cursor_visible = TRUE;
+--- a/programs/conhost/conhost.c
++++ b/programs/conhost/conhost.c
+@@ -2904,8 +2904,8 @@
+ static int main_loop( struct console *console, HANDLE signal )
+ {
+     HANDLE signal_event = NULL;
+-    HANDLE wait_handles[3];
++    HANDLE wait_handles[4];
+     unsigned int wait_cnt = 0;
+     unsigned short signal_id;
+     IO_STATUS_BLOCK signal_io;
+     NTSTATUS status;
+@@ -2921,9 +2921,19 @@
+ 
+     if (!alloc_ioctl_buffer( 4096 )) return 1;
+ 
++    if (console->tty_output && !console->is_unix)
++    {
++        EnterCriticalSection( &console_section );
++        console->tty_flush_timer = CreateWaitableTimerW( NULL, FALSE, NULL );
++        LeaveCriticalSection( &console_section );
++        if (!console->tty_flush_timer) return 1;
++    }
++
++    /* A ready frame wins over more console requests, keeping its deadline. */
++    if (console->tty_flush_timer) wait_handles[wait_cnt++] = console->tty_flush_timer;
+     wait_handles[wait_cnt++] = console->server;
+     if (signal) wait_handles[wait_cnt++] = signal_event;
+     if (console->input_thread) wait_handles[wait_cnt++] = console->input_thread;
+ 
+     for (;;)
+     {
+@@ -2932,6 +2942,14 @@
+         else
+             res = WaitForMultipleObjects( wait_cnt, wait_handles, FALSE, INFINITE );
+ 
++        if (console->tty_flush_timer && res == WAIT_OBJECT_0)
++        {
++            EnterCriticalSection( &console_section );
++            tty_flush_now( console );
++            LeaveCriticalSection( &console_section );
++            continue;
++        }
++
+         if (res == WAIT_OBJECT_0 + wait_cnt)
+         {
+             MSG msg;
+@@ -2950,7 +2968,7 @@
+             continue;
+         }
+ 
+-        switch (res)
++        switch (res - (console->tty_flush_timer ? 1 : 0))
+         {
+         case WAIT_OBJECT_0:
+             EnterCriticalSection( &console_section );
+--- a/programs/conhost/conhost.c
++++ b/programs/conhost/conhost.c
+@@ -2981,10 +2981,15 @@
+ static void teardown( struct console *console )
+ {
+-    if (console->is_unix)
++    EnterCriticalSection( &console_section );
++    if (console->is_unix) set_tty_attr( console, empty_char_info.attr );
++    /* Drain the final frame even when shutdown wins the wait over the timer. */
++    tty_flush_now( console );
++    if (console->tty_flush_timer)
+     {
+-        set_tty_attr( console, empty_char_info.attr );
+-        tty_flush( console );
++        CloseHandle( console->tty_flush_timer );
++        console->tty_flush_timer = NULL;
+     }
++    LeaveCriticalSection( &console_section );
+     if (console->win)
+         teardown_window( console );
+ }
+--- a/programs/conhost/conhost.h
++++ b/programs/conhost/conhost.h
+@@ -105,6 +105,8 @@
+     HANDLE                 input_thread;        /* input thread handle */
+     HANDLE                 tty_input;           /* handle to tty input stream */
+     HANDLE                 tty_output;          /* handle to tty output stream */
++    HANDLE                 tty_flush_timer;     /* one-shot ConPTY frame deadline */
++    BOOL                   tty_flush_pending;   /* frame timer is armed */
+     char                   tty_buffer[4096];    /* tty output buffer */
+     size_t                 tty_buffer_count;    /* tty buffer size */
+     unsigned int           tty_cursor_x;        /* tty cursor position */
