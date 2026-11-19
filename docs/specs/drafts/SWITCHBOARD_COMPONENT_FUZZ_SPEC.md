@@ -400,7 +400,7 @@ Current metadata includes a Git revision and compiled-source FNV-1a identity hin
 
 The pilot implementation session reported 16 distribution programs and 27 process programs passing, with all corresponding saved JSON replays and oracle/shrinker regressions passing. These are bounded initial results, not exhaustive coverage or a claim about subsequent concurrent changes.
 
-Existing commands are documented in the [README](../../../README.md#component-behavior-fuzz-irs). Keep them working during extension:
+Existing commands are documented in the [development guide](../../development.md#component-behavior-fuzz-irs). Keep them working during extension:
 
 ```sh
 cargo test --locked -p distribution --test fuzz_ir -- --nocapture
