@@ -1,0 +1,223 @@
+# Switchboard testing and platform qualification
+
+Run commands from the repository root. See the [operations guide](README.md) for
+bootstrap/identity setup and the [behavior contract](SWITCHBOARD_SPEC.md) for
+observable acceptance rules. Use disposable identities and isolated infrastructure,
+not live operator keys or fleet state. Cross-compilation is not runtime proof.
+
+## Reliability and isolated fleet tests
+
+```sh
+cargo nextest run --locked -p swactor-process -p switchboard
+SWITCHBOARD_FLEET_SEED=123 SWITCHBOARD_FLEET_STEPS=12 \
+  cargo test --locked -p switchboard --test fleet -- --nocapture
+cargo build -p switchboard -p switchboard-e2e-fuzz
+runner=target/debug/switchboard-e2e-fuzz
+$runner plan --profile regression --lane linux --seed 123 --steps 12 --out plan.json
+$runner run --plan plan.json --binary target/debug/switchboard \
+  --artifacts /tmp/new-switchboard-run
+$runner replay --plan plan.json --case 1 --builds /tmp/new-switchboard-run/builds.json \
+  --binary target/debug/switchboard --artifacts /tmp/new-switchboard-replay
+$runner shrink --plan plan.json --artifacts /tmp/failed-run \
+  --binary target/debug/switchboard --out /tmp/new-switchboard-diagnostic
+$runner cleanup --ownership /tmp/sbe-PRIVATE_NONCE
+```
+
+The integration test and [standalone runner](../../tools/switchboard-e2e-fuzz)
+share frozen production binaries, disposable identities, a private loopback relay,
+and an independent supervisor outside the workload event loop. Fixed regressions
+cover exact bytes/exit status, native CLI disconnect/terminal restoration, name
+substitution, pauses, crashes, restarts, overload, invalid ingress and child-tree
+ownership. Generated programs add overlapping sessions and buffer-boundary payloads.
+
+`plan` supports `regression`, `generated`, and `soak`; generated campaigns accept
+1–64 cases. Typed plans precede execution and each action has durable intent/result
+evidence. `run`/`replay` require fresh artifact directories and publish `plan.json`,
+`journal.jsonl`, `coverage.json`, `outcome.json`, and `summary.json`. Partial profiles
+are partial/failing; interrupted actions remain unknown rather than being replayed
+in an old fixture. Saved monotonic deadlines and evidence budgets are enforced.
+
+Replay retains state-producing prefixes for dependent cases and gives independent
+cases fresh fixtures. It selects fixture lifetime from saved history, not profile
+labels. Journals reference a bounded hash-bound plan; writer and recovery enforce
+the budget. Expected executable identity is checked after freezing inputs.
+
+Linux requires `/proc`, pidfds (Linux 5.3+), `/bin/sh`, `stty`, `sleep`, and `yes`.
+Docker/Wine are needed only for the Wine lane. A short `TMPDIR` can select another
+volume; Unix socket paths must fit 108 bytes. Cleanup accepts only a same-user
+private ownership root, checks process birth identities and the run environment
+tag, and removes only Docker resources carrying that run's label.
+
+Retained stress cases under
+[`corpus`](../../tools/switchboard-e2e-fuzz/corpus) (`large-stream`, `one-byte-input`)
+are independent regressions, not replaced by a green default campaign. They retain
+unchanged failing plans, original build hashes and sanitized outcomes:
+
+```sh
+case=tools/switchboard-e2e-fuzz/corpus/one-byte-input
+$runner replay --plan "$case/plan.json" --builds "$case/builds.json" \
+  --allow-cross-build --binary target/debug/switchboard \
+  --artifacts /tmp/new-switchboard-stress
+```
+
+The one-byte-input finding led to the pinned upstream noq compaction fix rather
+than relaxed payload ranges or buffer caps. Current replay dispositions and
+implementation evidence belong in the
+[evidence ledger](../../docs/specs/drafts/SWITCHBOARD_COMPONENT_FUZZ_LEDGER.md).
+Linux hard-crash protection kills the directly owned child; arbitrary descendants
+after daemon death require installation-level cgroups/service containment. Windows
+uses kill-on-close Jobs. This is not a sandbox.
+
+## Linux Docker member
+
+`connect` targets a running Switchboard node, not an arbitrary container. The member
+must receive a public bootstrap pinned to the operator and reach its relay. No SSH
+server, Docker socket, or published container ports are required. This is not SSH
+file transfer, forwarding, or session reattachment.
+
+The [Linux fixture](linux/Dockerfile) runs Bash as an unprivileged user. Complete the
+operations guide's bootstrap setup first; refresh the public deployment copy before
+every image build:
+
+```sh
+cargo build -p switchboard
+cp .config/switchboard/bootstrap.json target/debug/bootstrap.json
+docker build -f apps/switchboard/linux/Dockerfile -t switchboard-linux:local .
+docker run -d --init --name switchboard-linux \
+  --label swactor.fixture=switchboard-linux-live \
+  --mount type=volume,src=switchboard-linux-state,dst=/var/lib/switchboard/state \
+  switchboard-linux:local
+target/debug/switchboard connect linux-demo
+```
+
+The image contains the configured bootstrap, never the operator's private key.
+The named volume preserves member identity across container replacement.
+`docker stop switchboard-linux` stops it; `docker start switchboard-linux` resumes it.
+
+## Docker/Wine PowerShell qualification
+
+The [host-only fixture](wine/Dockerfile) pins Wine 11.0 and genuine Windows
+PowerShell 7.6.6/.NET 10. Its crypt32/socket, headless-console inheritance and ConPTY
+patches provide resize and Ctrl-C behavior without native Windows DLL overrides,
+SSH, or Linux PowerShell fallback. Wine lacks a VT output parser: the fixture
+rejects that mode and PSReadLine uses native Win32 rendering. VT-only Windows
+programs remain a Wine limitation. Renderer implementation history and regression
+status are recorded in the [evidence ledger](../../docs/specs/drafts/SWITCHBOARD_COMPONENT_FUZZ_LEDGER.md).
+
+Install the Rust target and corresponding GNU linker, then build the Windows
+executable and manually refresh the ZIP (`cargo build` does not package it):
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo build -p switchboard --target x86_64-pc-windows-gnu
+mkdir -p target/switchboard-dist
+stage=$(mktemp -d target/switchboard-package.XXXXXX)
+zip -q -j "$stage/switchboard-windows-x86_64.zip" \
+  target/x86_64-pc-windows-gnu/debug/switchboard.exe .config/switchboard/bootstrap.json
+mv "$stage/switchboard-windows-x86_64.zip" target/switchboard-dist/switchboard-windows-x86_64.zip
+rmdir "$stage"
+docker build --platform linux/amd64 -f apps/switchboard/wine/Dockerfile \
+  -t switchboard-powershell:local .
+```
+
+An image build or console PowerShell invocation does not prove pipe-mode support.
+First run cross-compiled `stdin_process` and `windows_process` contracts in a
+disposable prefix without a Docker TTY, then explicitly run
+`windows_powershell_pipe_session` with `SWACTOR_POWERSHELL_EXE` set to
+`Z:\opt\powershell\pwsh.exe`. Require both command markers before EOF,
+Windows/7.6.6/.NET 10, and exit 23 through the managed process API.
+
+Wine's redirected Unix launcher has no console object to inherit. The patched
+runtime provides a headless console for PowerShell's initialization-time `CONOUT$`
+access while keeping standard streams ordinary pipes, without a PTY or GUI server.
+The native regression checks atomic Job admission, exact pipe bytes, exit with
+stdin still open, and `DETACHED_PROCESS` remaining detached:
+
+```sh
+docker run --rm --init --network none switchboard-powershell:local \
+  wine /opt/wine-checks/check-headless.exe
+```
+
+After prerequisites pass, run the shared Wine lane with its own container-reachable
+local relay:
+
+```sh
+cargo build -p switchboard -p switchboard-e2e-fuzz
+cargo build -p switchboard --target x86_64-pc-windows-gnu
+timeout 600 bash tools/switchboard-powershell-e2e.sh \
+  --image switchboard-terminal-wine:local \
+  --artifacts /tmp/new-switchboard-wine-run
+```
+
+The [compatibility wrapper](../../tools/switchboard-powershell-e2e.sh) requires
+Bash, Docker, Python 3, `jq`, `curl`, `strace`, `timeout`, and standard Unix tools.
+It plans the eleven original persistent PowerShell scenarios plus a bounded
+generated tail and uses the shared runner. It checks stateful commands, separate
+streams, EOF, disconnect/backpressure cleanup, authorization, restarts, identity
+persistence and isolation. No external relay, published ports, or private host
+state mounts are used. It records image identity and validates immutable IDs and
+labels before mutating uniquely owned containers, networks and volumes.
+
+Workload, evidence-capture and cleanup failures are separate. Graceful teardown
+shares the saved operation deadline; the independent supervisor has a separate
+cleanup reserve. Cleanup succeeds only when owned resources are proven absent:
+a failed Docker listing is unknown, not empty, and case completion cannot conceal
+cleanup failure.
+
+The fixture uses Wine `wow64` loader mode and Docker SIGINT so the x64 node receives
+shutdown instead of a `start.exe` intermediary. Its Docker-only entrypoint forwards
+shutdown, then stops its private `wineserver` and waits for the persistent prefix
+registry to save. Early container exit loses boot-driver registration and breaks
+drive discovery after restart; do not bypass that teardown.
+
+## Native Windows
+
+Native console/ConPTY qualification still requires a real Windows host. Prepare
+both executables on Linux using the pinned Rust toolchain, MinGW linker
+(`x86_64-w64-mingw32-gcc`), and enabled compiler-policy wrapper. The wrapper's Unix
+`fcntl` dependency does not support native Windows Cargo builds; do not disable it.
+The combined GNU debug build exceeds `iroh-relay`'s PE export-ordinal limit; use
+the release build:
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo build --locked --release -p switchboard -p switchboard-e2e-fuzz \
+  --target x86_64-pc-windows-gnu
+```
+
+Copy `target/x86_64-pc-windows-gnu/release/{switchboard,switchboard-e2e-fuzz}.exe`
+to an otherwise empty Windows directory. Do not copy live configuration: the runner
+creates private bootstrap and identities. In a native PowerShell console there:
+
+```powershell
+.\switchboard-e2e-fuzz.exe plan --profile regression --lane windows `
+  --seed 1 --steps 1 --out plan.json
+.\switchboard-e2e-fuzz.exe run --plan plan.json `
+  --binary .\switchboard.exe --artifacts new-artifacts
+```
+
+Cross-compilation, a redirected pipe client, and Wine are not native-console proof.
+The Windows lane on Linux returns `Unsupported/platform` before launching fixtures.
+Native execution, Job containment and ConPTY remain unqualified without native
+results. **Do not replace a live member until both Windows lanes pass.** Never
+hide a failing gate by changing standard streams, weakening Job ownership or
+replacing Windows PowerShell. Distribution remains only binary and public bootstrap.
+
+## Stop and clean up deliberately
+
+`exit` or closing a client releases its owned shell/process tree, not either node.
+For an existing Wine demo container:
+
+```sh
+docker stop switchboard-windows
+# Resume the same container and persistent identity later:
+docker start switchboard-windows
+```
+
+Keep `switchboard-windows-state`, `switchboard-linux-state`, and the operator's
+identity directory. The E2E utility removes its owned processes/containers/volumes
+but retains the private directory printed as `E2E diagnostics retained: ...`,
+including disposable identities and binary copies. Keep useful passing/failing
+runs; remove only explicitly selected old diagnostic directories. Check names
+and mounts before removing obsolete stopped fixtures. **Never use a global Docker
+prune to clean up these fixtures.**

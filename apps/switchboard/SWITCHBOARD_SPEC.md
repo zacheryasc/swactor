@@ -208,7 +208,7 @@ Changes are accepted against these observable rules. They do not add a core FIFO
 contract, exactly-once execution, transparent command retries, or cross-node access.
 
 Runnable native checks and seeded replay commands are in the
-[README reliability section](../../README.md#reliability-and-isolated-fleet-tests).
+[README reliability section](TESTING.md#reliability-and-isolated-fleet-tests).
 The native CLI proof runs the production client under a real PTY and compares
 terminal modes before and after disconnect. Windows process/ConPTY tests require
 a native Windows host or the existing patched Wine fixture; cross-compilation
