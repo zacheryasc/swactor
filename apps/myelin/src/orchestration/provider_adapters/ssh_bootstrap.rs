@@ -747,6 +747,9 @@ pub(super) fn ssh_bootstrap_args(
     args
 }
 
+const DEPLOYMENT_DESCRIPTOR_CHECK: &str =
+    "import json, sys; sys.exit(json.load(open(sys.argv[1])) != json.loads(sys.argv[2]))";
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DeploymentDescriptor {
@@ -1489,7 +1492,7 @@ fn validate_deployment_generation(identity: &DeploymentIdentity) -> Result<(), S
 // direct-child stop/exit events and orphan adoption close fork/setsid races.
 // Unsupervised legacy trees cannot be adopted retroactively: fail closed rather
 // than guessing from a /proc snapshot or requiring ptrace/cgroup privileges.
-const ARTIFACT_PROCESS_OWNER: &str = r#"
+pub(super) const ARTIFACT_PROCESS_OWNER: &str = r#"
 import ctypes
 import errno
 import json
@@ -2129,7 +2132,7 @@ export PYTHONDONTWRITEBYTECODE=1
 invalid() {{ echo "MYELIN-TERMINAL:INVALID_ARTIFACT: $1" >&2; exit 65; }}
 substrate() {{ echo "MYELIN-TERMINAL:SUBSTRATE_LOST: $1" >&2; exit 69; }}
 mkdir -p "$root" || substrate 'cannot create deployment root'
-for tool in flock python3 tar gzip cmp sha256sum cp pgrep; do
+for tool in flock python3 tar gzip sha256sum cp pgrep; do
     command -v "$tool" >/dev/null 2>&1 || substrate "$tool is unavailable"
 done
 exec 9>>"$root/deployment.lock" || substrate 'cannot open deployment lock'
@@ -2155,7 +2158,8 @@ if [ "$transfer" -eq 1 ]; then
         sha256sum -c - >/dev/null ||
         {{ echo 'MYELIN-RETRY: artifact transfer incomplete' >&2; exit 75; }}
     tar -xf "$stage/bundle.tar" -C "$stage" || invalid 'bundle extraction failed'
-    printf '%s' "$expected" | cmp -s - "$stage/deployment.json" ||
+    python3 -c {descriptor_check} \
+        "$stage/deployment.json" "$expected" ||
         invalid 'deployment descriptor mismatch'
     printf '%s  %s\n' "$digest" "$stage/payload.tar" |
         sha256sum -c - >/dev/null || invalid 'payload digest mismatch'
@@ -2256,6 +2260,7 @@ printf '%s  %s\n' "$exec_digest" "/proc/$pid/exe" |
 incarnation="$pid:$start_ticks:$gen"
 printf '{{"type":"MyelinBootstrapReceipt","artifact_digest":"sha256:%s","deployment_generation":"%s","executable_digest":"sha256:%s","pid":%s,"process_start_ticks":%s,"incarnation":"%s","worker_count":1}}\n' \
     "$digest" "$gen" "$exec_digest" "$pid" "$start_ticks" "$incarnation""#,
+        descriptor_check = shell_single_quote(DEPLOYMENT_DESCRIPTOR_CHECK),
         bundle = shell_single_quote(bundle_hex),
         digest = shell_single_quote(digest_hex),
         executable = shell_single_quote(executable_hex),
@@ -2664,6 +2669,34 @@ rejected('verify')
                 "b".repeat(64),
             )
         );
+    }
+
+    #[test]
+    fn remote_descriptor_validation_accepts_equivalent_json_not_different_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deployment.json");
+        let expected = deployment_descriptor(&identity(), &executable_digest());
+        let mut descriptor: serde_json::Value = serde_json::from_str(&expected).unwrap();
+        let equivalent = serde_json::to_string_pretty(&descriptor).unwrap();
+        assert_ne!(equivalent, expected);
+        fs::write(&path, equivalent).unwrap();
+        let check = || {
+            Command::new("python3")
+                .args(["-c", DEPLOYMENT_DESCRIPTOR_CHECK])
+                .arg(&path)
+                .arg(&expected)
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(check());
+        descriptor["unexpected"] = serde_json::json!(true);
+        fs::write(&path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+        assert!(!check());
+        descriptor.as_object_mut().unwrap().remove("unexpected");
+        descriptor["deployment_generation"] = serde_json::json!("different-generation");
+        fs::write(&path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+        assert!(!check());
     }
 
     #[test]

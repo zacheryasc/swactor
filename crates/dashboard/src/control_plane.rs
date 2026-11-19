@@ -8,13 +8,12 @@
 //! levels: node cards → per-node roster → per-actor dossier (via the
 //! `/api/view/fleet/detail` endpoint).
 //!
-//! Provisioning attempts remain in a phase-driven pool until their runtime
-//! telemetry stream joins or a terminal event removes them. They never enter
-//! the stale pool. Stale therefore means a previously joined stream has been
-//! silent beyond [`LIVE_TTL`]; stale cards render in a separate collapsed
-//! section and are physically capped at [`STALE_POOL_CAP`]. A newer `life`
-//! generation for the same node evicts older generations immediately —
-//! restarts stop accumulating.
+//! Provisioning attempts join runtime streams by their explicit run identity,
+//! not the independently allocated telemetry lifetime. Managed node liveness
+//! follows lifecycle observations; silence alone does not stop an event-driven
+//! worker. Other streams use [`LIVE_TTL`]. Stale cards render separately and
+//! are capped at [`STALE_POOL_CAP`]. Newer telemetry lifetimes supersede older
+//! generations of the same node.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -66,11 +65,20 @@ struct FusedNode {
     output: NodeOutputState,
     origin: Option<String>,
     label: Option<String>,
+    provision_run_id: Option<u64>,
+    managed_live: Option<bool>,
 }
 
 impl FusedNode {
     fn is_orchestrator(&self) -> bool {
         self.origin.as_deref() == Some(ORIGIN_ORCHESTRATOR)
+    }
+
+    fn is_live(&self, now: Instant) -> bool {
+        self.is_orchestrator()
+            || self
+                .managed_live
+                .unwrap_or_else(|| now.duration_since(self.last_seen) <= LIVE_TTL)
     }
 }
 
@@ -163,8 +171,26 @@ impl DashboardView for ControlPlaneView {
         &[]
     }
 
-    fn ingest(&self, _stream: &StreamId, _frame: &Frame, event: &FrameEvent) {
-        let now = Instant::now();
+    fn ingest(&self, stream: &StreamId, frame: &Frame, event: &FrameEvent) {
+        let _ = (stream, frame);
+        self.ingest_at(event, Instant::now());
+    }
+
+    fn snapshot_json(&self) -> Value {
+        self.snapshot_at(Instant::now())
+    }
+
+    fn detail_json(&self, query: &str) -> Option<Value> {
+        self.detail_at(query, Instant::now())
+    }
+
+    fn html(&self) -> Option<&'static str> {
+        Some(CONTROL_PLANE_HTML)
+    }
+}
+
+impl ControlPlaneView {
+    pub(crate) fn ingest_at(&self, event: &FrameEvent, now: Instant) {
         let decoded_payload = event.decoded_payload();
         let mut state = self.state.write();
 
@@ -172,25 +198,26 @@ impl DashboardView for ControlPlaneView {
             let key = stream_key(&routed.stream);
             if routed.stream.origin.as_deref() == Some("bootstrap") {
                 let terminal = matches!(routed.phase.as_str(), "failed" | "stopped");
+                let joined = state.streams.values_mut().find(|node| {
+                    node.stream.node == routed.stream.node
+                        && node.provision_run_id.unwrap_or(node.stream.life) == routed.stream.life
+                });
+                if let Some(node) = joined {
+                    apply_routed_output(node, &routed, now);
+                } else if terminal {
+                    state.provisioning.remove(&key);
+                } else if !state.finished_provisioning.contains(&key)
+                    || routed.phase != "provisioning"
+                {
+                    let pending = ensure_node(&mut state.provisioning, &routed.stream, now);
+                    apply_routed_output(pending, &routed, now);
+                    prune_provisioning(&mut state.provisioning);
+                }
                 if terminal {
-                    if let Some(node) = state.streams.get_mut(&key) {
-                        apply_routed_output(node, &routed, now);
-                    } else {
-                        state.provisioning.remove(&key);
-                    }
                     state.finished_provisioning.insert(key);
                     prune_finished_provisioning(&mut state.finished_provisioning);
-                } else {
-                    if routed.phase != "provisioning" {
-                        state.finished_provisioning.remove(&key);
-                    }
-                    if let Some(node) = state.streams.get_mut(&key) {
-                        apply_routed_output(node, &routed, now);
-                    } else if !state.finished_provisioning.contains(&key) {
-                        let pending = ensure_node(&mut state.provisioning, &routed.stream, now);
-                        apply_routed_output(pending, &routed, now);
-                        prune_provisioning(&mut state.provisioning);
-                    }
+                } else if routed.phase != "provisioning" {
+                    state.finished_provisioning.remove(&key);
                 }
             } else {
                 let node = ensure_node(&mut state.streams, &routed.stream, now);
@@ -199,13 +226,17 @@ impl DashboardView for ControlPlaneView {
             }
         }
 
-        let joined_output = if event.stream.origin.as_deref() == Some(ORIGIN_ORCHESTRATOR) {
+        let run_id = worker_run_id(event, decoded_payload.as_ref()).or_else(|| {
+            state
+                .streams
+                .get(&stream_key(&event.stream))
+                .and_then(|node| node.provision_run_id)
+        });
+        let joined = if event.stream.origin.as_deref() == Some(ORIGIN_ORCHESTRATOR) {
             None
         } else {
-            state
-                .provisioning
-                .remove(&stream_key(&event.stream))
-                .map(|pending| pending.output)
+            let key = format!("{}#{}", event.stream.node, run_id.unwrap_or(event.stream.life));
+            state.provisioning.remove(&key)
         };
         {
             let node = ensure_node(&mut state.streams, &event.stream, now);
@@ -217,8 +248,21 @@ impl DashboardView for ControlPlaneView {
             if let Some(label) = &event.stream.label {
                 node.label = Some(label.clone());
             }
-            if let Some(output) = joined_output {
-                node.output = output;
+            if let Some(run_id) = run_id {
+                node.provision_run_id = Some(run_id);
+            }
+            if let Some(mut pending) = joined {
+                node.provision_run_id = Some(pending.stream.life);
+                node.managed_live = pending.managed_live;
+                pending.output.lines.append(&mut node.output.lines);
+                while pending.output.lines.len() > OUTPUT_TAIL_CAP {
+                    pending.output.lines.pop_front();
+                }
+                node.output.lines = pending.output.lines;
+                if node.output.phase.is_none() {
+                    node.output.phase = pending.output.phase;
+                }
+                node.output.last_output = node.output.last_output.max(pending.output.last_output);
             }
             node.hardware.update(event, decoded_payload.as_ref(), now);
             node.actors
@@ -230,8 +274,7 @@ impl DashboardView for ControlPlaneView {
         prune(&mut state.streams, &event.stream, now);
     }
 
-    fn snapshot_json(&self) -> Value {
-        let now = Instant::now();
+    pub(crate) fn snapshot_at(&self, now: Instant) -> Value {
         let state = self.state.read();
         let mut provisioning = state
             .provisioning
@@ -302,10 +345,9 @@ impl DashboardView for ControlPlaneView {
         })
     }
 
-    fn detail_json(&self, query: &str) -> Option<Value> {
+    pub(crate) fn detail_at(&self, query: &str, now: Instant) -> Option<Value> {
         let stream = query_param(query, "stream")?;
         let actor_key = query_param(query, "actor")?;
-        let now = Instant::now();
         let state = self.state.read();
         let node = state.streams.get(&stream)?;
         let actor = node.actors.actors.get(&actor_key)?;
@@ -317,10 +359,6 @@ impl DashboardView for ControlPlaneView {
             node.origin.clone(),
             node.label.clone(),
         ))
-    }
-
-    fn html(&self) -> Option<&'static str> {
-        Some(CONTROL_PLANE_HTML)
     }
 }
 
@@ -346,7 +384,23 @@ fn ensure_node<'a>(
             output: NodeOutputState::default(),
             origin: stream.origin.clone(),
             label: stream.label.clone(),
+            provision_run_id: None,
+            managed_live: None,
         })
+}
+
+fn worker_run_id(event: &FrameEvent, payload: Option<&Value>) -> Option<u64> {
+    if !event.channel.starts_with("myelin.node.")
+        || event.stream.origin.as_deref() == Some(ORIGIN_ORCHESTRATOR)
+    {
+        return None;
+    }
+    let payload = payload?;
+    let node_id = payload.get("node_id")?.as_u64()?;
+    if event.stream.node.parse::<u64>().ok() != Some(node_id) {
+        return None;
+    }
+    payload.get("run_id")?.as_u64()
 }
 
 fn provisioning_output(
@@ -424,6 +478,17 @@ fn provisioning_output(
 
 fn apply_routed_output(node: &mut FusedNode, routed: &RoutedProvisionOutput, now: Instant) {
     node.last_seen = now;
+    if routed.stream.origin.as_deref() == Some("bootstrap") {
+        node.provision_run_id = Some(routed.stream.life);
+        match routed.phase.as_str() {
+            "running" => node.managed_live = Some(true),
+            "failed" | "stopped" => node.managed_live = Some(false),
+            "requested" | "creating" | "bootstrapping" | "joining" | "acknowledging" => {
+                node.managed_live = None;
+            }
+            _ => {}
+        }
+    }
     let phase = if routed.phase == "provisioning" {
         node.output
             .phase
@@ -486,9 +551,7 @@ fn prune(streams: &mut BTreeMap<String, FusedNode>, fresh: &StreamEvent, now: In
 
     let mut stale: Vec<(String, Instant)> = streams
         .iter()
-        .filter(|(_, node)| {
-            !node.is_orchestrator() && now.duration_since(node.last_seen) > LIVE_TTL
-        })
+        .filter(|(_, node)| !node.is_live(now))
         .map(|(key, node)| (key.clone(), node.last_seen))
         .collect();
     if stale.len() > STALE_POOL_CAP {
@@ -645,7 +708,7 @@ fn node_card(node: &FusedNode, now: Instant) -> NodeCard {
             origin: node.origin.clone(),
             label: node.label.clone(),
         },
-        live: node.is_orchestrator() || now.duration_since(node.last_seen) <= LIVE_TTL,
+        live: node.is_live(now),
         last_seen_ms_ago: duration_ms(now.duration_since(node.last_seen)),
         last_sample_unix_ms: summary.sample_unix_ms,
         errors: node.hardware.errors(),
@@ -958,7 +1021,14 @@ mod tests {
             }))
             .unwrap(),
         );
-        let remote = StreamId::new(NodeId::new("7"), Lifetime(42));
+        let remote = StreamId::new(NodeId::new("7"), Lifetime(43));
+        ingest_json(
+            &view,
+            &remote,
+            0,
+            "myelin.node.runtime",
+            serde_json::to_vec(&json!({"run_id": 42, "node_id": 7})).unwrap(),
+        );
         ingest_json(
             &view,
             &remote,
@@ -980,6 +1050,35 @@ mod tests {
         assert_eq!(cards[0]["output"]["lines"].as_array().unwrap().len(), 3);
         assert_eq!(cards[0]["output"]["lines"][2]["source"], "stdout");
         assert_eq!(cards[0]["output"]["lines"][2]["text"], "process output");
+
+        // Lifecycle events must still reach the joined stream after its
+        // independently allocated telemetry generation replaces the pending card.
+        for (position, kind, expected_live) in
+            [(3, "NodeLive", true), (4, "NodeStopped", false)]
+        {
+            ingest_json(
+                &view,
+                &orchestrator,
+                position,
+                PROVISIONING_EVENTS,
+                serde_json::to_vec(&json!({
+                    "event": {"run_id": 42, "node_id": 7, "kind": kind}
+                }))
+                .unwrap(),
+            );
+            let snapshot = view.snapshot_at(Instant::now() + LIVE_TTL + Duration::from_secs(1));
+            assert_eq!(snapshot["provisioning"].as_array().unwrap().len(), 0);
+            let pool = if expected_live { "live" } else { "stale" };
+            let card = snapshot[pool]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["stream"]["node"] == "7")
+                .expect("managed worker card");
+            assert_eq!(card["stream"]["life"], 43);
+            assert_eq!(card["live"], expected_live);
+            assert_eq!(card["output"]["phase"], if expected_live { "running" } else { "stopped" });
+        }
     }
 
     #[test]

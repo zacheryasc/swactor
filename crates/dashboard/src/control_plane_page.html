@@ -208,11 +208,13 @@ function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'}[c]));
 }
 function fmt(value, digits = 0) {
+  if (value == null) return '—';
   const n = Number(value);
   if (!Number.isFinite(n)) return '—';
   return n.toLocaleString(undefined, { maximumFractionDigits: digits });
 }
 function fmtRate(value) {
+  if (value == null) return '—';
   const n = Number(value);
   if (!Number.isFinite(n)) return '—';
   if (n >= 1e9) return (n / 1e9).toFixed(1) + ' G';
@@ -221,6 +223,7 @@ function fmtRate(value) {
   return n.toFixed(n < 10 ? 1 : 0);
 }
 function fmtBytes(value) {
+  if (value == null) return '—';
   const n = Number(value);
   if (!Number.isFinite(n)) return '—';
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -307,7 +310,7 @@ function renderFleet(page, provisioning, live, stale, totals) {
     }
     if (stale.length) {
       parts.push(`<details class="stale">
-        <summary>Stale nodes (${stale.length}) — previously live, now silent beyond the liveness window</summary>
+        <summary>Stale nodes (${stale.length}) — stopped or no recent telemetry</summary>
         <div class="grid">${stale.map(nodeCard).join('')}</div>
       </details>`);
     }
@@ -338,6 +341,7 @@ function nodeCard(node) {
     ${role}
     <h3>${esc(node.stream.node)} <span class="muted" style="font-size:12px">life ${fmt(node.stream.life)}</span></h3>
     <div class="meta">${proc}updated <span data-seen></span> ago · <span data-stats></span>${label}</div>
+    <div data-hardware></div>
     ${summary.poisoned ? `<div class="notice err">${fmt(summary.poisoned)} poisoned actor(s)</div>` : ''}
   </a>`;
 }
@@ -352,6 +356,25 @@ function cardStats(node) {
   ].filter(Boolean).join(' · ') || 'no runtime stats';
 }
 
+function cardHardware(node, mirrored) {
+  const cpu = node.cpu?.host?.total_percent;
+  const memory = percentOf(node.memory?.used_bytes, node.memory?.total_bytes);
+  const filesystem = node.storage?.filesystems?.[0];
+  const gpuLoads = (node.gpu?.gpus || []).map(device => device.utilization_gpu_percent).filter(value => value != null);
+  const gpu = gpuLoads.length ? Math.max(...gpuLoads) : null;
+  const rows = [['CPU', cpu], ['Memory', memory], ['Storage', filesystem?.used_percent], ['GPU', gpu]];
+  const interfaces = node.net?.interfaces || [];
+  const rate = key => {
+    const values = interfaces.map(nic => nic[key]).filter(value => value != null);
+    return values.length ? values.reduce((sum, value) => sum + value, 0) : null;
+  };
+  return `${mirrored ? '<div class="muted">Local orchestrator hardware</div>' : ''}
+    <div class="bars">${rows.map(([label, value]) => `<div class="bar-row"><span class="name">${label}</span>${bar(value)}<span class="num">${value == null ? '—' : fmt(value, 1) + '%'}</span></div>`).join('')}</div>
+    <div class="notice mono">RAM ${fmtBytes(node.memory?.used_bytes)} / ${fmtBytes(node.memory?.total_bytes)}</div>
+    <div class="notice mono">Network ${fmtRate(rate('rx_bps'))} B/s ↓ · ${fmtRate(rate('tx_bps'))} B/s ↑</div>
+    ${node.errors?.length ? `<div class="notice err">${fmt(node.errors.length)} hardware probe error(s) · open node for details</div>` : ''}`;
+}
+
 function updateCardTexts(nodes) {
   const byStream = new Map(nodes.map(node => [node.stream.key, node]));
   for (const card of document.querySelectorAll('a.node-card')) {
@@ -360,6 +383,15 @@ function updateCardTexts(nodes) {
     if (seen) seen.textContent = node ? ago(node.last_seen_ms_ago) : '—';
     const stats = card.querySelector('[data-stats]');
     if (stats) stats.textContent = node ? cardStats(node) : 'no runtime stats';
+    const hardware = card.querySelector('[data-hardware]');
+    if (hardware && node) {
+      const source = hardwareNodeFor(node, nodes, []);
+      const html = cardHardware(source.node, source.mirrored);
+      if (hardware.dataset.rendered !== html) {
+        hardware.innerHTML = html;
+        hardware.dataset.rendered = html;
+      }
+    }
   }
 }
 
@@ -452,6 +484,7 @@ function renderNodeOutput(node) {
 }
 
 function percentOf(used, total) {
+  if (used == null || total == null) return null;
   const numerator = Number(used), denominator = Number(total);
   return Number.isFinite(numerator) && Number.isFinite(denominator) && denominator > 0
     ? numerator * 100 / denominator
@@ -459,6 +492,7 @@ function percentOf(used, total) {
 }
 
 function pressureTone(value, warn = 1, bad = 5) {
+  if (value == null) return '';
   const pressure = Number(value);
   if (!Number.isFinite(pressure)) return '';
   return pressure >= bad ? 'bad' : pressure >= warn ? 'warn' : 'ok';
@@ -491,14 +525,13 @@ function machineDetail(node, mirrored = false) {
   const storageLabel = storagePercent == null ? '—' : fmt(storagePercent, 1) + '%';
 
   const gpuDevices = gpu?.gpus || [];
-  const gpuMax = gpuDevices.reduce((maximum, device) => {
-    const value = Number(device.utilization_gpu_percent);
-    return Number.isFinite(value) ? Math.max(maximum, value) : maximum;
-  }, 0);
+  const gpuLoads = gpuDevices.map(device => device.utilization_gpu_percent).filter(value => value != null);
+  const gpuMax = gpuLoads.length ? Math.max(...gpuLoads) : null;
   const gpuRows = gpuDevices.map((device, index) => {
     const utilization = device.utilization_gpu_percent;
     const memoryPercent = percentOf(device.memory_used_mib, device.memory_total_mib);
-    return `<div class="metric-pair"><span>GPU ${fmt(index)}</span><strong>${utilization == null ? '—' : fmt(utilization) + '%'}</strong></div>
+    return `<div class="hw-card-subtitle">${esc(device.name || 'GPU ' + (device.index ?? index))}</div>
+      <div class="metric-pair"><span>GPU ${fmt(device.index ?? index)}</span><strong>${utilization == null ? '—' : fmt(utilization) + '%'}</strong></div>
       ${bar(utilization)}
       <div class="metric-pair"><span>Memory</span><strong>${device.memory_total_mib ? fmt(device.memory_used_mib) + ' / ' + fmt(device.memory_total_mib) + ' MiB' : '—'}</strong></div>
       ${device.memory_total_mib ? bar(memoryPercent) : ''}`;
@@ -507,14 +540,14 @@ function machineDetail(node, mirrored = false) {
   const networkRows = (net?.interfaces || []).slice(0, 4).map(nic => `
     <div class="network-row">
       <span class="interface" title="${esc(nic.name)}">${esc(nic.name)}</span>
-      <span>${fmtRate(nic.rx_bps)}↓&nbsp; ${fmtRate(nic.tx_bps)}↑</span>
+      <span>${fmtRate(nic.rx_bps)} B/s ↓&nbsp; ${fmtRate(nic.tx_bps)} B/s ↑</span>
     </div>`).join('');
 
   const source = mirrored ? '<div class="hardware-source muted">Mock node · local orchestrator hardware</div>' : '';
   const errors = (node.errors || []).map(error => `<div class="notice err">${esc(error)}</div>`).join('');
   return `${source}<div class="hardware-grid">
     <section class="hw-card cpu">
-      <div class="hw-card-head"><span class="hw-card-title">CPU · ${fmt(cores.length)} threads</span><span class="hw-card-value">${cpuLabel}</span></div>
+      <div class="hw-card-head"><span class="hw-card-title">CPU${cpuHost ? ' · ' + fmt(cpuHost.logical_cpus) + ' threads' : ''}</span><span class="hw-card-value">${cpuLabel}</span></div>
       <canvas id="thread-graph" class="thread-graph" width="560" height="${threadHeight}" style="height:${threadHeight}px" role="img" aria-label="Per-thread CPU utilization history"></canvas>
       <div class="thread-strip">${threadCells || '<span class="hw-empty">Waiting for per-thread samples</span>'}</div>
       <div class="hw-card-subtitle">Load 1 / 5 / 15 min&nbsp; ${load}</div>
@@ -535,7 +568,7 @@ function machineDetail(node, mirrored = false) {
       <div class="metric-pair"><span>I/O PSI · 10s</span><strong class="pressure-value ${pressureTone(ioPressure)}">${ioPressure == null ? '—' : fmt(ioPressure, 2) + '%'}</strong></div>
     </section>
     <section class="hw-card gpu">
-      <div class="hw-card-head"><span class="hw-card-title">GPU · ${fmt(gpuDevices.length)} devices</span><span class="hw-card-value">${gpuDevices.length ? fmt(gpuMax) + '%' : '—'}</span></div>
+      <div class="hw-card-head"><span class="hw-card-title">GPU${gpu ? ' · ' + (gpu.error && !gpuDevices.length ? 'unavailable' : fmt(gpuDevices.length) + ' devices') : ''}</span><span class="hw-card-value">${gpuMax == null ? '—' : fmt(gpuMax) + '%'}</span></div>
       ${gpuRows || '<div class="hw-empty">No GPU telemetry</div>'}
     </section>
     <section class="hw-card network">
@@ -804,7 +837,7 @@ pageEl.addEventListener('click', e => {
     return;
   }
   const card = e.target.closest('a.node-card');
-  if (card) {
+  if (card && !e.defaultPrevented && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault();
     selectedStream = card.getAttribute('data-stream');
     selectedActor = null;

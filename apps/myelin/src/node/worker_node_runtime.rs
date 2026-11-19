@@ -2094,6 +2094,7 @@ pub fn prepare_worker_node() -> Result<
                         stack.runtime.create_sender(),
                         Arc::clone(&materializer.routes),
                     )?
+                    .with_telemetry(telemetry.producer.clone())
                     .with_program_materializer(materializer.clone())
                     .with_resource_probe(
                         crate::contextual_process::ContextualResourceProbe {
@@ -3350,6 +3351,8 @@ impl PendingControlRejoin {
                 )
                 .map_err(|error| format!("apply orchestrator rebind: {error}"))?;
             self.last_bound_actor = binding.orchestrator_actor;
+            // Recovery endpoints are one-shot hints, not permanent registry overrides.
+            self.recovery_actor = None;
             self.pending_actor = None;
             self.pending_request_id = None;
         }
@@ -3358,6 +3361,8 @@ impl PendingControlRejoin {
             return Ok(());
         };
         if orchestrator_actor == self.last_bound_actor {
+            self.recovery_actor = None;
+            self.pending_request_id = None;
             self.pending_actor = None;
             return Ok(());
         }
@@ -5644,6 +5649,100 @@ mod control_flow_properties {
 
     const DRIVE_PER_ACTION: usize = 16;
     const FINAL_DRIVE_BUDGET: usize = 256;
+
+    #[test]
+    fn recovery_hint_allows_later_registry_orchestrator_rebinding() {
+        for already_bound in [true, false] {
+            let (parts, runtime, codec, router) =
+                DistributionRuntimeStack::build_runtime(|_| {}, None);
+            let backend = SteppingBackend::new();
+            let engine = Engine::new(parts, backend.clone()).expect("stepping engine");
+            let stack = DistributionRuntimeStack::new_from_runtime(
+                runtime.clone(),
+                codec,
+                router,
+                DistNodeId([1; 32]),
+                DistributedNodeConfig::default(),
+                engine.handle(),
+            );
+            let hinted = runtime.new_inbox::<OrchestratorMsg>().unwrap();
+            let replacement = runtime.new_inbox::<OrchestratorMsg>().unwrap();
+            let node = runtime.new_inbox::<NodeAgentMsg>().unwrap();
+            let replies = runtime.new_inbox::<ManualControlReply>().unwrap();
+            let mut pending = PendingControlRejoin {
+                hello: RejoinHello {
+                    run_id: 1,
+                    logical_node_id: 7,
+                    attempt_id: 0,
+                    readiness_id: 1,
+                    selected_offer_id: None,
+                    endpoint: String::new(),
+                    swim_node_id: DistNodeId([1; 32]),
+                    stage_index: 0,
+                    node_actor: *node.addr(),
+                    artifact_digest: None,
+                    deployment_generation: None,
+                },
+                last_bound_actor: if already_bound {
+                    *hinted.addr()
+                } else {
+                    ActorAddress([2; 32])
+                },
+                pending_actor: None,
+                recovery_actor: None,
+                reply_to: *replies.addr(),
+                next_request_id: 0,
+                pending_request_id: None,
+            };
+            pending.set_recovery_actor(*hinted.addr());
+            pending.drive(&stack, *node.addr(), &replies).unwrap();
+            drive_steps(&backend, DRIVE_PER_ACTION);
+            if !already_bound {
+                let Some(OrchestratorMsg::Manual(ManualControlMsg::Rejoin {
+                    request_id,
+                    reply_to,
+                    ..
+                })) = hinted.try_recv()
+                else {
+                    panic!("explicit recovery did not request a new binding");
+                };
+                runtime
+                    .send_to(
+                        reply_to,
+                        ManualControlReply::RejoinResolved {
+                            request_id,
+                            result: Ok(crate::orchestration::manual_control::RejoinBinding {
+                                orchestrator_actor: *hinted.addr(),
+                                control_generation: 2,
+                            }),
+                        },
+                    )
+                    .unwrap();
+                drive_steps(&backend, DRIVE_PER_ACTION);
+                pending.drive(&stack, *node.addr(), &replies).unwrap();
+            }
+            runtime
+                .send_to(
+                    stack.actors.registry,
+                    distribution::registry_actor::RegistryIn::RegisterName {
+                        name: CONTROL_REGISTRY_NAME.to_owned(),
+                        actor_addr: *replacement.addr(),
+                    },
+                )
+                .unwrap();
+            drive_steps(&backend, DRIVE_PER_ACTION);
+            pending.drive(&stack, *node.addr(), &replies).unwrap();
+            drive_steps(&backend, DRIVE_PER_ACTION);
+            assert!(
+                matches!(
+                    replacement.try_recv(),
+                    Some(OrchestratorMsg::Manual(ManualControlMsg::Rejoin { hello, .. }))
+                        if hello.logical_node_id == 7
+                ),
+                "acknowledged recovery hint masked the next orchestrator"
+            );
+        }
+    }
 
     #[test]
     fn telemetry_lifetimes_survive_restarts_and_serialize_concurrent_boots() {

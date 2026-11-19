@@ -321,6 +321,9 @@ fn contextual_exit_status(status: ExitStatus) -> ContextualExitStatus {
 #[derive(Clone)]
 pub(crate) enum ContextualProcessControllerIn {
     Command(ContextualNodeCommand),
+    SupersedeOrchestrator {
+        previous: ActorAddress,
+    },
     Observed {
         request_id: String,
         operation: u64,
@@ -781,7 +784,6 @@ pub(crate) struct ContextualResourceProbe {
 struct PendingResourceCensus {
     request_id: String,
     reply_to: ActorAddress,
-    executions: Vec<LiveContextualExecution>,
     request: ListActorsRequest,
     execution_ownership: ResourceExecutionOwnership,
 }
@@ -811,6 +813,11 @@ pub(crate) enum ContextualEventDeliveryIn {
         sequence: u64,
     },
     Cancel {
+        reply_to: ActorAddress,
+        request_id: String,
+    },
+    Rebind {
+        previous: ActorAddress,
         reply_to: ActorAddress,
         request_id: String,
     },
@@ -925,6 +932,36 @@ impl ContextualEventDelivery {
             self.advance(ctx, reply_to);
         }
     }
+
+    fn rebind(
+        &mut self,
+        ctx: &swactor::runtime::Ctx<'_>,
+        previous: ActorAddress,
+        reply_to: ActorAddress,
+        request_id: &str,
+    ) {
+        if previous == reply_to {
+            return;
+        }
+        let Some(delivery) = self.deliveries.get_mut(&previous) else {
+            return;
+        };
+        let mut pending = std::mem::take(&mut delivery.events);
+        while let Some((sequence, event)) = pending.pop_front() {
+            if event.request_id == request_id {
+                // A new owner gets a new delivery sequence; stale ACKs from
+                // the old orchestrator cannot release its retained events.
+                self.enqueue(ctx, reply_to, event);
+            } else {
+                self.deliveries
+                    .get_mut(&previous)
+                    .expect("previous delivery remains until rebinding finishes")
+                    .events
+                    .push_back((sequence, event));
+            }
+        }
+        self.advance(ctx, previous);
+    }
 }
 
 impl swactor::actor::ActorInterface for ContextualEventDelivery {
@@ -944,6 +981,11 @@ impl swactor::actor::ActorInterface for ContextualEventDelivery {
                 reply_to,
                 request_id,
             } => self.cancel(ctx, reply_to, &request_id),
+            ContextualEventDeliveryIn::Rebind {
+                previous,
+                reply_to,
+                request_id,
+            } => self.rebind(ctx, previous, reply_to, &request_id),
             ContextualEventDeliveryIn::Seal => {
                 self.sealed = true;
                 if self.deliveries.is_empty() {
@@ -961,6 +1003,7 @@ pub(crate) struct ContextualProcessController {
     sender: swactor::runtime::ExternalSender,
     materializer: Option<ContextualProgramMaterializer>,
     resource_probe: Option<ContextualResourceProbe>,
+    telemetry: Option<telemetry::TelemetryProducer>,
     resource_sequence: u64,
     pending_resource_censuses: HashMap<u64, PendingResourceCensus>,
     event_delivery: ActorAddress,
@@ -1004,6 +1047,7 @@ impl ContextualProcessController {
             sender,
             materializer: None,
             resource_probe: None,
+            telemetry: None,
             resource_sequence: 0,
             pending_resource_censuses: HashMap::new(),
             event_delivery,
@@ -1027,6 +1071,11 @@ impl ContextualProcessController {
 
     pub(crate) fn with_resource_probe(mut self, probe: ContextualResourceProbe) -> Self {
         self.resource_probe = Some(probe);
+        self
+    }
+
+    pub(crate) fn with_telemetry(mut self, producer: telemetry::TelemetryProducer) -> Self {
+        self.telemetry = Some(producer);
         self
     }
 
@@ -1254,7 +1303,11 @@ impl ContextualProcessController {
         let sender = self.sender.clone();
         let owner = ctx.self_addr();
         let observed_request = request_id.clone();
-        let output = ContextualProcessOutputConfig::disabled(relay).with_lifecycle_observer(
+        let output = self.telemetry.as_ref().map_or_else(
+            || ContextualProcessOutputConfig::disabled(relay),
+            |producer| ContextualProcessOutputConfig::telemetry_mirror(relay, producer.clone()),
+        );
+        let output = output.with_lifecycle_observer(
             Arc::new(move |output| {
                 let _ = sender.send_to(
                     owner,
@@ -1611,18 +1664,6 @@ impl ContextualProcessController {
         if self.control_pending_or_finished(&request_id) {
             return;
         }
-        let mut executions = self
-            .by_process
-            .values()
-            .map(|execution| LiveContextualExecution {
-                request_id: execution.request_id.clone(),
-                process: execution.process.to_full_hex(),
-                identity: execution_identity(execution.identity),
-                started_pid: execution.started_pid,
-                context_ready: execution.phase == ExecutionPhase::Ready,
-            })
-            .collect::<Vec<_>>();
-        executions.sort_by(|left, right| left.request_id.cmp(&right.request_id));
         if let Some(probe) = &self.resource_probe {
             self.resource_sequence = self
                 .resource_sequence
@@ -1665,22 +1706,58 @@ impl ContextualProcessController {
                 PendingResourceCensus {
                     request_id,
                     reply_to,
-                    executions,
                     request,
                     execution_ownership,
                 },
             );
             return;
         }
+        self.publish_live_executions(ctx, request_id, reply_to, None);
+    }
+
+    fn publish_live_executions(
+        &mut self,
+        ctx: &swactor::runtime::Ctx<'_>,
+        request_id: String,
+        reply_to: ActorAddress,
+        resources: Option<Box<WorkerResourceSnapshot>>,
+    ) {
+        let mut executions = self
+            .by_process
+            .values()
+            .map(|execution| LiveContextualExecution {
+                request_id: execution.request_id.clone(),
+                process: execution.process.to_full_hex(),
+                identity: execution_identity(execution.identity),
+                started_pid: execution.started_pid,
+                context_ready: execution.phase == ExecutionPhase::Ready,
+            })
+            .collect::<Vec<_>>();
+        executions.sort_by(|left, right| left.request_id.cmp(&right.request_id));
+        // Queue the exact live snapshot before redirecting retained or future
+        // output, so the recovered collector establishes ownership first.
         self.emit(
             ctx,
             reply_to,
             request_id,
             ContextualProcessEventKind::LiveExecutions {
                 executions,
-                resources: None,
+                resources,
             },
         );
+        for execution in self.by_process.values_mut() {
+            if execution.reply_to != reply_to {
+                let previous = std::mem::replace(&mut execution.reply_to, reply_to);
+                let _ = self.sender.send_to(
+                    self.event_delivery,
+                    ContextualEventDeliveryIn::Rebind {
+                        previous,
+                        reply_to,
+                        request_id: execution.request_id.clone(),
+                    },
+                );
+            }
+        }
     }
 
     fn resource_census(
@@ -1775,14 +1852,11 @@ impl ContextualProcessController {
             arena,
             transport,
         };
-        self.emit(
+        self.publish_live_executions(
             ctx,
-            pending.reply_to,
             pending.request_id,
-            ContextualProcessEventKind::LiveExecutions {
-                executions: pending.executions,
-                resources: Some(Box::new(resources)),
-            },
+            pending.reply_to,
+            Some(Box::new(resources)),
         );
     }
 
@@ -2032,6 +2106,16 @@ impl swactor::actor::ActorInterface for ContextualProcessController {
 
     fn handle(&mut self, ctx: &swactor::runtime::Ctx<'_>, message: Self::Incoming) {
         match message {
+            ContextualProcessControllerIn::SupersedeOrchestrator { previous } => {
+                self.pending_resource_censuses.retain(|_, pending| {
+                    if pending.reply_to == previous {
+                        pending.request.cancel();
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             ContextualProcessControllerIn::Command(ContextualNodeCommand::Spawn {
                 request_id,
                 spec,

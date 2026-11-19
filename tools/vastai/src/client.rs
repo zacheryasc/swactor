@@ -148,6 +148,24 @@ impl VastClient {
         .await?
     }
 
+    pub async fn find_offer(
+        &self,
+        criteria: &OfferBrowseCriteria,
+        offer_id: u64,
+    ) -> Result<Option<Offer>, String> {
+        self.execute(
+            "exact offer validation",
+            crate::search::find_offer(
+                &self.http,
+                &self.base_url,
+                &self.api_key,
+                criteria,
+                offer_id,
+            ),
+        )
+        .await?
+    }
+
     pub async fn account_ssh_keys(&self) -> Result<String, String> {
         self.execute("account SSH key discovery", async {
             self.http

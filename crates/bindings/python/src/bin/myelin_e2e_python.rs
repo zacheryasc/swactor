@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::io::Read as _;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use flate2::read::ZlibDecoder;
@@ -49,7 +50,8 @@ fn source() -> Result<String, String> {
 
 fn main() {
     let result = source().and_then(|source| {
-        let parts = RuntimeParts::new(RuntimeConfig::default());
+        let parts = RuntimeParts::new(RuntimeConfig::default())
+            .with_extension(Arc::new(swactor_core::std::StdExtension::new()));
         let runtime = parts.runtime().clone();
         let backend = TokioBackend::new(TokioConfig::default())
             .map_err(|error| format!("start contextual runtime: {error}"))?;

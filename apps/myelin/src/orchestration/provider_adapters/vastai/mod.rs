@@ -1343,13 +1343,24 @@ impl VastAiLeaseClient for ToolsVastAiLeaseClient {
         match result {
             Ok(instance) => Ok(Some(instance)),
             Err(error) => {
-                if let (Some(journal), Some(label)) = (&self.ownership, label)
-                    && journal
-                        .lock()
-                        .load(&label)?
-                        .is_some_and(|record| !record.destroyed)
-                {
-                    return Ok(None);
+                if let (Some(journal), Some(label)) = (&self.ownership, label) {
+                    let journal = journal.lock();
+                    let _transaction = journal.acquire_lock()?;
+                    match journal.load(&label)? {
+                        Some(record) if !record.destroyed => return Ok(None),
+                        Some(_) => {}
+                        None => {
+                            // Every create request first reserves durable ownership.
+                            // A failure without that intent happened before acquisition;
+                            // retain that proof so cleanup cannot invent an unknown lease.
+                            journal.store(&LeaseOwnership {
+                                label,
+                                contract_id: None,
+                                cancelled: false,
+                                destroyed: true,
+                            })?;
+                        }
+                    }
                 }
                 Err(error)
             }
@@ -1560,9 +1571,7 @@ impl VastAiLeaseClient for ToolsVastAiLeaseClient {
         }
         let offer = self
             .client
-            .browse_offers(&criteria)?
-            .into_iter()
-            .find(|offer| offer.id == offer_id)
+            .find_offer(&criteria, offer_id)?
             .ok_or_else(|| {
                 format!(
                     "selected offer {offer_id} is no longer available; refresh offers and select again"
@@ -1803,6 +1812,12 @@ where
 
     fn build_request(&self, spec: &NodeProvisionSpec, label: String) -> ProvisionRequest {
         let mut env = spec.env.iter().cloned().collect::<BTreeMap<_, _>>();
+        if spec.deployment.is_some() {
+            // These attest the verified worker, not the container substrate.
+            // SSH activation supplies them after fencing and installing content.
+            env.remove("MYELIN_ARTIFACT_DIGEST");
+            env.remove("MYELIN_DEPLOYMENT_GENERATION");
+        }
         if let Some(key) = self
             .config
             .ssh_public_key
@@ -2985,6 +3000,145 @@ finally:
         assert_eq!(restored.contract_id, Some(73));
         assert!(restored.cancelled);
         assert!(!restored.destroyed);
+    }
+
+    #[test]
+    fn artifact_container_identity_does_not_claim_substrate_processes() {
+        let client =
+            ToolsVastAiLeaseClient::new(VastClient::with_base_url("http://127.0.0.1:1", "unused"))
+                .unwrap();
+        let plugin = VastAiProvisioningPlugin::new(
+            client,
+            CountingBootstrap {
+                starts: Arc::new(AtomicUsize::new(0)),
+                stops: Arc::new(AtomicUsize::new(0)),
+            },
+            VastAiProvisioningConfig::default(),
+        );
+        let identity = crate::provisioning::DeploymentIdentity {
+            artifact_digest: format!("sha256:{}", "a".repeat(64)),
+            deployment_generation: "container-identity-test".to_owned(),
+        };
+        let spec = NodeProvisionSpec {
+            deployment: Some(identity.clone()),
+            run_id: 5,
+            node_id: 7,
+            attempt_id: 0,
+            stage_index: None,
+            image: "node:v1".to_owned(),
+            env: vec![
+                ("MYELIN_AGENT_ONLY".to_owned(), "1".to_owned()),
+                ("MYELIN_RUN_ID".to_owned(), "5".to_owned()),
+                ("MYELIN_LOGICAL_NODE_ID".to_owned(), "7".to_owned()),
+                ("MYELIN_ARTIFACT_DIGEST".to_owned(), identity.artifact_digest),
+                ("MYELIN_DEPLOYMENT_GENERATION".to_owned(), identity.deployment_generation),
+            ],
+            args: Vec::new(),
+            offer_criteria_json: None,
+            mounts: Vec::new(),
+        };
+        let request = plugin.build_request(&spec, "container-identity-test".to_owned());
+        let directory = tempfile::tempdir().unwrap();
+        let driver = r#"
+import ast, json, os, subprocess, sys
+container, worker, owner, root = sys.argv[1:]
+base = {key: value for key, value in os.environ.items()
+        if key not in ('MYELIN_ARTIFACT_DIGEST', 'MYELIN_DEPLOYMENT_GENERATION')}
+children = []
+try:
+    for environment in (json.loads(container), dict(json.loads(worker))):
+        children.append(subprocess.Popen(
+            [sys.executable, '-c', 'import sys; sys.stdin.read()'],
+            env=dict(base, **environment), stdin=subprocess.PIPE))
+    result = subprocess.run([sys.executable, '-c', owner, 'fence', root],
+                            text=True, capture_output=True, check=False)
+    assert result.returncode == 69, result.stderr
+    prefix = 'unsupported unsupervised legacy process incarnations '
+    rejected = result.stderr.split(prefix, 1)[1].split('; manual fencing required', 1)[0]
+    identities = ast.literal_eval(rejected)
+    pids = {pid for pid, ticks in identities}
+    assert children[0].pid not in pids, ('container substrate was claimed', identities)
+    assert children[1].pid in pids, ('activated worker lost ownership identity', identities)
+finally:
+    for child in children:
+        child.stdin.close()
+        child.wait()
+"#;
+        let output = swactor_process::command_output(
+            std::process::Command::new("python3")
+                .args(["-c", driver])
+                .arg(serde_json::to_string(&request.env).unwrap())
+                .arg(serde_json::to_string(&spec.env).unwrap())
+                .arg(crate::orchestration::provider_adapters::ssh_bootstrap::ARTIFACT_PROCESS_OWNER)
+                .arg(directory.path()),
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn pre_create_rejection_is_settled_but_reserved_creation_remains_owned() {
+        for reserved in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let journal = LeaseJournal::new(directory.path());
+            let label = "rejected-or-unresolved";
+            if reserved {
+                // A reserved slot may already have been accepted remotely.
+                journal.reserve_creation(label).unwrap();
+            }
+            let mut client =
+                ToolsVastAiLeaseClient::new(VastClient::with_base_url("http://127.0.0.1:1", "unused"))
+                    .unwrap();
+            client.ownership = Some(Arc::new(Mutex::new(journal)));
+            let spec = NodeProvisionSpec {
+                deployment: None,
+                run_id: 5,
+                node_id: 7,
+                attempt_id: 0,
+                stage_index: None,
+                image: "node:v1".to_owned(),
+                env: Vec::new(),
+                args: Vec::new(),
+                offer_criteria_json: None,
+                mounts: Vec::new(),
+            };
+            let result = client.provision_node(
+                ProvisionRequest {
+                    // Rejected before any provider request, without a mock server.
+                    count: 0,
+                    image: spec.image.clone(),
+                    label: Some(label.to_owned()),
+                    disk_gb: 10,
+                    env: BTreeMap::new(),
+                    per_instance_env: Vec::new(),
+                    preferred_offer_id: None,
+                    onstart: None,
+                    selection: SelectionPolicy::default(),
+                    confirm_lease: false,
+                },
+                &spec,
+                Some(1),
+                Some(OfferBrowseCriteria::default()),
+            );
+            if reserved {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.unwrap_err().contains("expected count=1"));
+            }
+            client.cancel_ownership(label).unwrap();
+            drop(client);
+            let restored = LeaseJournal::new(directory.path())
+                .load(label)
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.contract_id, None);
+            assert!(restored.cancelled);
+            assert_eq!(restored.destroyed, !reserved);
+        }
     }
 
     #[test]

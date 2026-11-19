@@ -5,7 +5,7 @@ use myelin_control_contract::{
     ContextualControlReply, ContextualEventCursor, ContextualEventRecord,
     ContextualEventsAcknowledgement, ContextualEventsBatch, ContextualExecutionView,
     ContextualProcessEvent, ContextualProcessEventKind, ContextualProcessSpec, ControlRevision,
-    MAX_CONTEXTUAL_EVENT_CURSORS,
+    ExecutionIdentity, LiveContextualExecution, MAX_CONTEXTUAL_EVENT_CURSORS, SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use swactor::actor::{ActorAddress, ActorInterface};
@@ -330,6 +330,7 @@ struct ContextualExecutionState {
     logical_node_id: u64,
     execution_incarnation: String,
     process: Option<String>,
+    identity: Option<ExecutionIdentity>,
     terminal: bool,
     next_sequence: u64,
     events: VecDeque<ContextualEventRecord>,
@@ -340,8 +341,9 @@ struct ContextualExecutionState {
 
 impl ContextualExecutionState {
     fn record(&mut self, observation: ContextualProcessEvent) {
-        if let ContextualProcessEventKind::Spawned { process, .. } = &observation.event {
+        if let ContextualProcessEventKind::Spawned { process, identity } = &observation.event {
             self.process = Some(process.clone());
+            self.identity = Some(*identity);
         }
         self.terminal |= observation.event.is_terminal();
         self.events.push_back(ContextualEventRecord {
@@ -471,6 +473,55 @@ impl OrchestratorActor {
             .map_err(|error| format!("route contextual command to node {logical_node_id}: {error}"))
     }
 
+    fn recover_live_executions(
+        &mut self,
+        logical_node_id: u64,
+        executions: &[LiveContextualExecution],
+        delivery_owner: ActorAddress,
+    ) -> Result<bool, String> {
+        let mut missing = 0;
+        for live in executions {
+            if let Some(retained) = self.contextual_executions.get(&live.request_id) {
+                if retained.logical_node_id != logical_node_id
+                    || retained.terminal
+                    || retained.process.as_ref().is_some_and(|process| process != &live.process)
+                    || retained.identity.is_some_and(|identity| identity != live.identity)
+                    || retained.last_delivery.is_some_and(|(owner, _)| owner != delivery_owner)
+                {
+                    return Err(format!(
+                        "live contextual identity conflicts with retained request {:?}",
+                        live.request_id
+                    ));
+                }
+            } else {
+                missing += 1;
+            }
+        }
+        if self.contextual_executions.len() + missing > MAX_CONTEXTUAL_EVENT_CURSORS {
+            return Err("too many unacknowledged contextual executions to recover".to_owned());
+        }
+        for live in executions {
+            self.contextual_executions
+                .entry(live.request_id.clone())
+                .or_insert_with(|| ContextualExecutionState {
+                    logical_node_id,
+                    execution_incarnation: ActorAddress::new_random().to_full_hex(),
+                    process: Some(live.process.clone()),
+                    identity: Some(live.identity),
+                    terminal: false,
+                    // The previous collector's acknowledged history is unknown.
+                    // Start a fresh incarnation with an explicit history gap,
+                    // never synthetic Spawned/Started/ContextReady events.
+                    next_sequence: 1,
+                    events: VecDeque::new(),
+                    spawn_waiter: None,
+                    staged_source: None,
+                    last_delivery: Some((delivery_owner, 0)),
+                });
+        }
+        Ok(missing != 0)
+    }
+
     fn contextual_event(
         &mut self,
         ctx: &Ctx<'_>,
@@ -523,6 +574,27 @@ impl OrchestratorActor {
             .pending_contextual_replies
             .remove(&observation.request_id)
         {
+            if pending.target_request_id.is_none()
+                && let ContextualProcessEventKind::LiveExecutions {
+                    executions,
+                    resources: Some(resources),
+                } = &observation.event
+                && resources.schema_version == SCHEMA_VERSION
+                && resources.logical_node_id == pending.logical_node_id
+                && resources.request_id == observation.request_id
+                && let Some(owner) = delivery_owner
+            {
+                match self.recover_live_executions(pending.logical_node_id, executions, owner) {
+                    Ok(true) => self.publish_control_change(ctx),
+                    Ok(false) => {}
+                    Err(error) => {
+                        if let Some(reply_to) = pending.reply_to {
+                            self.contextual_rejection(ctx, reply_to, error);
+                        }
+                        return;
+                    }
+                }
+            }
             if let Some(target) = pending.target_request_id {
                 let staged_source =
                     self.contextual_executions
@@ -647,6 +719,7 @@ impl OrchestratorActor {
                         logical_node_id: *logical_node_id,
                         execution_incarnation: ActorAddress::new_random().to_string(),
                         process: None,
+                        identity: None,
                         terminal: false,
                         next_sequence: 0,
                         events: VecDeque::new(),
@@ -1476,6 +1549,7 @@ mod event_observation_tests {
             logical_node_id: 1,
             execution_incarnation: "test-incarnation".to_owned(),
             process: None,
+            identity: None,
             terminal: false,
             next_sequence: 0,
             events: VecDeque::new(),
@@ -1505,6 +1579,63 @@ mod event_observation_tests {
         runtime.send_to(actor, message).unwrap();
         drive_steps(backend, 64);
         std::mem::take(&mut *replies.lock())
+    }
+
+    #[test]
+    fn recovered_contextual_snapshot_preserves_identity_without_inventing_history() {
+        let mut actor = OrchestratorActor::new(
+            core::RunConfig {
+                run_id: core::RunId(1),
+                max_tokens: 1,
+                prompt: vec![],
+            },
+            None,
+        );
+        let owner = ActorAddress([71; 32]);
+        let live = LiveContextualExecution {
+            request_id: "recovered".to_owned(),
+            process: ActorAddress([72; 32]).to_full_hex(),
+            identity: ExecutionIdentity {
+                execution_id: 4,
+                generation: 9,
+            },
+            started_pid: Some(123),
+            context_ready: true,
+        };
+        assert!(
+            actor
+                .recover_live_executions(3, std::slice::from_ref(&live), owner)
+                .unwrap()
+        );
+        let view = actor.contextual_executions["recovered"].view("recovered".to_owned(), 0);
+        assert_eq!(view.logical_node_id, 3);
+        assert_eq!(view.process.as_ref(), Some(&live.process));
+        assert!(!view.terminal);
+        assert!(view.events.is_empty());
+        assert_eq!(view.truncated_before, 1);
+        assert_eq!(view.next_sequence, 1);
+        assert!(
+            !actor
+                .recover_live_executions(3, std::slice::from_ref(&live), owner)
+                .unwrap()
+        );
+        assert_eq!(
+            actor.contextual_executions["recovered"].execution_incarnation,
+            view.execution_incarnation
+        );
+        let mut replaced = live.clone();
+        replaced.identity.generation += 1;
+        assert!(actor.recover_live_executions(3, &[replaced], owner).is_err());
+        assert!(
+            actor
+                .recover_live_executions(4, std::slice::from_ref(&live), owner)
+                .is_err()
+        );
+        assert!(
+            actor
+                .recover_live_executions(3, &[live], ActorAddress([73; 32]))
+                .is_err()
+        );
     }
 
     #[test]

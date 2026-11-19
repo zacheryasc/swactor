@@ -268,13 +268,11 @@ async fn provision(
 }
 
 async fn kill(State(state): State<ControlHttpState>, Json(request): Json<KillRequest>) -> Response {
-    route_mutation(
-        &state,
-        ManualControlMsg::Kill {
-            request,
-            reply_to: None,
-        },
-    )
+    request_reply(&state, |reply_to| ManualControlMsg::Kill {
+        request,
+        reply_to: Some(reply_to),
+    })
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -287,29 +285,25 @@ async fn kill_path(
     State(state): State<ControlHttpState>,
     Json(request): Json<KillPathRequest>,
 ) -> Response {
-    route_mutation(
-        &state,
-        ManualControlMsg::Kill {
-            request: KillRequest {
-                command_id: request.command_id,
-                logical_node_id,
-            },
-            reply_to: None,
+    request_reply(&state, |reply_to| ManualControlMsg::Kill {
+        request: KillRequest {
+            command_id: request.command_id,
+            logical_node_id,
         },
-    )
+        reply_to: Some(reply_to),
+    })
+    .await
 }
 
 async fn configure_provider(
     State(state): State<ControlHttpState>,
     Json(request): Json<ProviderConfigurationRequest>,
 ) -> Response {
-    route_mutation(
-        &state,
-        ManualControlMsg::Configure {
-            request,
-            reply_to: None,
-        },
-    )
+    request_reply(&state, |reply_to| ManualControlMsg::Configure {
+        request,
+        reply_to: Some(reply_to),
+    })
+    .await
 }
 
 async fn status(State(state): State<ControlHttpState>) -> Response {
@@ -689,18 +683,25 @@ async fn contextual_query_node(
                 .into_response();
         }
     };
-    let ContextualProcessEventKind::LiveExecutions {
-        executions,
-        resources: Some(resources),
-    } = reply.event
-    else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse {
-                error: "contextual health omitted live executions or fresh resources".to_owned(),
-            }),
-        )
-            .into_response();
+    let (executions, resources) = match reply.event {
+        ContextualProcessEventKind::LiveExecutions {
+            executions,
+            resources: Some(resources),
+        } => (executions, resources),
+        event => {
+            let error = match event {
+                ContextualProcessEventKind::ControlUnavailable { error } => error,
+                ContextualProcessEventKind::LiveExecutions { resources: None, .. } => {
+                    "contextual health omitted fresh resources".to_owned()
+                }
+                other => format!("contextual health returned an unexpected observation: {other:?}"),
+            };
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse { error }),
+            )
+                .into_response();
+        }
     };
     let reply = ContextualHealthReply {
         schema_version: myelin_control_contract::SCHEMA_VERSION,
@@ -934,22 +935,6 @@ async fn retained_blobs(
         non_blobs,
     })
     .into_response()
-}
-
-fn route_mutation(state: &ControlHttpState, msg: ManualControlMsg) -> Response {
-    match state
-        .runtime
-        .send_to(state.orchestrator, OrchestratorMsg::Manual(msg))
-    {
-        Ok(()) => StatusCode::ACCEPTED.into_response(),
-        Err(error) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse {
-                error: format!("orchestrator control actor unavailable: {error}"),
-            }),
-        )
-            .into_response(),
-    }
 }
 
 async fn request_reply(
@@ -1192,18 +1177,8 @@ mod properties {
             }
         }
 
-        fn is_mutation(&self) -> bool {
-            matches!(
-                self,
-                Self::Provision { .. }
-                    | Self::Kill { .. }
-                    | Self::KillPath { .. }
-                    | Self::Configure { .. }
-            )
-        }
-
         fn uses_reply_observer(&self) -> bool {
-            matches!(self, Self::Status | Self::Flush | Self::SearchOffers)
+            !matches!(self, Self::ActorStats)
         }
     }
 
@@ -1238,21 +1213,39 @@ mod properties {
                 return;
             };
             match message {
-                ManualControlMsg::Provision { request, .. } => self
-                    .observations
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(format!("Provision:{}", request.command_id)),
-                ManualControlMsg::Kill { request, .. } => self
-                    .observations
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(format!("Kill:{}", request.command_id)),
-                ManualControlMsg::Configure { .. } => self
-                    .observations
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push("Configure".to_owned()),
+                ManualControlMsg::Provision { request, reply_to } => {
+                    self.observations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(format!("Provision:{}", request.command_id));
+                    self.finish_reply(
+                        ctx,
+                        reply_to.expect("HTTP provision must observe its reply"),
+                        ManualControlReply::Flushed,
+                    );
+                }
+                ManualControlMsg::Kill { request, reply_to } => {
+                    self.observations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(format!("Kill:{}", request.command_id));
+                    self.finish_reply(
+                        ctx,
+                        reply_to.expect("HTTP kill must observe its reply"),
+                        ManualControlReply::Flushed,
+                    );
+                }
+                ManualControlMsg::Configure { reply_to, .. } => {
+                    self.observations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push("Configure".to_owned());
+                    self.finish_reply(
+                        ctx,
+                        reply_to.expect("HTTP provider configuration must observe its reply"),
+                        ManualControlReply::Flushed,
+                    );
+                }
                 ManualControlMsg::Query { reply_to } => {
                     self.observations
                         .lock()
@@ -1322,50 +1315,38 @@ mod properties {
             HttpAction::Provision {
                 command_slot,
                 count,
-            } => immediate(
-                route_mutation(
-                    state,
-                    ManualControlMsg::Provision {
-                        request: ProvisionRequest {
-                            command_id: HttpAction::command_id(*command_slot),
-                            count: u32::from(*count),
-                            selected_offer_ids: Vec::new(),
-                            search_id: None,
-                            image: None,
-                        },
-                        reply_to: None,
+            } => reply(begin_request_reply(state, |reply_to| {
+                ManualControlMsg::Provision {
+                    request: ProvisionRequest {
+                        command_id: HttpAction::command_id(*command_slot),
+                        count: u32::from(*count),
+                        selected_offer_ids: Vec::new(),
+                        search_id: None,
+                        image: None,
                     },
-                )
-                .status(),
-            ),
+                    reply_to: Some(reply_to),
+                }
+            })),
             HttpAction::Kill { command_slot, node }
-            | HttpAction::KillPath { command_slot, node } => immediate(
-                route_mutation(
-                    state,
-                    ManualControlMsg::Kill {
-                        request: KillRequest {
-                            command_id: HttpAction::command_id(*command_slot),
-                            logical_node_id: u64::from(*node),
-                        },
-                        reply_to: None,
+            | HttpAction::KillPath { command_slot, node } => {
+                reply(begin_request_reply(state, |reply_to| ManualControlMsg::Kill {
+                    request: KillRequest {
+                        command_id: HttpAction::command_id(*command_slot),
+                        logical_node_id: u64::from(*node),
                     },
-                )
-                .status(),
-            ),
-            HttpAction::Configure { value } => immediate(
-                route_mutation(
-                    state,
-                    ManualControlMsg::Configure {
-                        request: ProviderConfigurationRequest {
-                            api_key: Some(format!("generated-key-{value}")),
-                            ssh_identity: None,
-                            bootstrap_command: None,
-                        },
-                        reply_to: None,
+                    reply_to: Some(reply_to),
+                }))
+            }
+            HttpAction::Configure { value } => reply(begin_request_reply(state, |reply_to| {
+                ManualControlMsg::Configure {
+                    request: ProviderConfigurationRequest {
+                        api_key: Some(format!("generated-key-{value}")),
+                        ssh_identity: None,
+                        bootstrap_command: None,
                     },
-                )
-                .status(),
-            ),
+                    reply_to: Some(reply_to),
+                }
+            })),
             HttpAction::Status => reply(begin_request_reply(state, |reply_to| {
                 ManualControlMsg::Query { reply_to }
             })),
@@ -1430,9 +1411,7 @@ mod properties {
         let mut actual_bridge = observed.to_vec();
         actual_bridge.sort();
         let statuses_valid = responses.iter().all(|response| {
-            let expected = if response.action.is_mutation() {
-                StatusCode::ACCEPTED
-            } else if disappear_reply_observers && response.action.uses_reply_observer() {
+            let expected = if disappear_reply_observers && response.action.uses_reply_observer() {
                 StatusCode::SERVICE_UNAVAILABLE
             } else {
                 StatusCode::OK
