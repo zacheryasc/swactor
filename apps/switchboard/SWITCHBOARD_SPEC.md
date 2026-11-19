@@ -111,7 +111,8 @@ there is no reattachment or retained-output feature.
   remains the OS-provided merged PTY/ConPTY byte stream. No global ordering between
   independent stdout and stderr streams is promised.
 - Stdin EOF drains previously accepted input and closes stdin without cancelling
-  the process. Existing piped final-command newline completion is preserved.
+  the process. Piped `connect` retains final-command newline completion; direct
+  `exec` MUST NOT append, interpret, or otherwise transform stdin bytes.
 - Explicit cancellation/disconnect is not normal completion: unread output may be
   discarded to release a blocked producer. It MUST NOT be reported as successful
   delivery of all output. Commands may already have executed; they are never replayed.
@@ -128,6 +129,22 @@ there is no reattachment or retained-output feature.
   The console reader admits at most 16 input/resize events without blocking.
 - Normal/error/disconnect paths restore local terminal state. Quiet or long-running
   commands are not failed solely because they produce no output.
+
+### Direct execution
+
+- `switchboard exec DEVICE -- PROGRAM [ARG...]` MUST execute that program with
+  the supplied argument boundaries, including empty arguments, without implicit
+  shell interpretation. A shell command requires an explicitly selected shell.
+- Exec MUST reuse the same operator authorization, name pins, stream ownership,
+  stdout/stderr separation, exit status, cancellation and no-replay semantics.
+  It MUST use pipes regardless of whether the client's descriptors are terminals.
+- Exec inherits the member process's environment, working directory and OS
+  permissions. No environment/cwd override or PTY option is introduced.
+- The opening request MUST be bounded to 16 KiB, preserve UTF-8 arguments, reject
+  an empty program or NUL in program/arguments, and reject malformed field lengths,
+  argument counts and trailing payload before process creation.
+- Basic files may be streamed through exec. This does not imply atomic
+  replacement, interrupted-copy recovery, filesystem metadata or SFTP support.
 
 Process adapter stream ownership and platform details are defined in
 [`SWACTOR_MANAGED_PROCESS_SPEC.md`](../../crates/process/SWACTOR_MANAGED_PROCESS_SPEC.md).
@@ -178,6 +195,7 @@ network configuration, external relay, or unrelated containers.
 | Quiet session during another member's hard crash | Failed session terminates within the transport bound; the quiet healthy session still accepts input and returns its real exit status. |
 | CLI death / node pause / node kill | Failure is observable; no automatic command replay; healthy nodes survive. |
 | Malformed/truncated frames | Bounded rejection without daemon failure or unintended execution. |
+| Native exec | Literal argv, exact binary stdin/EOF, distinct stdout/stderr, real exit status, no implicit PTY, observable spawn failure and owned-tree cancellation. |
 | Seeded repeated churn | Replayable action trace, stable identities, no stale membership takeover. |
 
 Model/property tests deliberately permute source-versioned observations and vary

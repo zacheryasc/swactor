@@ -8,6 +8,7 @@ pub const MAX_DATA: usize = 16 * 1024;
 pub enum Frame {
     Open { target: String },
     OpenTerminal { target: String, size: TerminalSize },
+    Exec { target: String, program: String, args: Vec<String> },
     Resize(TerminalSize),
     Describe,
     Name(String),
@@ -58,6 +59,23 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<
             ensure!((1..=256).contains(&len), "invalid forgotten name");
             Frame::ForgetName { name: read_text(reader, len).await? }
         }
+        14 => {
+            let mut payload = reader.take(len as u64);
+            let target = read_exec_text(&mut payload).await?;
+            ensure!(!target.is_empty() && target.len() <= 256, "invalid node selector");
+            let program = read_exec_text(&mut payload).await?;
+            ensure!(!program.is_empty() && !program.contains('\0'), "invalid executable");
+            let count = payload.read_u16().await? as usize;
+            ensure!(count <= payload.limit() as usize / 2, "invalid exec argument count");
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let arg = read_exec_text(&mut payload).await?;
+                ensure!(!arg.contains('\0'), "exec argument contains NUL");
+                args.push(arg);
+            }
+            ensure!(payload.limit() == 0, "trailing exec payload");
+            Frame::Exec { target, program, args }
+        }
         other => bail!("unknown shell frame {other}"),
     };
     Ok(Some(frame))
@@ -75,6 +93,33 @@ async fn read_text(reader: &mut (impl AsyncRead + Unpin), len: usize) -> Result<
     Ok(String::from_utf8(data)?)
 }
 
+async fn read_exec_text(reader: &mut tokio::io::Take<impl AsyncRead + Unpin>) -> Result<String> {
+    let len = reader.read_u16().await? as usize;
+    ensure!(len as u64 <= reader.limit(), "exec field exceeds payload");
+    read_text(reader, len).await
+}
+
+fn exec_len(target: &str, program: &str, args: &[String]) -> Result<usize> {
+    ensure!(!target.is_empty() && target.len() <= 256, "invalid node selector");
+    ensure!(!program.is_empty() && !program.contains('\0'), "invalid executable");
+    ensure!(program.len() <= MAX_DATA && args.len() <= MAX_DATA / 2, "exec request too large");
+    let mut len = 6 + target.len() + program.len();
+    ensure!(len <= MAX_DATA, "exec request too large");
+    for arg in args {
+        ensure!(!arg.contains('\0'), "exec argument contains NUL");
+        ensure!(arg.len() <= MAX_DATA, "exec argument too large");
+        len += 2 + arg.len();
+        ensure!(len <= MAX_DATA, "exec request too large");
+    }
+    Ok(len)
+}
+
+async fn write_exec_text(writer: &mut (impl AsyncWrite + Unpin), text: &str) -> Result<()> {
+    writer.write_u16(text.len() as u16).await?;
+    writer.write_all(text.as_bytes()).await?;
+    Ok(())
+}
+
 pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) -> Result<()> {
     let (tag, len) = match frame {
         Frame::Open { target } => {
@@ -86,6 +131,7 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) 
             ensure!(size.rows != 0 && size.cols != 0, "terminal dimensions must be nonzero");
             (11, target.len() + 4)
         }
+        Frame::Exec { target, program, args } => (14, exec_len(target, program, args)?),
         Frame::Resize(size) => {
             ensure!(size.rows != 0 && size.cols != 0, "terminal dimensions must be nonzero");
             (12, 4)
@@ -114,6 +160,12 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) 
             writer.write_all(&size.rows.to_be_bytes()).await?;
             writer.write_all(&size.cols.to_be_bytes()).await?;
             writer.write_all(target.as_bytes()).await?;
+        }
+        Frame::Exec { target, program, args } => {
+            write_exec_text(writer, target).await?;
+            write_exec_text(writer, program).await?;
+            writer.write_u16(args.len() as u16).await?;
+            for arg in args { write_exec_text(writer, arg).await?; }
         }
         Frame::Resize(size) => {
             writer.write_all(&size.rows.to_be_bytes()).await?;
@@ -145,6 +197,8 @@ mod tests {
             Frame::OpenTerminal { target: "terminal".to_owned(), size: TerminalSize { rows: 24, cols: 80 } },
             Frame::Resize(TerminalSize { rows: 45, cols: 132 }),
             Frame::ForgetName { name: "old-computer".to_owned() },
+            Frame::Exec { target: "member".to_owned(), program: "printf".to_owned(),
+                args: vec!["%s".to_owned(), String::new(), "'$HOME; é".to_owned()] },
         ];
         let send = async {
             for frame in &frames { write_frame(&mut writer, frame).await.unwrap(); }
@@ -243,7 +297,7 @@ mod fuzz_tests {
 
         #[test]
         fn unknown_frame_tags_are_never_interpreted_as_commands(
-            tag in 14u8..=255,
+            tag in 15u8..=255,
             payload in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
             engine_test!({

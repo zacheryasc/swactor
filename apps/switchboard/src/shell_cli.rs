@@ -18,17 +18,19 @@ use crate::local_control;
 use crate::protocol::{Frame, MAX_DATA, read_frame, write_frame};
 
 #[cfg(not(test))]
-pub async fn run(target: String, blocking: &BlockingWorkSender) -> Result<i32> {
-    // Redirected connections retain ordinary pipes and final-command completion.
-    let interactive = std::io::stdin().is_terminal()
+pub async fn run(target: String, exec: Option<(String, Vec<String>)>, blocking: &BlockingWorkSender) -> Result<i32> {
+    // Only shell connections complete the final command and opt into a terminal.
+    let shell = exec.is_none();
+    let interactive = shell && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal();
     let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
     let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
     let mut terminal = if interactive { Some(Terminal::open(blocking)?) } else { None };
-    let open = match &terminal {
-        Some(terminal) => Frame::OpenTerminal { target: target.clone(), size: terminal.size },
-        None => Frame::Open { target: target.clone() },
+    let open = match (exec, &terminal) {
+        (Some((program, args)), _) => Frame::Exec { target: target.clone(), program, args },
+        (None, Some(terminal)) => Frame::OpenTerminal { target: target.clone(), size: terminal.size },
+        (None, None) => Frame::Open { target: target.clone() },
     };
     write_frame(&mut stream, &open).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -38,7 +40,7 @@ pub async fn run(target: String, blocking: &BlockingWorkSender) -> Result<i32> {
     let send = async {
         match &mut terminal {
             Some(terminal) => forward_terminal(terminal, &mut writer).await,
-            None => forward_input(&mut input, &mut writer).await.map(|()| 1),
+            None => forward_input(&mut input, &mut writer, shell).await.map(|()| 1),
         }
     };
     let receive = async {
@@ -94,7 +96,7 @@ fn is_broken_pipe(error: &anyhow::Error) -> bool {
 }
 
 pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    input: &mut R, writer: &mut W,
+    input: &mut R, writer: &mut W, complete_shell_line: bool,
 ) -> Result<()> {
     let mut data = Vec::with_capacity(MAX_DATA);
     let mut needs_newline = false;
@@ -104,7 +106,7 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let eof = count == 0;
         if eof && needs_newline { data.push(b'\n'); }
         if !data.is_empty() {
-            needs_newline = data.last() != Some(&b'\n');
+            needs_newline = complete_shell_line && data.last() != Some(&b'\n');
             let frame = Frame::Stdin(data);
             if let Err(error) = write_frame(writer, &frame).await {
                 if is_broken_pipe(&error) {
@@ -182,9 +184,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eof_finishes_unterminated_commands_without_ending_the_output_pump() {
+    fn eof_completes_shell_commands_but_preserves_exec_input_exactly() {
         engine_test!({
-        for script in [b"".as_slice(), b"last", b"last\n", b"a\nb"] {
+        let binary: Vec<_> = (0..MAX_DATA * 2 + 1).map(|i| i as u8).collect();
+        for (script, shell) in [b"".as_slice(), b"last", b"last\n", b"a\nb", &binary]
+            .into_iter().flat_map(|input| [(input, true), (input, false)]) {
             let (mut writer, mut reader) = tokio::io::duplex(32);
             let mut input = script;
             let receive = async {
@@ -198,11 +202,11 @@ mod tests {
                 }
             };
             let bytes = tokio::select! {
-                result = forward_input(&mut input, &mut writer) => panic!("EOF ended the session: {result:?}"),
+                result = forward_input(&mut input, &mut writer, shell) => panic!("EOF ended the session: {result:?}"),
                 bytes = receive => bytes,
             };
             let mut expected = script.to_vec();
-            if !expected.is_empty() && !expected.ends_with(b"\n") { expected.push(b'\n'); }
+            if shell && !expected.is_empty() && !expected.ends_with(b"\n") { expected.push(b'\n'); }
             assert_eq!(bytes, expected);
         }
         });
@@ -219,7 +223,7 @@ mod tests {
         let client = async {
             await_ready(&mut reader).await.unwrap();
             tokio::select! {
-                result = forward_input(&mut input, &mut writer) => panic!("input ended: {result:?}"),
+                result = forward_input(&mut input, &mut writer, true) => panic!("input ended: {result:?}"),
                 result = forward_output(&mut reader, &mut stdout, &mut stderr) => result.unwrap(),
             }
         };
