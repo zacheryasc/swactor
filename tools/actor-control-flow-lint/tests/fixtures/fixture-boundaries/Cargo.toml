@@ -1,0 +1,18 @@
+[package]
+name = "switchboard-e2e-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+async-spawn = []
+mint-outside-boundary = []
+actor-processes = []
+timer = []
+
+[dependencies]
+swactor = { path = "../../../../.." }
+swactor-engine = { path = "../../../../../crates/engine" }
+tokio = { version = "1", features = ["rt", "time"] }
+
+[workspace]

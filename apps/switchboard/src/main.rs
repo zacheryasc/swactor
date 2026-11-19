@@ -27,14 +27,13 @@ mod test_support {
     }
 }
 
-#[cfg(not(test))]
 mod bootstrap;
 #[cfg(not(test))]
 mod cluster;
 mod cli_terminal;
 #[cfg(not(test))]
 mod telemetry;
-#[cfg(not(test))]
+mod generation;
 mod lifecycle;
 #[cfg(any(not(test), unix))]
 mod local_control;
@@ -43,10 +42,9 @@ mod remote_shell;
 mod shell_cli;
 mod names;
 
-#[cfg(not(test))]
-use std::fs::{self, OpenOptions};
-#[cfg(not(test))]
-use std::io::Write;
+#[cfg(test)]
+mod fuzz_ir;
+
 #[cfg(not(test))]
 use std::path::PathBuf;
 #[cfg(not(test))]
@@ -91,7 +89,7 @@ Usage: switchboard [identity] [OPTIONS]\n\
   identity                 Create/load the identity and print its public node ID, then exit\n\
   --state PATH             Identity directory (default: per-user application data)\n\
   --name NAME              Dashboard node label (default: Switchboard)\n\
-  --relay URL              Override the bootstrap relay URL\n\
+  --relay URL              Override the relay (default: bootstrap URL or iroh public relays)\n\
   --peer NODE_ID           Trust and automatically join an additional peer (repeatable)\n\
   --dashboard-port PORT    Override dashboard.bind port (0 chooses a free port)\n\
   --shell PATH             Remote shell executable (default: PowerShell on Windows, $SHELL on Unix)\n\
@@ -176,6 +174,16 @@ fn default_state() -> Result<PathBuf> {
 
 #[cfg(not(test))]
 fn identity(options: &Options) -> Result<SecretKey> {
+    load_identity(&options.state)
+}
+
+// Shared with the local IR: a retained 32-byte key keeps the identity, while a
+// short/long key file is an error rather than an invitation to regenerate it.
+fn load_identity(state: &std::path::Path) -> anyhow::Result<iroh::SecretKey> {
+    use anyhow::Context;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
     let mut directory = fs::DirBuilder::new();
     directory.recursive(true);
     #[cfg(unix)]
@@ -183,15 +191,15 @@ fn identity(options: &Options) -> Result<SecretKey> {
         use std::os::unix::fs::DirBuilderExt;
         directory.mode(0o700);
     }
-    directory.create(&options.state).context("create identity directory")?;
-    let path = options.state.join("identity.key");
+    directory.create(state).context("create identity directory")?;
+    let path = state.join("identity.key");
     match fs::read(&path) {
         Ok(bytes) => {
             let seed: [u8; 32] = bytes.try_into().map_err(|_| anyhow::anyhow!("{} must contain exactly 32 bytes", path.display()))?;
-            Ok(SecretKey::from_bytes(&seed))
+            Ok(iroh::SecretKey::from_bytes(&seed))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let key = SecretKey::generate();
+            let key = iroh::SecretKey::generate();
             let mut file = OpenOptions::new();
             file.write(true).create_new(true);
             #[cfg(unix)]
@@ -348,7 +356,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let bootstrap = Bootstrap::load(&options.bootstrap)?;
-    let relay = options.relay.take().unwrap_or(bootstrap.relay_url);
+    let relay = options.relay.take().or(bootstrap.relay_url);
     let operator = bootstrap.operator_public_key;
     let is_operator = secret.public() == operator;
     let names = if is_operator {
@@ -374,7 +382,7 @@ fn main() -> Result<()> {
     let clock = engine.handle();
     let mut driver = IrohDriver::with_engine(engine.task_spawner(), clock.clone(), IrohDriverConfig {
         secret_key: Some(secret),
-        relay_mode: RelayMode::Custom(relay.clone().into()),
+        relay_mode: relay.clone().map_or(RelayMode::Default, |url| RelayMode::Custom(url.into())),
         bind_port: None,
         node: Default::default(),
         peer_auth: Some(Arc::new(Mutex::new(allow))),
@@ -384,9 +392,13 @@ fn main() -> Result<()> {
     let membership = cluster::install(&mut driver, runtime.clone(), codec, router, options.name.clone())
         .map_err(|error| anyhow::anyhow!("start distribution actors: {error:?}"))?;
     let driver = Arc::new(driver);
-    let peers: Vec<_> = options.peers.iter().map(|peer|
-        EndpointAddr::new(*peer).with_relay_url(relay.clone())
-    ).collect();
+    let peers: Vec<_> = options.peers.iter().map(|peer| {
+        let address = EndpointAddr::new(*peer);
+        match &relay {
+            Some(url) => address.with_relay_url(url.clone()),
+            None => address,
+        }
+    }).collect();
     let completion = ActorCompletion::new();
     let (effects, effect_requests) = tokio::sync::mpsc::unbounded_channel();
     let owner = runtime.spawn(Lifecycle::new(
@@ -399,11 +411,12 @@ fn main() -> Result<()> {
     });
     let shell_service = Arc::new(remote_shell::Service {
         tasks: engine.task_spawner(), clock: clock.clone(), driver: driver.clone(),
+        relay: relay.clone(),
         membership: membership.clone(), operator, name: options.name.clone(), shell: options.shell,
         names,
     });
     let telemetry_wake = telemetry.spawn(
-        &engine.task_spawner(), &clock, driver.clone(), dashboard.clone(), membership, operator,
+        &engine.task_spawner(), &clock, driver.clone(), dashboard.clone(), membership, operator, relay,
     );
     let server = dashboard.http_server();
     let terminal = TerminalObservation { runtime: runtime.clone(), owner, result: None };

@@ -34,6 +34,17 @@ const EXECUTION_OWNERS: &[&str] = &[
     "telemetry",
 ];
 
+/// The offline E2E fixture may own processes and supervision threads, never
+/// product actors or arbitrary scheduler capabilities. Relay/probe capability
+/// minting is restricted to these existing fixture composition boundaries.
+/// Timing calls still require their independent exact registry entries.
+const FIXTURE_MINT_ROOTS: &[&str] = &[
+    "fleet::Fleet::<'a>::new",
+    "fleet::Fleet::<'_>::network_attempt",
+    "platform::Relay::start",
+    "platform::Relay::unauthorized",
+];
+
 /// Policy-bearing crates that must never enter an execution owner's dependency
 /// closure.
 const DOMAIN_CONTROL_CRATES: &[&str] = &["myelin", "provisioning", "xtask"];
@@ -271,6 +282,8 @@ impl Callbacks for ActorControlFlowCallbacks {
                 caller: tcx.def_path_str(owner.to_def_id()),
                 owner,
                 nonexecution_owner: EXECUTION_OWNERS.contains(&self.package.as_str()),
+                fixture_owner: self.package == "switchboard-e2e-fuzz"
+                    && !execution_policy.is_actor_handler(tcx, owner),
                 test_root: execution_policy.is_test_root(tcx, owner),
                 minting_root: execution_policy.is_composition_root(tcx, owner),
                 actor_handler: execution_policy.is_actor_handler(tcx, owner),
@@ -305,6 +318,7 @@ struct CapabilityVisitor<'a, 'tcx> {
     caller: String,
     owner: LocalDefId,
     nonexecution_owner: bool,
+    fixture_owner: bool,
     test_root: bool,
     minting_root: bool,
     actor_handler: bool,
@@ -380,6 +394,7 @@ impl CapabilityVisitor<'_, '_> {
 
         if is_engine_method(self.tcx, def_id, "Engine", "task_spawner")
             && !self.minting_root
+            && !(self.fixture_owner && FIXTURE_MINT_ROOTS.contains(&self.caller.as_str()))
         {
             self.tcx.dcx().span_err(
                 span,
@@ -442,6 +457,11 @@ impl CapabilityVisitor<'_, '_> {
             return;
         };
 
+        if self.fixture_owner
+            && matches!(capability.label, "process creation" | "OS thread creation")
+        {
+            return;
+        }
         if capability.substrate {
             if trusted_substrate_call(self.tcx, self.owner, def_id, &normalized_path) {
                 return;

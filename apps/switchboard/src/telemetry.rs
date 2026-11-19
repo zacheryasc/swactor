@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ::telemetry::{
     ChannelContent, Lifetime, NodeId, StreamDescriptor, StreamId, StreamOrigin, TelemetryEndpoint,
+    Record,
+    hardware::{cpu, gpu, memory, net, spawn_blocking_sampler, storage},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use dashboard::{DashboardHandle, RemoteTelemetry};
 use distribution::types::{MemberState, NodeId as PeerId};
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
@@ -28,21 +28,7 @@ impl NodeTelemetry {
     pub fn new(state: &Path, node: PublicKey, name: &str) -> Result<Self> {
         // A restarted producer must not reuse positions from its previous stream.
         // Like the identity key, this state belongs to exactly one running node.
-        let path = state.join("telemetry-generation");
-        let previous = match fs::read_to_string(&path) {
-            Ok(value) => value.trim().parse::<u64>().context("invalid telemetry generation")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error).context("read telemetry generation"),
-        };
-        let generation = previous.checked_add(1).context("telemetry generation exhausted")?;
-        let pending = state.join("telemetry-generation.next");
-        let mut file = File::create(&pending).context("create telemetry generation")?;
-        writeln!(file, "{generation}").context("write telemetry generation")?;
-        file.sync_all().context("persist telemetry generation")?;
-        drop(file);
-        fs::rename(pending, path).context("commit telemetry generation")?;
-        #[cfg(unix)]
-        File::open(state)?.sync_all().context("sync telemetry directory")?;
+        let generation = crate::generation::advance(state)?;
 
         Ok(Self {
             endpoint: Arc::new(TelemetryEndpoint::with_descriptor(
@@ -62,6 +48,30 @@ impl NodeTelemetry {
         runtime.set_stats_hook(self.endpoint.producer().stats_hook());
     }
 
+    fn spawn_sampler<State, Sample>(
+        &self,
+        tasks: &TaskSpawner,
+        engine: &EngineHandle,
+        period: Duration,
+        state: State,
+        sample: fn(State, u64) -> (State, Sample),
+    )
+    where
+        State: Send + 'static,
+        Sample: Record + Send + 'static,
+    {
+        let producer = self.endpoint.producer();
+        let channel = producer.register_record::<Sample>();
+        let endpoint = self.endpoint.clone();
+        spawn_blocking_sampler(
+            tasks.clone(), engine.clone(), period, state, sample, || {},
+            move |_, sample| {
+                producer.submit_record(channel, &sample);
+                endpoint.tick();
+            },
+        );
+    }
+
     pub fn spawn(
         self,
         tasks: &TaskSpawner,
@@ -70,6 +80,7 @@ impl NodeTelemetry {
         dashboard: DashboardHandle,
         mut membership: Membership,
         operator: PublicKey,
+        relay: Option<RelayUrl>,
     ) -> tokio::sync::mpsc::Sender<()> {
         let (wake, mut ticks) = tokio::sync::mpsc::channel(1);
         let connection_tasks = tasks.clone();
@@ -80,10 +91,35 @@ impl NodeTelemetry {
         );
         let remote = RemoteTelemetry::new(tasks, engine, driver.endpoint(), dashboard);
         remote.observe_local(&self.endpoint);
+        // Independent engine-owned samplers keep blocking OS/GPU queries off
+        // the membership loop. A slow probe cannot stall the other channels.
+        self.spawn_sampler(
+            tasks, engine, cpu::CPU_SAMPLE_INTERVAL,
+            cpu::CpuSampler::new([std::process::id()]),
+            |mut sampler, seq| {
+                let sample = sampler.sample(seq);
+                (sampler, sample)
+            },
+        );
+        self.spawn_sampler(
+            tasks, engine, gpu::GPU_SAMPLE_INTERVAL, (),
+            |(), seq| ((), gpu::sample(seq)),
+        );
+        self.spawn_sampler(
+            tasks, engine, memory::MEMORY_SAMPLE_INTERVAL, (),
+            |(), seq| ((), memory::sample(seq)),
+        );
+        self.spawn_sampler(
+            tasks, engine, net::HOST_NET_SAMPLE_INTERVAL, (),
+            |(), seq| ((), net::sample(seq)),
+        );
+        self.spawn_sampler(
+            tasks, engine, storage::STORAGE_SAMPLE_INTERVAL, (),
+            |(), seq| ((), storage::sample(seq)),
+        );
         let mut ingress = driver.ingress_changed();
         let started = Instant::now();
         let is_operator = driver.node_id().0 == *operator.as_bytes();
-        let relay: RelayUrl = driver.relay_url().expect("configured relay").parse().expect("relay URL");
         membership.mark_changed();
         tasks.spawn(async move {
             let mut subscriptions = BTreeMap::<PeerId, u64>::new();
@@ -111,7 +147,11 @@ impl NodeTelemetry {
                             if let std::collections::btree_map::Entry::Vacant(entry) = subscriptions.entry(*peer) {
                                 let key = PublicKey::from_bytes(&peer.0).expect("authenticated node identity");
                                 // These are collector keys, not orchestration run/node identities.
-                                remote.subscribe(EndpointAddr::new(key).with_relay_url(relay.clone()), 0, next_subscription);
+                                let mut address = EndpointAddr::new(key);
+                                if let Some(relay) = &relay {
+                                    address = address.with_relay_url(relay.clone());
+                                }
+                                remote.subscribe(address, 0, next_subscription);
                                 entry.insert(next_subscription);
                                 next_subscription += 1;
                             }
@@ -129,7 +169,7 @@ impl NodeTelemetry {
                             "git_commit": crate::build_info::COMMIT,
                             "git_dirty": crate::build_info::DIRTY,
                             "node_id": driver.listen_addr(),
-                            "relay_url": relay.as_str(),
+                            "relay_url": driver.home_relay_url().as_ref().map(|url| url.as_str()),
                             "operator_public_key": operator.to_string(),
                             "role": if is_operator { "operator" } else { "member" },
                             "uptime_secs": started.elapsed().as_secs(),

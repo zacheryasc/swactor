@@ -3,6 +3,8 @@ pub mod control;
 mod control_plane;
 #[cfg(feature = "demo-control")]
 mod demo_control;
+#[cfg(test)]
+mod fuzz_ir;
 mod hardware_view;
 mod live_explorer;
 mod remote_telemetry;

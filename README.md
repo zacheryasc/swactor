@@ -62,21 +62,43 @@ Cargo refreshes the identity on every build, including Git-only changes and
 linked worktrees, without `cargo clean`. The executable needs neither Git nor
 bootstrap/state files to report its embedded version.
 
-Build the app and place its public bootstrap configuration beside the executable:
+Build the app and prepare a deployment bootstrap in ignored local configuration.
+The checked-in template uses iroh's public relays and contains an intentionally
+invalid `operator_public_key` placeholder. Keep the operator's existing state
+directory when upgrading; do not generate a replacement identity.
 
 ```sh
 cargo build -p switchboard
-cp apps/switchboard/bootstrap.json target/debug/bootstrap.json
-target/debug/switchboard --name workstation
+mkdir -p .config/switchboard
+test -f .config/switchboard/bootstrap.json || \
+  cp apps/switchboard/bootstrap.json .config/switchboard/bootstrap.json
+target/debug/switchboard identity --state .config/switchboard
+```
+
+Replace the placeholder in `.config/switchboard/bootstrap.json` with the printed
+public ID. Nodes refuse to start until a valid operator key is configured.
+Then copy the configured bootstrap beside the executable and start the operator:
+
+```sh
+cp .config/switchboard/bootstrap.json target/debug/bootstrap.json
+target/debug/switchboard --state .config/switchboard --name operator
 ```
 
 Open `http://127.0.0.1:9091/`. The shared Fleet dashboard shows the local node
-and its actor roster. On the pinned operator (master), it also shows joined
-remote members and their actor rosters; no orchestration service is required.
-Members keep a local dashboard and serve their telemetry to the operator.
+and joined remote members on the pinned operator, without an orchestration
+service. Cards show CPU, memory, storage, GPU and network summaries; open a node
+for per-thread CPU history, capacities, GPU names, interfaces and its actor roster.
+Members keep a local dashboard and serve the same telemetry to the operator.
+
+Each node samples `host.cpu`, `host.memory`, `host.storage`, `host.gpu` and
+`host.net` independently on engine-owned blocking workers at one-second intervals.
+CPU/network rates need two samples. The existing CPU, memory, storage and network
+collectors use Linux host interfaces; GPU collection requires NVIDIA's `nvidia-smi`.
+Unavailable probes report diagnostics, not invented zero readings. Upgrade member
+binaries as well as the operator: older members do not publish hardware channels.
 
 The shared Telemetry live explorer at `/view/telemetry/live` exposes local and
-collected remote streams, including `runtime.actors` and `switchboard.node`.
+collected remote streams, including the `host.*` channels, `runtime.actors` and `switchboard.node`.
 The latter contains node identity, operator/member role, relay, peer connectivity,
 membership, join status, and build provenance (`version`, `git_commit`,
 `git_dirty`). Startup logs also print `version`. JSON snapshots are at `/api/view/fleet` and
@@ -90,15 +112,24 @@ Omitting `dashboard` keeps `127.0.0.1:9091`. IPv6 addresses use `[address]:port`
 `0.0.0.0:9091` listens on all IPv4 interfaces, not just LAN. Restart the node to
 apply the setting. `--dashboard-port` overrides only the port, not the bind IP.
 
-The bootstrap pins the relay URL and operator public key. Fresh nodes can enroll
-with the operator without a manual two-way identity exchange: enrollment is open,
-but clients trust only the pinned operator. Joining does not confer operator
-authority. Bootstrap changes are trust changes; distribute them deliberately.
+The bootstrap pins the operator public key. Fresh nodes can enroll with the
+operator without a manual two-way identity exchange: enrollment is open, but
+clients trust only the pinned operator. Joining does not confer operator authority.
+Bootstrap changes are trust changes; distribute them deliberately.
 
-Distribute a ZIP containing exactly `switchboard` (or `switchboard.exe`) and
-`bootstrap.json`. No launcher, script, or packaging command is part of the app.
-The bootstrap file contains `relay_url`, `operator_public_key`, and an optional
-`dashboard.bind` address; private identity keys and state must never be included.
+Omit `relay_url` to use iroh's public n0 relays and signed address discovery.
+Discovery publishes the node's public identity and relay address, allowing peers
+on different home relays to find each other; it does not grant shell authority.
+For a self-hosted fleet, add `"relay_url": "https://relay.example.com"` to the
+local deployment bootstrap and distribute that configured copy to all nodes.
+Explicit custom-relay mode does not use public address discovery.
+`--relay URL` still overrides the bootstrap setting.
+
+Distribute a ZIP containing exactly `switchboard` (or `switchboard.exe`) and the
+configured `bootstrap.json`, not the checked-in template. No launcher, script, or
+packaging command is part of the app. The bootstrap contains `operator_public_key`,
+an optional `relay_url`, and an optional `dashboard.bind` address. Private identity
+keys and state must never be included.
 
 For the Windows GNU build:
 
@@ -128,10 +159,11 @@ stream lifetime so observers can distinguish a restarted node from old frames.
 Shell access requires the pinned operator identity and retains ordinary remote
 OS permissions; enrollment never grants shell access or administrator rights.
 
-Iroh can establish direct IP connections, with the configured relay as fallback.
-Transport caveat: the shared `iroh-driver` disables TLS certificate verification
-for custom relays. Switchboard inherits that behavior; it does not alter
-relay-server configuration.
+Iroh can establish direct IP connections, with relays as fallback. HTTPS relays,
+including custom relays, use normal TLS certificate verification; self-signed
+relay certificates are no longer implicitly trusted. Plain HTTP loopback relays
+remain supported for isolated tests. Switchboard does not alter relay-server
+configuration.
 
 ### Interactive shells and redirected I/O
 
@@ -201,21 +233,70 @@ No new crate, VPN, or enrollment service is introduced.
 
 ```sh
 cargo nextest run --locked -p swactor-process -p switchboard
-# Replay a bounded local campaign with a chosen action seed:
+# Regenerate a bounded local campaign with a chosen action seed:
 SWITCHBOARD_FLEET_SEED=123 SWITCHBOARD_FLEET_STEPS=12 \
   cargo test --locked -p switchboard --test fleet -- --nocapture
 ```
 
-The Linux fleet harness uses production binaries, disposable identities and a
-loopback relay. It exercises exact bytes/exit status, native CLI disconnect and
-terminal restoration, name substitution, pauses, crashes, restarts, overload and
-seeded churn. It never uses the installed operator's identity or public relay.
-It requires `/proc`, pidfds (Linux 5.3+), `/bin/sh`, `stty`, `sleep`, and `yes`.
-Seeds and action traces are printed; public evidence remains under the printed
-`sbf-*/evidence` directory (under `/tmp` by default). Test keys, sockets and binary
-copies are removed. A short `TMPDIR` can select another volume; Unix socket paths
-must fit 108 bytes. Campaigns accept 1–64 generated actions and have a 480-second
-owner deadline.
+The `switchboard` integration test and the standalone
+[`switchboard-e2e-fuzz`](tools/switchboard-e2e-fuzz) command invoke one shared
+runner: frozen copies of the production binaries, disposable identities, a
+private loopback relay and an independent supervisor outside the workload's
+event loop. The fixed regression programs cover exact bytes/exit status, native
+CLI disconnect and terminal restoration, name substitution, pauses, crashes,
+restarts, overload, invalid ingress and child-tree ownership. Generated programs
+add overlapping sessions and buffer-boundary payloads. Typed plans are saved
+before execution; every action has a durable intent/result record.
+
+```sh
+cargo build -p switchboard -p switchboard-e2e-fuzz
+runner=target/debug/switchboard-e2e-fuzz
+$runner plan --profile regression --lane linux --seed 123 --steps 12 --out plan.json
+$runner run --plan plan.json --binary target/debug/switchboard \
+  --artifacts /tmp/new-switchboard-run
+$runner replay --plan plan.json --case 1 --builds /tmp/new-switchboard-run/builds.json \
+  --binary target/debug/switchboard --artifacts /tmp/new-switchboard-replay
+$runner shrink --plan plan.json --artifacts /tmp/failed-run \
+  --binary target/debug/switchboard --out /tmp/new-switchboard-diagnostic
+$runner cleanup --ownership /tmp/sbe-PRIVATE_NONCE
+```
+
+`plan` supports `regression`, `generated` and `soak` profiles. `run` and `replay`
+require a fresh artifact directory and publish `plan.json`, `journal.jsonl`,
+`coverage.json`, `outcome.json` and `summary.json`; an interrupted action remains
+unknown rather than being replayed in the old fixture. `cleanup` accepts only a
+same-user private ownership root, validates process birth identities and the
+run's environment tag, and removes only resources carrying that run's Docker
+label. A partial profile is reported as partial/failing. The Linux lane requires
+`/proc`, pidfds (Linux 5.3+), `/bin/sh`, `stty`, `sleep`, and `yes`; Docker and
+Wine are needed only for the Wine lane. A short `TMPDIR` can select another
+volume; Unix socket paths must fit 108 bytes. Campaigns accept 1–64 generated
+cases and honor the saved monotonic deadline and evidence budget.
+
+Replay selects fixture lifetime from the saved history, not the diagnostic
+profile label. Selecting a dependent case retains its state-producing prefix;
+independent cases still receive fresh fixtures. Journals reference a bounded,
+hash-bound `plan.json` instead of duplicating payloads in every record. Both
+writer and recovery enforce the saved evidence budget. Expected executable
+identity is checked after freezing inputs, before starting the workload.
+
+The separately retained stress cases in
+`tools/switchboard-e2e-fuzz/corpus/{large-stream,one-byte-input}` are not replaced
+by a green default campaign. Each directory preserves an unchanged independent
+failing case, its original build hashes and a sanitized original outcome:
+
+```sh
+case=tools/switchboard-e2e-fuzz/corpus/one-byte-input
+$runner replay --plan "$case/plan.json" --builds "$case/builds.json" \
+  --allow-cross-build --binary target/debug/switchboard \
+  --artifacts /tmp/new-switchboard-stress
+```
+
+The one-byte-input finding exposed noq 1.4.0's rejection of contiguous buffered
+data. Cargo pins the [upstream compaction fix](https://github.com/n0-computer/noq/pull/866)
+at `3ff2822f9e6ef327501f75cd6bc0f7d0f3e9b76a`; it does not change the input range
+or transport buffer caps. Current replay dispositions belong in the
+[evidence ledger](docs/specs/drafts/SWITCHBOARD_COMPONENT_FUZZ_LEDGER.md).
 
 Linux hard-crash protection kills the directly owned child; containing arbitrary
 descendants after daemon death still requires installation-level cgroups/service
@@ -233,6 +314,7 @@ The Linux fixture runs Bash as an unprivileged user:
 
 ```sh
 cargo build -p switchboard
+cp .config/switchboard/bootstrap.json target/debug/bootstrap.json
 docker build -f apps/switchboard/linux/Dockerfile -t switchboard-linux:local .
 docker run -d --init --name switchboard-linux \
   --label swactor.fixture=switchboard-linux-live \
@@ -241,10 +323,10 @@ docker run -d --init --name switchboard-linux \
 target/debug/switchboard connect linux-demo
 ```
 
-The image includes the public `apps/switchboard/bootstrap.json`, never the
-operator's private key. The named volume preserves the member identity across
-container replacement. `docker stop switchboard-linux` pauses it;
-`docker start switchboard-linux` resumes it.
+The image includes the configured `target/debug/bootstrap.json`, never the
+operator's private key. Refresh that deployment copy before building the image.
+The named volume preserves the member identity across container replacement.
+`docker stop switchboard-linux` pauses it; `docker start switchboard-linux` resumes it.
 
 ### Docker/Wine PowerShell verification
 
@@ -270,7 +352,7 @@ before building the image; `cargo build` does not package it:
 mkdir -p target/switchboard-dist
 stage=$(mktemp -d target/switchboard-package.XXXXXX)
 zip -q -j "$stage/switchboard-windows-x86_64.zip" \
-  target/x86_64-pc-windows-gnu/debug/switchboard.exe apps/switchboard/bootstrap.json
+  target/x86_64-pc-windows-gnu/debug/switchboard.exe .config/switchboard/bootstrap.json
 mv "$stage/switchboard-windows-x86_64.zip" target/switchboard-dist/switchboard-windows-x86_64.zip
 rmdir "$stage"
 docker build --platform linux/amd64 -f apps/switchboard/wine/Dockerfile \
@@ -306,20 +388,67 @@ docker run --rm --init --network none switchboard-powershell:local \
   wine /opt/wine-checks/check-headless.exe
 ```
 
-After that prerequisite passes:
+After that prerequisite passes, the Wine lane builds its own local
+container-reachable relay and runs the shared case runner:
 
 ```sh
-cargo build -p switchboard --example shell_access_probe
-timeout 180 bash tools/switchboard-powershell-e2e.sh --relay https://zachery.lol:3341
+cargo build -p switchboard -p switchboard-e2e-fuzz
+cargo build -p switchboard --target x86_64-pc-windows-gnu
+timeout 600 bash tools/switchboard-powershell-e2e.sh \
+  --image switchboard-terminal-wine:local \
+  --artifacts /tmp/new-switchboard-wine-run
 ```
 
-The host utility requires Bash, Docker, jq, strace and the standard Unix tools.
-It creates a fresh test operator, public bootstrap, private IPC namespace and
-labeled member volume; never the live operator key or member volume. It checks
-stateful commands, separate streams, EOF, disconnect/backpressure cleanup,
-authorization, restarts and isolation, retaining diagnostics and deleting only
-its own running fixtures. No ports or private host state are mounted/published.
-Do not replace the live member until both Windows gates pass. A failing gate must
+The compatibility wrapper requires Bash, Docker, Python 3, `jq`, `curl`,
+`strace`, `timeout` and the standard Unix tools. It plans the saved Wine
+regression case (the eleven original persistent PowerShell scenarios, plus the
+bounded generated tail) and executes it through `switchboard-e2e-fuzz`. No
+external relay is used. The adapter owns a uniquely
+labelled container, network and volume, validates each immutable ID and label
+before mutation, and records the image identity. It checks stateful commands,
+separate streams, EOF, disconnect/backpressure cleanup, authorization, restarts,
+identity persistence and isolation, retaining raw evidence and deleting only its
+own fixtures. No ports or private host state are mounted/published.
+
+Wine records workload, evidence-capture and cleanup failures separately. The
+helper's graceful container/volume teardown shares the saved operation deadline;
+the independent supervisor retains its separate cleanup reserve. Cleanup succeeds
+only after owned resources are proven absent. A failed Docker listing is unknown,
+not an empty resource set, and case completion cannot hide a cleanup failure.
+
+Native Windows console/ConPTY behavior is a separate, **unqualified** lane.
+Prepare both executables on Linux with the repository's compiler-policy wrapper
+enabled; its Unix `fcntl` dependency does not support native Windows Cargo builds.
+Use the pinned Rust toolchain and MinGW cross-linker (`x86_64-w64-mingw32-gcc`):
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo build --locked --release -p switchboard -p switchboard-e2e-fuzz \
+  --target x86_64-pc-windows-gnu
+```
+
+Copy `target/x86_64-pc-windows-gnu/release/{switchboard,switchboard-e2e-fuzz}.exe`
+to an otherwise empty directory on Windows. The runner creates its own private
+bootstrap and identities; do not copy live configuration or disable the policy
+wrapper. In a native PowerShell console in that directory:
+
+```powershell
+.\switchboard-e2e-fuzz.exe plan --profile regression --lane windows `
+  --seed 1 --steps 1 --out plan.json
+.\switchboard-e2e-fuzz.exe run --plan plan.json `
+  --binary .\switchboard.exe --artifacts new-artifacts
+```
+
+A cross-compiled binary, a redirected pipe client, or the Wine lane is not
+native-console proof. Running the Windows lane on Linux reports
+`Unsupported/platform` before launching any fixture.
+
+The combined Windows GNU debug build exceeds the PE export-ordinal limit in
+`iroh-relay`; the release command above successfully builds both executables
+with the policy wrapper enabled. Native execution, Job containment and ConPTY
+qualification still require a real Windows host.
+
+Do not replace the live member until both Windows lanes pass. A failing gate must
 not be hidden by changing standard streams, weakening Job ownership, or replacing
 Windows PowerShell. The distributed ZIP remains just the binary and public bootstrap.
 
@@ -710,6 +839,122 @@ registration identity, accepted event IDs, readiness credentials, and lease
 ownership survive restart. Provider notifications invalidate snapshots; they do
 not directly assert node readiness. There is no timed polling fallback.
 
+### Myelin demo workflows
+
+Build and start the local-process version with its own durable state:
+
+```sh
+cargo build --locked -p myelin --bins
+MYELIN_DASHBOARD_PORT=9781 target/debug/myelin-orchestrator \
+  --provider process --state-dir .config/myelin-process --relay-mode disabled
+```
+
+Open `http://127.0.0.1:9781/provision`, provision three nodes, then open **Fleet**.
+Each worker has one card with its actor roster, hardware observations and output.
+Select an actor for its dossier; **Telemetry live explorer** exposes streams,
+channels and decoded frames. Hardware values are observations, not continuous
+sampling when the workers are idle. Managed cards follow observed lifecycle
+state rather than treating idle telemetry as worker failure.
+Fatal errors and actor panic locations remain visible on the launching
+terminal's stderr even if telemetry capture has already stopped.
+
+Use **Kill** on a worker, Shift-click fleet cards for bulk termination, or open
+the orchestrator card and choose **Shutdown all**. Confirmation dialogs can be
+canceled without issuing a command. Provision, kill and provider-configuration
+HTTP endpoints return the control owner's acknowledgement or an HTTP 409
+rejection, not merely acceptance into a mailbox.
+
+Stopping the orchestrator preserves provisioned workers for adoption. Restart
+with the same state directory to recover them without creating replacements.
+Recovery republishes the current control and data-directory bindings to retained
+workers, replacing stale registry entries. A persisted `running` phase is not
+proof that live reconnection has completed.
+Contextual jobs additionally require explicit discovery after restart:
+`GET /api/control/contextual/nodes/{node_id}?control_request_id={fresh_id}`.
+This exact-node health observation reattaches live request/execution identities
+before querying `/{request_id}/events` or posting `/{request_id}/stop` under
+`/api/control/contextual`. Recovery reports a new event incarnation and an
+explicit history gap; previously acknowledged output is not reconstructed.
+
+For native Python contextual jobs, build the launcher with
+`cargo build --locked -p python --bin myelin-e2e-python --no-default-features --features launcher`.
+Submit its absolute path through `/api/control/contextual/spawn`, using
+`--source-file` or `--source-env` to supply an `async main(ctx)` program.
+Contextual stdout/stderr appear in the worker's **Node output** panel and in
+the live explorer's `proc.<label>.stdout` / `proc.<label>.stderr` channels.
+Its runtime includes the standard actor extension required by the inherited
+data plane. Match the launcher's Python shared library and standard library to
+the worker host; the local interpreter need not match a cloud image.
+Stream opening is a rendezvous: start the reader and writer concurrently, on
+the same namespace path. Waiting for writer entry before starting the reader
+will wait for that missing peer.
+
+Use **Shutdown all** before stopping the orchestrator when the demo is finished.
+
+For the real Vast.ai version, configure `VAST_API_KEY`, an account-registered
+`MYELIN_VASTAI_SSH_IDENTITY`, a compatible node image and the HTTPS webhook
+settings above. Expose **only** the two signed callback routes publicly; keep
+the unauthenticated dashboard/control API on loopback. Official notification
+keys include `client:instance_created`, `client:instance_started`,
+`client:instance_stopped`, `client:instance_deleted`, `client:instance_online`,
+`client:instance_offline` and `client:error_msgs`
+([Vast.ai webhook reference](https://docs.vast.ai/guides/reference/notification-webhooks)).
+
+```sh
+MYELIN_DASHBOARD_PORT=9782 target/debug/myelin-orchestrator \
+  --provider vastai --state-dir .config/myelin-vastai \
+  --vastai-disk-gb 10 --vastai-max-dph-total 0.20 --relay-mode default
+```
+
+Open `http://127.0.0.1:9782/provision`. **Search without leasing** is read-only;
+filter and sort offers, select exact IDs, then confirm provision. Returned total
+hourly prices are checked against the requested search cap. Acquisition is paid:
+select a small bounded fleet, monitor readiness and explicitly terminate it.
+Before acquisition, the selected ask is queried by `ask_contract_id` and checked
+against provisioning constraints. Grouped search results are not authoritative
+evidence that an exact ask vanished; a different ask is never substituted.
+An offer rejected before a create request is sent owns no lease. Ambiguous
+create outcomes remain durably owned until authoritative cleanup resolves them;
+do not treat a network error as proof that no paid resource exists.
+Destroying a worker releases its contract; stopping the orchestrator alone does
+not. Preserve webhook registration/state while adopting workers, and remove
+temporary registrations/ingress after all owned contracts are gone.
+
+`--deployment-bundle PATH` can install a current worker into an existing image
+without rebuilding or publishing that image. The bundle is a plain tar containing
+`deployment.json` and `payload.tar`; the latter is a gzip-compressed tar containing
+executable `bin/myelin-worker`. The descriptor records
+`artifact_digest` (`sha256:` of compressed payload), `executable_digest`
+(`sha256:` of worker bytes), and a unique `deployment_generation`. Descriptor
+comparison is semantic JSON equality, independent of formatting or key order.
+Payload directory entries must be explicit (for example, archive `bin/` with
+its contents, not only `bin/myelin-worker`); optional roots are `python/` and
+`support/`. Worker artifact/generation attestations are injected only when the
+validated worker is activated, not into container init or SSH processes; the
+generation fence still rejects unsupervised processes carrying worker identity.
+The worker's architecture and required glibc version must match the image.
+A minimal bundle can be assembled without building or publishing an image:
+
+```sh
+mkdir -p target/myelin-bundle/stage/bin
+cp target/debug/myelin-worker target/myelin-bundle/stage/bin/
+tar -czf target/myelin-bundle/payload.tar -C target/myelin-bundle/stage bin
+python3 - <<'PY'
+import hashlib, json, pathlib, uuid
+root = pathlib.Path("target/myelin-bundle")
+def digest(path):
+    with path.open("rb") as source:
+        return "sha256:" + hashlib.file_digest(source, "sha256").hexdigest()
+(root / "deployment.json").write_text(json.dumps({
+    "artifact_digest": digest(root / "payload.tar"),
+    "executable_digest": digest(root / "stage/bin/myelin-worker"),
+    "deployment_generation": uuid.uuid4().hex,
+}))
+PY
+tar -cf target/myelin-bundle/deployment.tar -C target/myelin-bundle deployment.json payload.tar
+```
+
+
 ### Qualification status
 
 Python's runtime-starting `run()` API remains removed. Contextual Python
@@ -785,6 +1030,146 @@ cargo build --manifest-path crates/bindings/wasm-crypto/Cargo.toml \
 ```
 
 It has no Rust test suite; building it alone does not verify signing behavior.
+
+### Component behavior fuzz IRs
+
+Crate-local, test-only harnesses generate typed programs over reused resource
+IDs, execute the real components, and check independently modeled behavior:
+
+- `crates/distribution/tests/fuzz_ir`: event-mode claims, membership revisions, routes,
+  callbacks, names/tombstones and metadata, a separate classic SWIM model, a real
+  `TransportMembershipActor` admission language, and codec wire/malformed inputs.
+  Event programs use two nodes and causal stepping barriers and now prove actual
+  application route use after binding; SWIM uses four nodes and relative clocks,
+  with periodic/dead sweeps parked and Lifeguard disabled.
+- `crates/process/src/fuzz_ir`: Linux native actor/stream sessions, pending and abandoned
+  I/O, EOF, backpressure, stop/cancel/owner teardown, environment/cwd/descriptors,
+  private PTYs, pre-startup cancellation and terminal spawn failure. It requires
+  `/proc`, pidfds and short Unix socket paths. Fixtures run in isolated test
+  workers; this is not Windows runtime coverage or a Linux hard-crash
+  grandchild-containment claim.
+- `tests/fuzz_ir`: `swactor` runtime/lifecycle, inbox/ask/admin and multiworker
+  programs. Stable seeds cover send-before-start, send/stop races, panic plus
+  sibling progress, watch exit and watcher destruction, child spawn plus parent
+  decision, ask cancellation with a late reply, suspend/accumulate/resume,
+  state replacement with queued messages, cross-worker traffic under delayed
+  worker progress, and repeated name/group registration and removal. Every
+  documented `core.*` invariant is completed by the stable corpus.
+- `crates/engine/tests/fuzz_ir`: stepped tasks and virtual time, actor and
+  interval timers, weak-lifetime/ownership snapshots, joinable and owned
+  blocking work, completion, a real Tokio progress companion, and a
+  deterministic discarding substrate for queued-work cancellation. The native
+  companion holds blocking and owned-I/O work behind gates while actor and
+  supporting-task progress, shutdown, and post-drop joins are observed.
+- `crates/transport/tests/fuzz_ir`: symmetric/partial codec registration,
+  independent wire encodings, malformed decode, route replacement and receiver
+  loss, local-runtime bypass, and Ed25519 known-answer/signature-binding checks.
+- `crates/telemetry/tests/fuzz_ir`: catalog/mux positions, subscription/retention,
+  ingest/store identity and gaps, and wire/record malformed inputs. See
+  `crates/telemetry/tests/fuzz_ir/README.md`.
+- `crates/dashboard/src/fuzz_ir`: live-explorer and fleet projections, the
+  Myelin provisioning/event/log fold, and the real HTTP/SSE router. A separate
+  example starts a real listener for browser-rendered evidence. See
+  `crates/dashboard/README.md`.
+- `crates/iroh-driver/src/fuzz_ir`: real no-default-feature endpoint/peer
+  lifecycle, actor carrier, telemetry wire/native QUIC streams and deterministic
+  advertisement masking. Native collector reconnect remains with the crate's
+  dedicated telemetry-transport tests, not this bounded IR.
+- `apps/switchboard/src/fuzz_ir`: frames/partial reads, durable names/bootstrap/
+  identity/generation, real pipe and terminal sessions, owned local IPC and
+  lifecycle effects. Production authorization, TOFU routing, recovery and
+  telemetry composition remain E2E handoffs.
+
+```sh
+cargo test --locked -p distribution --test fuzz_ir -- --nocapture
+cargo test --locked -p swactor-process --lib output::fuzz_ir -- --nocapture --test-threads=1
+cargo test --locked -p swactor --features serde,transport --test fuzz_ir -- --nocapture
+cargo test --locked -p swactor-engine --test fuzz_ir -- --nocapture
+cargo test --locked -p swactor-transport --test fuzz_ir -- --nocapture
+cargo test --locked -p telemetry --test fuzz_ir -- --nocapture
+cargo test --locked -p dashboard --lib fuzz_ir -- --nocapture
+cargo test --locked -p iroh-driver --no-default-features --lib fuzz_ir -- --nocapture
+cargo test --locked -p switchboard --bin switchboard fuzz_ir -- --nocapture
+cargo test --locked -p switchboard --test fleet production_fleet_and_seeded_chaos -- --nocapture
+```
+
+Use `DISTRIBUTION_FUZZ_SEED`, `PROCESS_FUZZ_SEED`, `SWACTOR_FUZZ_SEED`,
+`ENGINE_FUZZ_SEED`, `TRANSPORT_FUZZ_SEED`, `TELEMETRY_FUZZ_SEED`,
+`DASHBOARD_FUZZ_SEED`, `IROH_DRIVER_FUZZ_SEED` and
+`SWITCHBOARD_COMPONENT_FUZZ_SEED` for decimal generation seeds.
+`DISTRIBUTION_FUZZ_CASES` defaults to eight programs per language (maximum 256);
+`TELEMETRY_FUZZ_CASES` defaults to six programs per language (maximum 128);
+`DASHBOARD_FUZZ_CASES` defaults to four programs per language (maximum 64);
+`IROH_DRIVER_FUZZ_CASES` and `SWITCHBOARD_COMPONENT_FUZZ_CASES` mean additional
+programs per language after their stable corpora (maximum 64 and 16).
+`PROCESS_FUZZ_CASES` defaults to four additional generated programs after its
+stable corpus (maximum 64). `SWACTOR_FUZZ_CASES` and `TRANSPORT_FUZZ_CASES`
+default to eight additional programs per language after their stable corpora
+(maximum 64); `ENGINE_FUZZ_CASES` defaults to eight stepped programs after its
+stable scenarios. These are short behavioral campaigns, not claims of exhaustive
+crate coverage.
+
+`SWITCHBOARD_COMPONENT_FUZZ_REQUIRE_SUPPORTED=1` additionally requires every
+selected local program to complete. Optional unsupported programs are counted
+separately; an unsupported materialized replay is always non-success, not a
+product failure or a candidate for product-failure reduction.
+
+The core, engine and transport runners record a `coverage.json` ledger when
+`*_FUZZ_CORPUS_DIR` is set, with `planned`, `reached`, `completed`, `failed`,
+`unsupported` and `not_reached` invariant and interaction obligations. Their
+campaign fails when a required invariant or core interaction is not completed by
+the stable corpus. Replay mode reports the obligations covered by that single
+program, not a full campaign ledger. A failing case also writes the partial
+ledger before retaining the original program, evidence and a reduced candidate.
+Those corpus and failure directories also retain schema-2 `run-manifest.json`:
+package, campaign profile, all effective owning-package features, and compiled
+`build` metadata (verbose rustc identity, target/host triples, Cargo profile,
+optimization/debug settings and encoded rustflags). `launch_rustup_toolchain`
+is only the optional launch environment, never the identity of the compiler.
+Materialized cases remain schema 1 and replay independently of manifest changes.
+The other crate-local runners report required coverage on stderr and retain
+program/observation or original/minimal evidence without claiming the same
+manifest schema.
+
+Set the corresponding `*_FUZZ_CORPUS_DIR` to retain successful input programs.
+Distribution prints a unique run subdirectory containing `*-case.json` and
+observations; process writes `case-*.json` into the selected directory;
+telemetry/dashboard print their fresh run subdirectories.
+Replay the stored program, not merely its seed:
+
+```sh
+DISTRIBUTION_FUZZ_REPLAY=/path/to/case.json \
+  cargo test --locked -p distribution --test fuzz_ir programs -- --exact --nocapture
+PROCESS_FUZZ_REPLAY=/path/to/case.json \
+  cargo test --locked -p swactor-process --lib output::fuzz_ir::managed_session_programs -- --exact --nocapture
+SWACTOR_FUZZ_REPLAY=/path/to/case.json \
+  cargo test --locked -p swactor --features serde,transport --test fuzz_ir programs -- --exact --nocapture
+ENGINE_FUZZ_REPLAY=/path/to/case.json \
+  cargo test --locked -p swactor-engine --test fuzz_ir programs -- --exact --nocapture
+TRANSPORT_FUZZ_REPLAY=/path/to/case.json \
+  cargo test --locked -p swactor-transport --test fuzz_ir programs -- --exact --nocapture
+TELEMETRY_FUZZ_REPLAY=/path/to/case.json \
+  cargo test --locked -p telemetry --test fuzz_ir programs -- --exact --nocapture
+DASHBOARD_FUZZ_REPLAY=/path/to/case.json \
+  cargo test --locked -p dashboard --lib fuzz_ir::programs -- --exact --nocapture
+IROH_DRIVER_FUZZ_REPLAY=/path/to/case.json \
+  cargo test --locked -p iroh-driver --no-default-features --lib fuzz_ir::programs -- --exact --nocapture
+SWITCHBOARD_COMPONENT_FUZZ_REPLAY=/path/to/case.json \
+  cargo test --locked -p switchboard --bin switchboard fuzz_ir::programs -- --exact --nocapture
+```
+
+Failures retain the original program, observed evidence and a reduced candidate;
+`DISTRIBUTION_FUZZ_ARTIFACT_DIR`, `PROCESS_FUZZ_ARTIFACT_DIR`,
+`SWACTOR_FUZZ_ARTIFACT_DIR`, `ENGINE_FUZZ_ARTIFACT_DIR`,
+`TRANSPORT_FUZZ_ARTIFACT_DIR`, `TELEMETRY_FUZZ_ARTIFACT_DIR`,
+`DASHBOARD_FUZZ_ARTIFACT_DIR`, `IROH_DRIVER_FUZZ_ARTIFACT_DIR` and
+`SWITCHBOARD_COMPONENT_FUZZ_ARTIFACT_DIR` override their temporary artifact roots.
+Reduction validates prerequisites and preserves the violated invariant,
+including readiness/backpressure conditions. Native replay preserves
+the controlled partial order, not OS scheduling. Oracle-negative regressions
+damage recorded histories only; they never replace or fault-inject the product.
+
+### Myelin protocol qualification
 
 The fuzz-harness CLI plans and executes native Rust protocol qualification:
 

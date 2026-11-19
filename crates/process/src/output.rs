@@ -205,3 +205,7 @@ mod tests {
 #[cfg(all(test, any(target_os = "linux", windows)))]
 #[path = "output_tests.rs"]
 mod process_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "fuzz_ir.rs"]
+mod fuzz_ir;

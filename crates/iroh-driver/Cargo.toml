@@ -26,8 +26,6 @@ lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 postcard = { version = "1", features = ["alloc"] }
 iroh.workspace = true
 zstd = { version = "0.13", default-features = false }
-# `test-utils` exposes `CaRootsConfig::insecure_skip_verify()` so clients can
-# trust operator-controlled custom relays with self-signed QAD certs.
 iroh-relay.workspace = true
 tokio.workspace = true
 parking_lot = "0.12"

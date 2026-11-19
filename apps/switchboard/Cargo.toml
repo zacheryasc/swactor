@@ -31,7 +31,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 proptest = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-iroh-relay = { workspace = true, features = ["server"] }
+switchboard-e2e-fuzz = { path = "../../tools/switchboard-e2e-fuzz" }
 
 [lints]
 workspace = true

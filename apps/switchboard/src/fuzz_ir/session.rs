@@ -1,0 +1,1117 @@
+//! `session`: real shell pumps and real child sessions. Synthetic duplexes
+//! exercise watchdog/partial-read boundaries; pipe and terminal steps use
+//! actual `/bin/sh` children through the production session API.
+
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use iroh_driver::{IrohDriver, IrohDriverConfig};
+use swactor_engine::{BlockingWorkSender, Engine};
+use swactor_process::{ProcessOutput, ProcessSpec, TerminalSize};
+use tokio::io::AsyncWriteExt;
+
+use crate::protocol::{Frame, read_frame};
+use crate::remote_shell::{
+    Service, ShellSession, receive_input, session_output, shell_spec, start_session,
+};
+use crate::shell_cli::{await_ready, forward_input, forward_output};
+
+use super::frames::{Value, decode_model, encode_model, fragmented};
+use super::support::Random;
+use super::Failure;
+
+pub const MAX_STEPS: usize = 8;
+const MAX_PARTS: usize = 4;
+const MAX_PART_BYTES: usize = 256;
+const MAX_INPUT_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Size {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Step {
+    Startup { parts: Vec<Vec<u8>> },
+    OutputPump { parts: Vec<Vec<u8>> },
+    DuplicateReady { parts: Vec<Vec<u8>> },
+    ClientEof { script: Vec<u8> },
+    ClientOutput { frames: Vec<Value>, chunk: usize },
+    PipeEcho { input: Vec<u8> },
+    PipeExit,
+    PipeSignal,
+    PipeQuiet,
+    Terminal { size: Size, resize: Option<Size> },
+    TerminalEof,
+    RealStartup,
+    OpenOrder,
+    Concurrent { first: Vec<u8>, second: Vec<u8> },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Case {
+    pub steps: Vec<Step>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Observation {
+    pub steps: Vec<StepObs>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum StepObs {
+    Startup { ok: bool, pings: u8, error: bool },
+    OutputPump { frames: Vec<Value>, pings: u8, ok: bool },
+    DuplicateReady { startup_ok: bool, duplicate_rejected: bool },
+    ClientEof { stdin: Vec<u8>, closed: bool, completed: bool },
+    ClientOutput { ready: bool, stdout: Vec<u8>, stderr: Vec<u8>, status: Option<i32>, error: bool },
+    Pipe { stdout: Vec<u8>, stderr: Vec<u8>, exit: Option<i32>, started: bool },
+    PipeExit { exit: Option<i32>, broken_stdin: bool, started: bool },
+    Concurrent { first: PipeObs, second: PipeObs },
+    Terminal {
+        started: bool,
+        merged: Vec<u8>,
+        stderr: Vec<u8>,
+        exit: Option<i32>,
+        initial_size_seen: bool,
+        resized_seen: bool,
+    },
+    #[cfg(target_os = "linux")]
+    TerminalEof { closed_input: bool, exited: bool },
+    RealStartup { ready: bool, stdout: Vec<u8>, exit: Option<i32>, error: Option<String> },
+    OpenOrder { rejected: bool, ready_sent: bool },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PipeObs {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit: Option<i32>,
+    pub started: bool,
+}
+
+impl Case {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.steps.is_empty() || self.steps.len() > MAX_STEPS {
+            return Err(format!("session case needs 1..={MAX_STEPS} steps"));
+        }
+        for step in &self.steps {
+            match step {
+                Step::Startup { parts } | Step::DuplicateReady { parts } => {
+                    validate_parts(parts)?;
+                    let bytes = flatten(parts);
+                    let (frames, complete) = decode_sequence(&bytes);
+                    if !complete {
+                        return Err("startup watchdog program must end at a frame boundary".into());
+                    }
+                    if matches!(step, Step::Startup { .. }) && frames.len() != 1 {
+                        return Err("startup program must contain exactly one frame".into());
+                    }
+                    if matches!(step, Step::DuplicateReady { .. })
+                        && !(frames.len() == 2 && frames.iter().all(|frame| matches!(frame, Value::Ready)))
+                    {
+                        return Err("duplicate-ready program must contain two Ready frames".into());
+                    }
+                }
+                Step::OutputPump { parts } => {
+                    validate_parts(parts)?;
+                    let (frames, complete) = decode_sequence(&flatten(parts));
+                    if !complete || frames.is_empty() {
+                        return Err("output pump program must contain complete frames".into());
+                    }
+                    if frames.iter().any(|frame| !matches!(frame,
+                        Value::Stdout(_) | Value::Stderr(_) | Value::Exit(_) | Value::Error(_) | Value::Ping
+                    )) {
+                        return Err("output pump program contains a non-output frame".into());
+                    }
+                    if !matches!(frames.last(), Some(Value::Exit(_) | Value::Error(_))) {
+                        return Err("output pump program must end in a terminal frame".into());
+                    }
+                }
+                Step::ClientEof { script } => {
+                    if script.len() > MAX_INPUT_BYTES {
+                        return Err("client EOF script exceeds 4096 bytes".into());
+                    }
+                }
+                Step::ClientOutput { frames, chunk } => {
+                    if frames.is_empty() || frames.len() > 8 || *chunk == 0 {
+                        return Err("client output needs 1..=8 frames and a positive chunk".into());
+                    }
+                    let mut total = 0;
+                    for frame in frames {
+                        total += encode_model(frame).map_err(|()| "client output frame is not encodable".to_owned())?.len();
+                    }
+                    if total > MAX_INPUT_BYTES {
+                        return Err("client output program exceeds 4096 bytes".into());
+                    }
+                }
+                Step::PipeEcho { input } => {
+                    if input.len() > MAX_INPUT_BYTES {
+                        return Err("pipe input exceeds 4096 bytes".into());
+                    }
+                }
+                Step::Concurrent { first, second } => {
+                    if first.len() > MAX_INPUT_BYTES || second.len() > MAX_INPUT_BYTES {
+                        return Err("pipe input exceeds 4096 bytes".into());
+                    }
+                }
+                Step::Terminal { size, resize } => {
+                    if size.rows == 0 || size.cols == 0 { return Err("terminal dimensions must be nonzero".into()); }
+                    if let Some(size) = resize
+                        && (size.rows == 0 || size.cols == 0)
+                    {
+                        return Err("resize dimensions must be nonzero".into());
+                    }
+                }
+                Step::PipeExit | Step::PipeSignal | Step::PipeQuiet | Step::TerminalEof
+                | Step::RealStartup | Step::OpenOrder => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run(&self) -> Result<Observation, Failure> {
+        let observation = self.observe()?;
+        check(self, &observation)?;
+        Ok(observation)
+    }
+
+    pub fn observe(&self) -> Result<Observation, Failure> {
+        self.validate().map_err(|detail| Failure::new("invalid_case", detail))?;
+        let (engine, tasks, _runtime) = super::support::test_engine(2)
+            .map_err(|error| Failure::new("switchboard.startup", error))?;
+        let clock = engine.handle();
+        let blocking = clock.blocking_work_sender();
+        let needs_service = self.steps.iter().any(|step| matches!(step,
+            Step::Startup { .. } | Step::OutputPump { .. } | Step::DuplicateReady { .. }
+                | Step::RealStartup | Step::OpenOrder));
+        let service = if needs_service { Some(test_service(&engine, tasks.clone())?) } else { None };
+        let slot: Arc<Mutex<Option<Result<Observation, Failure>>>> = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&slot);
+        let owned = self.clone();
+        crate::test_support::run(tasks, async move {
+            let result = run(&owned, &blocking, service.as_deref()).await;
+            if let Some(service) = &service { service.driver.close().await; }
+            *sink.lock().unwrap() = Some(result);
+        });
+        let result = slot.lock().unwrap().take().expect("session observation slot");
+        drop(engine);
+        result
+    }
+
+    pub fn reductions(&self) -> Vec<Self> {
+        let mut reduced = Vec::new();
+        if self.steps.len() > 1 {
+            for index in 0..self.steps.len() {
+                let mut steps = self.steps.clone();
+                steps.remove(index);
+                reduced.push(Self { steps });
+            }
+        }
+        for (index, step) in self.steps.iter().enumerate() {
+            for replacement in reduce_step(step) {
+                let mut steps = self.steps.clone();
+                steps[index] = replacement;
+                reduced.push(Self { steps });
+            }
+        }
+        reduced
+    }
+}
+
+fn validate_parts(parts: &[Vec<u8>]) -> Result<(), String> {
+    if parts.is_empty() || parts.len() > MAX_PARTS {
+        return Err(format!("1..={MAX_PARTS} parts are required"));
+    }
+    if parts.iter().any(|part| part.len() > MAX_PART_BYTES) {
+        return Err("part exceeds 256 bytes".into());
+    }
+    let mut prefix = Vec::new();
+    for part in &parts[..parts.len() - 1] {
+        prefix.extend_from_slice(part);
+        if decode_model(&prefix).is_ok() {
+            return Err("a non-final part must not complete a frame".into());
+        }
+    }
+    Ok(())
+}
+
+fn flatten(parts: &[Vec<u8>]) -> Vec<u8> {
+    parts.iter().flatten().copied().collect()
+}
+
+fn decode_sequence(bytes: &[u8]) -> (Vec<Value>, bool) {
+    let mut frames = Vec::new();
+    let mut position = 0;
+    while position < bytes.len() {
+        match decode_model(&bytes[position..]) {
+            Ok((Some(frame), consumed)) => {
+                frames.push(frame);
+                position += consumed;
+            }
+            Ok((None, _)) => return (frames, true),
+            Err(()) => return (frames, false),
+        }
+    }
+    (frames, true)
+}
+
+fn test_service(engine: &Engine, tasks: swactor_engine::TaskSpawner) -> Result<Arc<Service>, Failure> {
+    let driver = Arc::new(IrohDriver::with_engine(
+        tasks,
+        engine.handle(),
+        IrohDriverConfig {
+            secret_key: None,
+            relay_mode: iroh::RelayMode::Disabled,
+            bind_port: None,
+            node: Default::default(),
+            peer_auth: None,
+            additional_alpns: Vec::new(),
+        },
+    ).map_err(|error| Failure::new("switchboard.startup", error.to_string()))?);
+    Ok(Arc::new(Service {
+        clock: engine.handle(),
+        driver,
+        name: "switchboard-fuzz-ir".to_owned(),
+        shell: "/bin/sh".to_owned(),
+    }))
+}
+
+async fn run(
+    case: &Case,
+    blocking: &BlockingWorkSender,
+    service: Option<&Service>,
+) -> Result<Observation, Failure> {
+    let mut steps = Vec::with_capacity(case.steps.len());
+    for step in &case.steps {
+        steps.push(match step {
+            Step::Startup { parts } => observe_startup(service, parts).await?,
+            Step::OutputPump { parts } => observe_output(service, parts).await?,
+            Step::DuplicateReady { parts } => observe_duplicate_ready(service, parts).await?,
+            Step::ClientEof { script } => observe_client_eof(script).await?,
+            Step::ClientOutput { frames, chunk } => observe_client_output(frames, *chunk).await?,
+            Step::PipeEcho { input } => {
+                let script = "printf 'OUT_LIVE\\n'; printf 'ERR_LIVE\\n' >&2; cat; exit 23";
+                observe_pipe(blocking, script, input).await?
+            }
+            Step::PipeExit => observe_pipe_exit(blocking).await?,
+            Step::PipeSignal => observe_pipe(blocking, "kill -TERM $$", &[]).await?,
+            Step::PipeQuiet => observe_pipe(blocking, "printf quiet", &[]).await?,
+            Step::Terminal { size, resize } => observe_terminal(blocking, *size, *resize).await?,
+            Step::TerminalEof => observe_terminal_eof(blocking).await?,
+            Step::RealStartup => observe_real_startup(service).await?,
+            Step::OpenOrder => observe_open_order(service).await?,
+            Step::Concurrent { first, second } => {
+                let (first, second) = tokio::join!(
+                    pipe_echo(blocking, first),
+                    pipe_echo(blocking, second),
+                );
+                StepObs::Concurrent { first: first?, second: second? }
+            }
+        });
+    }
+    Ok(Observation { steps })
+}
+
+async fn observe_startup(service: Option<&Service>, parts: &[Vec<u8>]) -> Result<StepObs, Failure> {
+    let service = service.ok_or_else(|| Failure::new("switchboard.startup", "missing shell service fixture"))?;
+    let (mut remote_writer, mut remote_reader) = tokio::io::duplex(256);
+    let (mut local_reader, mut local_writer) = tokio::io::duplex(256);
+    let handshake = service.await_startup(&mut remote_reader, &mut local_writer);
+    let peer = async {
+        let last = parts.len() - 1;
+        for part in &parts[..last] {
+            remote_writer.write_all(part).await.map_err(|error| error.to_string())?;
+            match read_frame(&mut local_reader).await.map_err(|error| error.to_string())? {
+                Some(Frame::Ping) => {}
+                _ => return Err("startup watchdog sent an unexpected local frame".to_owned()),
+            }
+        }
+        remote_writer.write_all(&parts[last]).await.map_err(|error| error.to_string())?;
+        Ok::<u8, String>(last as u8)
+    };
+    let (result, pings) = tokio::join!(handshake, peer);
+    let pings = pings.map_err(|detail| Failure::new("switchboard.partial-read", detail))?;
+    Ok(StepObs::Startup { ok: result.is_ok(), pings, error: result.is_err() })
+}
+
+async fn observe_output(service: Option<&Service>, parts: &[Vec<u8>]) -> Result<StepObs, Failure> {
+    let service = service.ok_or_else(|| Failure::new("switchboard.startup", "missing shell service fixture"))?;
+    let (mut remote_writer, mut remote_reader) = tokio::io::duplex(256);
+    let (mut local_reader, local_writer) = tokio::io::duplex(1024);
+    let pump = async move {
+        let mut local_writer = local_writer;
+        let result = service.forward_output(&mut remote_reader, &mut local_writer).await;
+        drop(local_writer);
+        result
+    };
+    let peer = async {
+        let last = parts.len() - 1;
+        let mut pings = 0u8;
+        for part in &parts[..last] {
+            remote_writer.write_all(part).await.map_err(|error| error.to_string())?;
+            match read_frame(&mut local_reader).await.map_err(|error| error.to_string())? {
+                Some(Frame::Ping) => pings += 1,
+                _ => return Err("output watchdog emitted a frame before a partial read completed".to_owned()),
+            }
+        }
+        remote_writer.write_all(&parts[last]).await.map_err(|error| error.to_string())?;
+        let mut frames = Vec::new();
+        loop {
+            match read_frame(&mut local_reader).await.map_err(|error| error.to_string())? {
+                Some(frame) => frames.push(frame_value(frame)),
+                None => break,
+            }
+        }
+        Ok::<(u8, Vec<Value>), String>((pings, frames))
+    };
+    let (result, peer) = tokio::join!(pump, peer);
+    let (pings, frames) = peer.map_err(|detail| Failure::new("switchboard.partial-read", detail))?;
+    Ok(StepObs::OutputPump { frames, pings, ok: result.is_ok() })
+}
+
+async fn observe_duplicate_ready(service: Option<&Service>, parts: &[Vec<u8>]) -> Result<StepObs, Failure> {
+    let service = service.ok_or_else(|| Failure::new("switchboard.startup", "missing shell service fixture"))?;
+    let (mut remote_writer, mut remote_reader) = tokio::io::duplex(256);
+    let (_local_reader, mut local_writer) = tokio::io::duplex(256);
+    let handshake = service.await_startup(&mut remote_reader, &mut local_writer);
+    let peer = async {
+        remote_writer.write_all(&flatten(parts)).await.map_err(|error| error.to_string())?;
+        drop(remote_writer);
+        Ok::<(), String>(())
+    };
+    let (startup, peer) = tokio::join!(handshake, peer);
+    peer.map_err(|detail| Failure::new("switchboard.startup", detail))?;
+    let duplicate_rejected = service.forward_output(&mut remote_reader, &mut local_writer).await.is_err();
+    Ok(StepObs::DuplicateReady { startup_ok: startup.is_ok(), duplicate_rejected })
+}
+
+async fn observe_client_eof(script: &[u8]) -> Result<StepObs, Failure> {
+    let (mut writer, mut reader) = tokio::io::duplex(256);
+    let mut input = script;
+    let receive = async {
+        let mut stdin = Vec::new();
+        let mut closed = false;
+        loop {
+            match read_frame(&mut reader).await {
+                Ok(Some(Frame::Stdin(bytes))) => stdin.extend(bytes),
+                Ok(Some(Frame::StdinClosed)) => { closed = true; break; }
+                _ => break,
+            }
+        }
+        (stdin, closed)
+    };
+    let send = forward_input(&mut input, &mut writer);
+    let (completed, (stdin, closed)) = tokio::select! {
+        result = send => (true, { let _ = result; (Vec::new(), false) }),
+        output = receive => (false, output),
+    };
+    Ok(StepObs::ClientEof { stdin, closed, completed })
+}
+
+async fn observe_client_output(frames: &[Value], chunk: usize) -> Result<StepObs, Failure> {
+    let mut bytes = Vec::new();
+    for frame in frames {
+        bytes.extend(encode_model(frame).map_err(|()| Failure::new("invalid_case", "client output frame"))?);
+    }
+    let mut reader = fragmented(bytes, chunk);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut ready = false;
+    let mut error = false;
+    let mut status = None;
+    if await_ready(&mut reader).await.is_err() {
+        error = true;
+    } else {
+        ready = true;
+        match forward_output(&mut reader, &mut stdout, &mut stderr).await {
+            Ok(code) => status = Some(code),
+            Err(_) => error = true,
+        }
+    }
+    Ok(StepObs::ClientOutput { ready, stdout, stderr, status, error })
+}
+
+fn sh(script: &str) -> ProcessSpec {
+    ProcessSpec {
+        command: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), script.to_owned()],
+        env: Default::default(),
+        working_dir: None,
+        label: Some("switchboard-fuzz-child".to_owned()),
+    }
+}
+
+async fn observe_pipe(blocking: &BlockingWorkSender, script: &str, input: &[u8]) -> Result<StepObs, Failure> {
+    let output = pipe_echo_script(blocking, script, input).await?;
+    Ok(StepObs::Pipe { stdout: output.stdout, stderr: output.stderr, exit: output.exit, started: output.started })
+}
+
+async fn pipe_echo(blocking: &BlockingWorkSender, input: &[u8]) -> Result<PipeObs, Failure> {
+    pipe_echo_script(blocking, "printf 'OUT_LIVE\\n'; printf 'ERR_LIVE\\n' >&2; cat; exit 23", input).await
+}
+
+async fn pipe_echo_script(blocking: &BlockingWorkSender, script: &str, input: &[u8]) -> Result<PipeObs, Failure> {
+    let mut session = start_session(blocking.clone(), sh(script), None)
+        .map_err(|error| Failure::new("switchboard.startup", error.to_string()))?;
+    let started = matches!(session.events.recv().await, Some(ProcessOutput::Started { .. }));
+    if !started {
+        return Ok(PipeObs { stdout: Vec::new(), stderr: Vec::new(), exit: None, started: false });
+    }
+    let ShellSession { input: mut shell_input, mut events } = session;
+    let (mut source_writer, mut source_reader) = tokio::io::duplex(256);
+    let mut encoded = encode_model(&Value::Stdin(input.to_vec()))
+        .map_err(|()| Failure::new("invalid_case", "pipe input frame"))?;
+    encoded.extend(encode_model(&Value::StdinClosed).map_err(|()| Failure::new("invalid_case", "stdin close frame"))?);
+    // Poll the bounded feeder with both real pumps. Keep its write half alive
+    // after StdinClosed: wire EOF would cancel the session before Exit drains.
+    let feeder = async {
+        source_writer.write_all(&encoded).await
+            .map_err(|error| Failure::new("switchboard.pipe-eof", error.to_string()))?;
+        std::future::pending::<Result<(), Failure>>().await
+    };
+    let mut output = Vec::new();
+    let input_pump = receive_input(&mut source_reader, &mut shell_input);
+    let output_pump = session_output(&mut output, &mut events);
+    tokio::select! {
+        result = feeder => result?,
+        result = output_pump => result.map_err(|error| Failure::new("switchboard.status", error.to_string()))?,
+        result = input_pump => {
+            return Err(Failure::new("switchboard.pipe-eof", format!("input pump preempted authoritative exit: {result:?}")));
+        }
+    }
+    drop(source_writer);
+    drop(shell_input);
+    if events.recv().await.is_some() {
+        return Err(Failure::new("switchboard.status", "process events continued after terminal status"));
+    }
+    // Dropping the output owner synchronously joins the native supervisor/I/O.
+    drop(events);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit = None;
+    for frame in decode_output(&output)? {
+        match frame {
+            Value::Stdout(bytes) => stdout.extend(bytes),
+            Value::Stderr(bytes) => stderr.extend(bytes),
+            Value::Exit(code) => exit = Some(code),
+            other => return Err(Failure::new("switchboard.stream-separation", format!("unexpected pipe frame {other:?}"))),
+        }
+    }
+    Ok(PipeObs { stdout, stderr, exit, started })
+}
+
+async fn observe_pipe_exit(blocking: &BlockingWorkSender) -> Result<StepObs, Failure> {
+    let mut session = start_session(blocking.clone(), sh("exit 23"), None)
+        .map_err(|error| Failure::new("switchboard.startup", error.to_string()))?;
+    let started = matches!(session.events.recv().await, Some(ProcessOutput::Started { .. }));
+    if !started {
+        return Ok(StepObs::PipeExit { exit: None, broken_stdin: false, started: false });
+    }
+    let ShellSession { mut input, mut events } = session;
+    let mut output = Vec::new();
+    session_output(&mut output, &mut events).await
+        .map_err(|error| Failure::new("switchboard.status", error.to_string()))?;
+    let exit = decode_output(&output)?.into_iter().find_map(|frame| match frame {
+        Value::Exit(code) => Some(code),
+        _ => None,
+    });
+    let broken_stdin = input.write_all(b"late".to_vec()).await.is_err();
+    Ok(StepObs::PipeExit { exit, broken_stdin, started })
+}
+
+async fn observe_terminal(
+    blocking: &BlockingWorkSender,
+    size: Size,
+    resize: Option<Size>,
+) -> Result<StepObs, Failure> {
+    let terminal_size = TerminalSize { rows: size.rows, cols: size.cols };
+    let mut session = start_session(blocking.clone(), shell_spec("/bin/sh", true), Some(terminal_size))
+        .map_err(|error| Failure::new("switchboard.startup", error.to_string()))?;
+    let started = matches!(session.events.recv().await, Some(ProcessOutput::Started { .. }));
+    if !started {
+        return Ok(StepObs::Terminal {
+            started: false, merged: Vec::new(), stderr: Vec::new(), exit: None,
+            initial_size_seen: false, resized_seen: false,
+        });
+    }
+    let ShellSession { mut input, mut events } = session;
+    let (mut wire, mut frames) = tokio::io::duplex(4096);
+    let output = session_output(&mut wire, &mut events);
+    let interact = async {
+        let first = b"value=41\nstty size\nprintf '%s\\n' \"$((value + 1))\"\n".to_vec();
+        input.write_all(first).await.map_err(|error| error.to_string())?;
+        let initial_marker = format!("{} {}", size.rows, size.cols);
+        let resized_marker = resize.map(|size| format!("{} {}", size.rows, size.cols));
+        let mut merged = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit = None;
+        let mut initial_size_seen = false;
+        let mut resized_seen = resize.is_none();
+        let mut resized = false;
+        loop {
+            match read_frame(&mut frames).await.map_err(|error| error.to_string())? {
+                Some(Frame::Stdout(bytes)) => {
+                    merged.extend(&bytes);
+                    if !initial_size_seen && contains(&merged, initial_marker.as_bytes()) {
+                        initial_size_seen = true;
+                        if let Some(size) = resize {
+                            input.resize(TerminalSize { rows: size.rows, cols: size.cols }).await
+                                .map_err(|error| error.to_string())?;
+                            input.write_all(b"stty size\nprintf '%s\\n' \"$((value + 2))\" >&2\nexit 23\n".to_vec()).await
+                                .map_err(|error| error.to_string())?;
+                        } else {
+                            input.write_all(b"printf '%s\\n' \"$((value + 2))\" >&2\nexit 23\n".to_vec()).await
+                                .map_err(|error| error.to_string())?;
+                        }
+                        resized = true;
+                    }
+                    if resized && !resized_seen
+                        && let Some(marker) = &resized_marker
+                        && contains(&merged, marker.as_bytes())
+                    {
+                        resized_seen = true;
+                    }
+                }
+                Some(Frame::Stderr(bytes)) => stderr.extend(bytes),
+                Some(Frame::Exit(code)) => { exit = Some(code); break; }
+                Some(Frame::Ping) => {}
+                Some(_) => return Err("unexpected terminal frame".to_owned()),
+                None => break,
+            }
+        }
+        Ok::<(Vec<u8>, Vec<u8>, Option<i32>, bool, bool), String>((merged, stderr, exit, initial_size_seen, resized_seen))
+    };
+    let (output, interact) = tokio::join!(output, interact);
+    output.map_err(|error| Failure::new("switchboard.terminal-eof", error.to_string()))?;
+    let (merged, stderr, exit, initial_size_seen, resized_seen) = interact
+        .map_err(|detail| Failure::new("switchboard.terminal-eof", detail))?;
+    Ok(StepObs::Terminal { started, merged, stderr, exit, initial_size_seen, resized_seen })
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+async fn observe_real_startup(service: Option<&Service>) -> Result<StepObs, Failure> {
+    let service = service.ok_or_else(|| Failure::new("switchboard.startup", "missing shell service fixture"))?;
+    let target = service.driver.listen_addr();
+    let open = encode_model(&Value::Open { target }).map_err(|()| Failure::new("invalid_case", "open frame"))?;
+    let (mut request_writer, mut request_reader) = tokio::io::duplex(256);
+    let (mut response_reader, response_writer) = tokio::io::duplex(2048);
+    let request = async move {
+        let mut response_writer = response_writer;
+        let result = service.request(&mut request_reader, &mut response_writer).await;
+        drop(response_writer);
+        result
+    };
+    let client = async {
+        request_writer.write_all(&open).await.map_err(|error| error.to_string())?;
+        let ready = matches!(read_frame(&mut response_reader).await, Ok(Some(Frame::Ready)));
+        let mut input = encode_model(&Value::Stdin(b"printf 'READY_OK\\n'\nexit 23\n".to_vec()))
+            .map_err(|()| "command frame".to_owned())?;
+        input.extend(encode_model(&Value::StdinClosed).map_err(|()| "stdin close frame".to_owned())?);
+        request_writer.write_all(&input).await.map_err(|error| error.to_string())?;
+        let mut stdout = Vec::new();
+        let mut exit = None;
+        let mut error = None;
+        loop {
+            match read_frame(&mut response_reader).await {
+                Ok(Some(Frame::Stdout(bytes))) => stdout.extend(bytes),
+                Ok(Some(Frame::Stderr(_))) => {}
+                Ok(Some(Frame::Exit(code))) => exit = Some(code),
+                Ok(Some(Frame::Error(text))) => { error = Some(text); break; }
+                Ok(Some(Frame::Ping)) => {}
+                Ok(Some(other)) => { error = Some(format!("unexpected frame {other:?}")); break; }
+                Ok(None) => break,
+                Err(read_error) => { error = Some(read_error.to_string()); break; }
+            }
+        }
+        Ok::<(bool, Vec<u8>, Option<i32>, Option<String>), String>((ready, stdout, exit, error))
+    };
+    let (request, client) = tokio::join!(request, client);
+    let (ready, stdout, exit, mut error) = client.map_err(|detail| Failure::new("switchboard.startup", detail))?;
+    if let Err(request) = request {
+        error.get_or_insert(request.to_string());
+    }
+    Ok(StepObs::RealStartup { ready, stdout, exit, error })
+}
+
+async fn observe_open_order(service: Option<&Service>) -> Result<StepObs, Failure> {
+    let service = service.ok_or_else(|| Failure::new("switchboard.open-order", "missing shell service fixture"))?;
+    let mut rejected = true;
+    let mut ready_sent = false;
+    for value in [
+        Value::Stdin(b"bad".to_vec()),
+        Value::Open { target: "wrong-node".to_owned() },
+        Value::Ping,
+    ] {
+        let bytes = encode_model(&value).map_err(|()| Failure::new("invalid_case", "open-order frame"))?;
+        let mut output = Vec::new();
+        if service.request(&mut bytes.as_slice(), &mut output).await.is_ok() {
+            rejected = false;
+        }
+        let mut position = 0;
+        while position < output.len() {
+            match decode_model(&output[position..]) {
+                Ok((Some(Value::Ready), consumed)) => {
+                    ready_sent = true;
+                    position += consumed;
+                }
+                Ok((Some(_), consumed)) => position += consumed,
+                _ => break,
+            }
+        }
+    }
+    Ok(StepObs::OpenOrder { rejected, ready_sent })
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn observe_terminal_eof(_blocking: &BlockingWorkSender) -> Result<StepObs, Failure> {
+    Err(Failure::new(
+        "unsupported_capability",
+        "terminal EOF child reaping requires a Linux pidfd in the unit target",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+async fn observe_terminal_eof(blocking: &BlockingWorkSender) -> Result<StepObs, Failure> {
+    let mut session = start_session(
+        blocking.clone(), shell_spec("/bin/sh", true), Some(TerminalSize { rows: 24, cols: 80 }),
+    ).map_err(|error| Failure::new("switchboard.startup", error.to_string()))?;
+    let pid = match session.events.recv().await {
+        Some(ProcessOutput::Started { pid }) => pid,
+        _ => return Ok(StepObs::TerminalEof { closed_input: false, exited: false }),
+    };
+    let identity = Identity::open(pid);
+    let ShellSession { mut input, events } = session;
+    let bytes = encode_model(&Value::StdinClosed).map_err(|()| Failure::new("invalid_case", "stdin close frame"))?;
+    let mut reader = fragmented(bytes, 1);
+    let closed_input = receive_input(&mut reader, &mut input).await.is_ok();
+    drop(input);
+    drop(events);
+    let exited = { identity.wait(); true };
+    Ok(StepObs::TerminalEof { closed_input, exited })
+}
+
+fn decode_output(bytes: &[u8]) -> Result<Vec<Value>, Failure> {
+    let (frames, complete) = decode_sequence(bytes);
+    if !complete {
+        return Err(Failure::new("switchboard.frame-fields", "session output ended inside a frame"));
+    }
+    Ok(frames)
+}
+
+fn frame_value(frame: Frame) -> Value {
+    match frame {
+        Frame::Open { target } => Value::Open { target },
+        Frame::OpenTerminal { target, size } => Value::OpenTerminal { target, rows: size.rows, cols: size.cols },
+        Frame::Resize(size) => Value::Resize { rows: size.rows, cols: size.cols },
+        Frame::Describe => Value::Describe,
+        Frame::Name(name) => Value::Name(name),
+        Frame::Ready => Value::Ready,
+        Frame::Stdin(bytes) => Value::Stdin(bytes),
+        Frame::Stdout(bytes) => Value::Stdout(bytes),
+        Frame::Stderr(bytes) => Value::Stderr(bytes),
+        Frame::Exit(code) => Value::Exit(code),
+        Frame::Error(text) => Value::Error(text),
+        Frame::StdinClosed => Value::StdinClosed,
+        Frame::Ping => Value::Ping,
+        Frame::ForgetName { name } => Value::ForgetName { name },
+    }
+}
+
+fn reduce_step(step: &Step) -> Vec<Step> {
+    let mut reduced = Vec::new();
+    match step {
+        Step::Startup { parts } | Step::OutputPump { parts } | Step::DuplicateReady { parts } => {
+            if parts.len() > 2 {
+                for index in 0..parts.len() {
+                    let mut parts = parts.clone();
+                    parts.remove(index);
+                    let candidate = match step {
+                        Step::Startup { .. } => Step::Startup { parts },
+                        Step::OutputPump { .. } => Step::OutputPump { parts },
+                        _ => Step::DuplicateReady { parts },
+                    };
+                    reduced.push(candidate);
+                }
+            }
+            if let Some(last) = parts.last()
+                && last.len() > 1
+            {
+                let mut parts = parts.clone();
+                parts.last_mut().unwrap().pop();
+                reduced.push(match step {
+                    Step::Startup { .. } => Step::Startup { parts },
+                    Step::OutputPump { .. } => Step::OutputPump { parts },
+                    _ => Step::DuplicateReady { parts },
+                });
+            }
+        }
+        Step::ClientEof { script } if script.len() > 1 => reduced.push(Step::ClientEof { script: script[..script.len() / 2].to_vec() }),
+        Step::ClientOutput { frames, chunk } => {
+            if frames.len() > 1 {
+                for index in 0..frames.len() {
+                    let mut frames = frames.clone();
+                    frames.remove(index);
+                    reduced.push(Step::ClientOutput { frames, chunk: *chunk });
+                }
+            }
+            if *chunk > 1 {
+                reduced.push(Step::ClientOutput { frames: frames.clone(), chunk: 1 });
+            }
+        }
+        Step::PipeEcho { input } if input.len() > 1 => {
+            reduced.push(Step::PipeEcho { input: input[..input.len() / 2].to_vec() });
+        }
+        Step::Concurrent { first, second } => {
+            if first.len() > 1 {
+                reduced.push(Step::Concurrent { first: first[..first.len() / 2].to_vec(), second: second.clone() });
+            }
+            if second.len() > 1 {
+                reduced.push(Step::Concurrent { first: first.clone(), second: second[..second.len() / 2].to_vec() });
+            }
+        }
+        Step::Terminal { size, resize: Some(_) } => reduced.push(Step::Terminal { size: *size, resize: None }),
+        _ => {}
+    }
+    reduced
+}
+
+fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
+    if observation.steps.len() != case.steps.len() {
+        return Err(Failure::new("switchboard.startup", "observation count does not match the program"));
+    }
+    for (index, (step, observed)) in case.steps.iter().zip(&observation.steps).enumerate() {
+        let fail = |invariant: &str, detail: String| Failure::new(invariant, format!("step {index}: {detail}"));
+        match (step, observed) {
+            (Step::Startup { parts }, StepObs::Startup { ok, pings, error }) => {
+                let (frames, complete) = decode_sequence(&flatten(parts));
+                let expected_ok = complete && frames.len() == 1 && matches!(frames[0], Value::Ready);
+                if *pings as usize != parts.len().saturating_sub(1) {
+                    return Err(fail("switchboard.partial-read", "watchdog tick count differs from fragmented boundaries".into()));
+                }
+                if *ok != expected_ok || *error == expected_ok {
+                    return Err(fail("switchboard.startup", "startup outcome differs from the frame/admission model".into()));
+                }
+            }
+            (Step::OutputPump { parts }, StepObs::OutputPump { frames, pings, ok }) => {
+                let (expected, complete) = decode_sequence(&flatten(parts));
+                let allowed = expected.iter().all(|frame| matches!(frame,
+                    Value::Stdout(_) | Value::Stderr(_) | Value::Exit(_) | Value::Error(_) | Value::Ping));
+                let terminal = matches!(expected.last(), Some(Value::Exit(_) | Value::Error(_)));
+                let expected_ok = complete && allowed && terminal;
+                if *pings as usize != parts.len().saturating_sub(1) {
+                    return Err(fail("switchboard.partial-read", "output watchdog tick count differs from fragmented boundaries".into()));
+                }
+                if frames != &expected || *ok != expected_ok {
+                    return Err(fail("switchboard.stream-separation", "output frames/status differ from the independent stream model".into()));
+                }
+            }
+            (Step::DuplicateReady { parts }, StepObs::DuplicateReady { startup_ok, duplicate_rejected }) => {
+                let (frames, complete) = decode_sequence(&flatten(parts));
+                let expected_startup = complete && frames.len() == 2 && frames.iter().all(|frame| matches!(frame, Value::Ready));
+                if *startup_ok != expected_startup || !*duplicate_rejected {
+                    return Err(fail("switchboard.startup", "a duplicate Ready was accepted as startup/output".into()));
+                }
+            }
+            (Step::ClientEof { script }, StepObs::ClientEof { stdin, closed, completed }) => {
+                let mut expected = script.clone();
+                if !expected.is_empty() && !expected.ends_with(b"\n") { expected.push(b'\n'); }
+                if *completed || !*closed || stdin != &expected {
+                    return Err(fail("switchboard.final-newline", "client stdin EOF/newline behavior differs from the model".into()));
+                }
+            }
+            (Step::ClientOutput { frames, .. }, StepObs::ClientOutput { ready, stdout, stderr, status, error }) => {
+                let mut expected_ready = false;
+                let mut expected_stdout: Vec<u8> = Vec::new();
+                let mut expected_stderr: Vec<u8> = Vec::new();
+                let mut expected_status = None;
+                let mut expected_error = false;
+                let mut output_phase = false;
+                for frame in frames {
+                    if !output_phase {
+                        match frame {
+                            Value::Ping => {}
+                            Value::Ready => { expected_ready = true; output_phase = true; }
+                            Value::Error(_) => { expected_error = true; break; }
+                            _ => { expected_error = true; break; }
+                        }
+                    } else {
+                        match frame {
+                            Value::Ping => {}
+                            Value::Stdout(bytes) => expected_stdout.extend(bytes),
+                            Value::Stderr(bytes) => expected_stderr.extend(bytes),
+                            Value::Exit(code) => { expected_status = Some(*code); break; }
+                            Value::Error(_) => { expected_error = true; break; }
+                            _ => { expected_error = true; break; }
+                        }
+                    }
+                }
+                if expected_status.is_none() && !expected_error {
+                    expected_error = true; // EOF before Ready or Exit is not successful completion.
+                }
+                if ready != &expected_ready || stdout != &expected_stdout || stderr != &expected_stderr
+                    || status != &expected_status || error != &expected_error
+                {
+                    return Err(fail("switchboard.status", "client output/status differs from the independent model".into()));
+                }
+            }
+            (Step::PipeEcho { input }, StepObs::Pipe { stdout, stderr, exit, started }) => {
+                let expected = PipeObs {
+                    stdout: [b"OUT_LIVE\n".as_slice(), input].concat(),
+                    stderr: b"ERR_LIVE\n".to_vec(),
+                    exit: Some(23),
+                    started: true,
+                };
+                expect_pipe(&expected, stdout, stderr, exit, started, &fail)?;
+            }
+            (Step::PipeExit, StepObs::PipeExit { exit, broken_stdin, started }) => {
+                if !*started || *exit != Some(23) || !*broken_stdin {
+                    return Err(fail("switchboard.status", "broken stdin replaced or masked the real nonzero exit".into()));
+                }
+            }
+            (Step::PipeSignal, StepObs::Pipe { exit, started, .. }) => {
+                if !*started || *exit != Some(143) {
+                    return Err(fail("switchboard.status", "real signal status was not mapped to 128+signal".into()));
+                }
+            }
+            (Step::PipeQuiet, StepObs::Pipe { stdout, stderr, exit, started }) => {
+                if !*started || *exit != Some(0) || stdout != b"quiet" || !stderr.is_empty() {
+                    return Err(fail("switchboard.quiet", "lack of shell output was treated as a command failure".into()));
+                }
+            }
+            (Step::Concurrent { first, second }, StepObs::Concurrent { first: one, second: two }) => {
+                expect_echo(first, one, &fail)?;
+                expect_echo(second, two, &fail)?;
+            }
+            (Step::Terminal { size, resize }, StepObs::Terminal {
+                started, merged, stderr, exit, initial_size_seen, resized_seen,
+            }) => {
+                let initial = format!("{} {}", size.rows, size.cols);
+                let resized = resize.map(|size| format!("{} {}", size.rows, size.cols));
+                if !*started || *exit != Some(23) || !*initial_size_seen
+                    || !contains(merged, initial.as_bytes()) || !contains(merged, b"42")
+                {
+                    return Err(fail("switchboard.startup", "terminal session did not reach its real exit with initial size".into()));
+                }
+                if let Some(marker) = resized {
+                    if !*resized_seen || !contains(merged, marker.as_bytes()) || !contains(merged, b"43") {
+                        return Err(fail("switchboard.status", "terminal resize was not observed by the real shell".into()));
+                    }
+                }
+                if !stderr.is_empty() {
+                    return Err(fail("switchboard.stream-separation", "native terminal output was split into stderr".into()));
+                }
+            }
+            (Step::RealStartup, StepObs::RealStartup { ready, stdout, exit, error }) => {
+                if !*ready || *exit != Some(23) || !contains(stdout, b"READY_OK") || error.is_some() {
+                    return Err(fail("switchboard.startup", "Ready did not follow actual child startup and exit".into()));
+                }
+            }
+            (Step::OpenOrder, StepObs::OpenOrder { rejected, ready_sent }) => {
+                if !*rejected || *ready_sent {
+                    return Err(fail("switchboard.open-order", "an invalid opening frame started a shell or sent Ready".into()));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            (Step::TerminalEof, StepObs::TerminalEof { closed_input, exited }) => {
+                if !*closed_input || !*exited {
+                    return Err(fail("switchboard.terminal-eof", "terminal EOF did not cancel and reap the owned child".into()));
+                }
+            }
+            _ => return Err(fail("switchboard.startup", "observation kind mismatch".into())),
+        }
+    }
+    Ok(())
+}
+
+fn expect_pipe(
+    expected: &PipeObs,
+    stdout: &[u8],
+    stderr: &[u8],
+    exit: &Option<i32>,
+    started: &bool,
+    fail: &impl Fn(&str, String) -> Failure,
+) -> Result<(), Failure> {
+    if started != &expected.started || exit != &expected.exit
+        || stdout != expected.stdout.as_slice() || stderr != expected.stderr.as_slice()
+    {
+        return Err(fail("switchboard.stream-separation", "pipe bytes/status differ from the independent model".into()));
+    }
+    Ok(())
+}
+
+fn expect_echo(input: &[u8], observed: &PipeObs, fail: &impl Fn(&str, String) -> Failure) -> Result<(), Failure> {
+    let expected = PipeObs {
+        stdout: [b"OUT_LIVE\n".as_slice(), input].concat(),
+        stderr: b"ERR_LIVE\n".to_vec(),
+        exit: Some(23),
+        started: true,
+    };
+    expect_pipe(&expected, &observed.stdout, &observed.stderr, &observed.exit, &observed.started, fail)
+}
+
+pub fn seeds() -> Vec<Case> {
+    let ready = encode_model(&Value::Ready).unwrap();
+    let error = encode_model(&Value::Error("denied".to_owned())).unwrap();
+    let stdout = encode_model(&Value::Stdout(b"OUT\n".to_vec())).unwrap();
+    let exit = encode_model(&Value::Exit(23)).unwrap();
+    let mut two_ready = ready.clone();
+    two_ready.extend_from_slice(&ready);
+    let mut output = stdout;
+    output.extend_from_slice(&exit);
+    vec![
+        Case { steps: vec![Step::Startup { parts: split(&ready, &[2, 4]) }] },
+        Case { steps: vec![Step::Startup { parts: vec![ready.clone()] }] },
+        Case { steps: vec![Step::Startup { parts: vec![error] }] },
+        Case { steps: vec![Step::DuplicateReady { parts: vec![two_ready] }] },
+        Case { steps: vec![Step::OutputPump { parts: split(&output, &[1, 6, 8]) }] },
+        Case { steps: vec![Step::ClientEof { script: b"last".to_vec() }] },
+        Case { steps: vec![Step::ClientEof { script: b"last\n".to_vec() }] },
+        Case { steps: vec![Step::ClientOutput {
+            frames: vec![
+                Value::Ping,
+                Value::Ready,
+                Value::Stdout(vec![0, 255]),
+                Value::Stderr(b"error".to_vec()),
+                Value::Ping,
+                Value::Exit(23),
+            ],
+            chunk: 1,
+        }] },
+        Case { steps: vec![Step::PipeEcho { input: b"after eof".to_vec() }] },
+        Case { steps: vec![Step::PipeExit] },
+        Case { steps: vec![Step::PipeSignal] },
+        Case { steps: vec![Step::PipeQuiet] },
+        Case { steps: vec![Step::Terminal { size: Size { rows: 24, cols: 80 }, resize: Some(Size { rows: 50, cols: 132 }) }] },
+        Case { steps: vec![Step::TerminalEof] },
+        Case { steps: vec![Step::RealStartup] },
+        Case { steps: vec![Step::OpenOrder] },
+        Case { steps: vec![Step::Concurrent { first: b"one".to_vec(), second: b"two".to_vec() }] },
+    ]
+}
+
+fn split(bytes: &[u8], boundaries: &[usize]) -> Vec<Vec<u8>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for boundary in boundaries {
+        if *boundary > start && *boundary < bytes.len() {
+            parts.push(bytes[start..*boundary].to_vec());
+            start = *boundary;
+        }
+    }
+    parts.push(bytes[start..].to_vec());
+    parts
+}
+
+pub fn generate(seed: u64, count: usize) -> Vec<Case> {
+    let mut random = Random(seed | 1);
+    (0..count).map(|_| {
+        let mut steps = Vec::new();
+        for _ in 0..1 + random.below(3) {
+            steps.push(match random.below(8) {
+                0 => {
+                    let ready = encode_model(&Value::Ready).unwrap();
+                    Step::Startup { parts: split(&ready, &[1 + random.below(3), 3 + random.below(2)]) }
+                }
+                1 => {
+                    let mut bytes = encode_model(&Value::Stdout(
+                        (0..1 + random.below(16)).map(|_| random.below(256) as u8).collect(),
+                    )).unwrap();
+                    bytes.extend(encode_model(&Value::Exit(random.below(40) as i32)).unwrap());
+                    let cut = 1 + random.below(4);
+                    Step::OutputPump { parts: split(&bytes, &[cut]) }
+                }
+                2 => Step::ClientEof {
+                    script: (0..random.below(32)).map(|_| (b'a' + random.below(26) as u8) as u8).collect(),
+                },
+                3 => Step::PipeEcho {
+                    input: (0..random.below(24)).map(|_| (b'a' + random.below(26) as u8) as u8).collect(),
+                },
+                4 => Step::PipeQuiet,
+                5 => Step::PipeExit,
+                6 => Step::Terminal { size: Size { rows: 24, cols: 80 }, resize: Some(Size { rows: 40, cols: 100 }) },
+                7 if random.below(2) == 0 => Step::RealStartup,
+                _ => Step::Concurrent {
+                    first: b"first".to_vec(),
+                    second: b"second".to_vec(),
+                },
+            });
+        }
+        Case { steps }
+    }).collect()
+}
+
+#[cfg(target_os = "linux")]
+struct Identity(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Identity {
+    fn open(pid: u32) -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: pidfd_open retains this exact live process identity.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
+        assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+        Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn wait(&self) {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd retained until poll completes.
+        let result = unsafe { libc::poll(&mut fd, 1, 5_000) };
+        assert_eq!(result, 1, "terminal child survived session cleanup");
+        assert_ne!(fd.revents & libc::POLLIN, 0);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzz_ir_pipe_feeder_crosses_bounded_buffer_and_joins_children() {
+        super::super::support::install_mint(|engine| engine.task_spawner());
+        for len in [246, 247, 4096] {
+            let input: Vec<u8> = (0..len).map(|index| (index % 256) as u8).collect();
+            let second: Vec<u8> = input.iter().rev().copied().collect();
+            let case = Case { steps: vec![
+                Step::PipeEcho { input: input.clone() },
+                Step::Concurrent { first: input, second },
+            ] };
+            // Materialized replay, not regeneration; run checks exact stdout,
+            // stderr, Exit(23), and returns only after all process owners join.
+            let saved = serde_json::to_vec(&case).unwrap();
+            let replay: Case = serde_json::from_slice(&saved).unwrap();
+            replay.run().unwrap();
+        }
+    }
+
+    #[test]
+    fn fuzz_ir_client_eof_distinguishes_startup_output_and_remote_status() {
+        super::super::support::install_mint(|engine| engine.task_spawner());
+        for (frames, ready, status, error) in [
+            (vec![Value::Ping], false, None, true),
+            (vec![Value::Ping, Value::Ping], false, None, true),
+            (vec![Value::Ready], true, None, true),
+            (vec![Value::Ready, Value::Stdout(b"partial".to_vec())], true, None, true),
+            (vec![Value::Ping, Value::Ready, Value::Stdout(b"out".to_vec()),
+                Value::Stderr(b"err".to_vec()), Value::Exit(23)], true, Some(23), false),
+        ] {
+            let case = Case { steps: vec![Step::ClientOutput { frames, chunk: 1 }] };
+            let observation = case.run().unwrap();
+            let StepObs::ClientOutput { ready: actual_ready, status: actual_status, error: actual_error, .. }
+                = &observation.steps[0] else { unreachable!() };
+            assert_eq!((*actual_ready, *actual_status, *actual_error), (ready, status, error));
+            let mut corrupted = observation.clone();
+            let StepObs::ClientOutput { error, .. } = &mut corrupted.steps[0] else { unreachable!() };
+            *error = !*error;
+            assert_eq!(check(&case, &corrupted).unwrap_err().invariant, "switchboard.status");
+        }
+    }
+}

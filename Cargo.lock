@@ -2719,9 +2719,8 @@ dependencies = [
 
 [[package]]
 name = "noq-proto"
-version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c01a35be3ed37558c8db69554419f24eff8a63599b54f711bbe3863ec727c47d"
+version = "1.5.0"
+source = "git+https://github.com/n0-computer/noq?rev=3ff2822f9e6ef327501f75cd6bc0f7d0f3e9b76a#3ff2822f9e6ef327501f75cd6bc0f7d0f3e9b76a"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -4176,6 +4175,7 @@ dependencies = [
  "proptest",
  "proptest-state-machine",
  "serde",
+ "serde_json",
  "syn 2.0.119",
  "tracing",
  "web-time 0.2.4",
@@ -4205,6 +4205,8 @@ version = "0.1.0"
 dependencies = [
  "parking_lot",
  "proptest",
+ "serde",
+ "serde_json",
  "swactor",
  "tokio",
  "web-time 1.1.0",
@@ -4284,7 +4286,6 @@ dependencies = [
  "distribution",
  "iroh",
  "iroh-driver",
- "iroh-relay",
  "libc",
  "parking_lot",
  "proptest",
@@ -4294,7 +4295,26 @@ dependencies = [
  "swactor-engine",
  "swactor-process",
  "swactor-transport",
+ "switchboard-e2e-fuzz",
  "telemetry",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "switchboard-e2e-fuzz"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "iroh",
+ "iroh-relay",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "swactor",
+ "swactor-engine",
+ "swactor-process",
  "tokio",
  "windows-sys 0.61.2",
 ]

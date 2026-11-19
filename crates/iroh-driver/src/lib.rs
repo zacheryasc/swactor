@@ -46,3 +46,6 @@ pub use telemetry_transport::{
     spawn_subscription_writer, write_available_subscription, write_event, write_pull_request,
     write_subscription_until_closed,
 };
+
+#[cfg(test)]
+mod fuzz_ir;
