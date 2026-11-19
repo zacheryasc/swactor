@@ -25,6 +25,7 @@ const MAX_ROUND_TRIP: usize = 16;
 pub enum Value {
     Open { target: String },
     OpenTerminal { target: String, rows: u16, cols: u16 },
+    Exec { target: String, program: String, args: Vec<String> },
     Resize { rows: u16, cols: u16 },
     Describe,
     Name(String),
@@ -151,6 +152,18 @@ fn validate_value(value: &Value, allow_invalid: bool) -> Result<(), String> {
         }
     };
     match value {
+        Value::Exec { target, program, args } => {
+            let size = args.iter().try_fold(6 + target.len() + program.len(), |size, arg| {
+                size.checked_add(2)?.checked_add(arg.len())
+            }).ok_or("exec size overflow")?;
+            if size > MODEL_MAX_DATA + 1 {
+                return Err("exec payload exceeds modelled boundary".into());
+            }
+            if !allow_invalid && encode_model(value).is_err() {
+                return Err("invalid exec".into());
+            }
+            Ok(())
+        }
         Value::Open { target } | Value::OpenTerminal { target, .. } | Value::ForgetName { name: target } => {
             if !allow_invalid && (target.is_empty() || target.len() > 256) {
                 return Err("invalid node selector".into());
@@ -183,6 +196,18 @@ fn model_encode_all(frames: &[Value]) -> Result<Vec<u8>, String> {
 /// `protocol.rs` decisions.
 pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
     let (tag, len) = match value {
+        Value::Exec { target, program, args } => {
+            if target.is_empty() || target.len() > 256 || program.is_empty()
+                || program.contains('\0') || args.len() > u16::MAX as usize
+                || args.iter().any(|arg| arg.contains('\0'))
+            {
+                return Err(());
+            }
+            let len = args.iter().try_fold(6 + target.len() + program.len(), |len, arg| {
+                len.checked_add(2)?.checked_add(arg.len())
+            }).ok_or(())?;
+            (14u8, len)
+        }
         Value::Open { target } => {
             if target.is_empty() || target.len() > 256 { return Err(()); }
             (0u8, target.len())
@@ -221,6 +246,17 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
     bytes.push(tag);
     bytes.extend_from_slice(&(len as u32).to_be_bytes());
     match value {
+        Value::Exec { target, program, args } => {
+            for text in [target, program] {
+                bytes.extend_from_slice(&(text.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(text.as_bytes());
+            }
+            bytes.extend_from_slice(&(args.len() as u16).to_be_bytes());
+            for arg in args {
+                bytes.extend_from_slice(&(arg.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(arg.as_bytes());
+            }
+        }
         Value::Open { target } | Value::ForgetName { name: target } => bytes.extend_from_slice(target.as_bytes()),
         Value::OpenTerminal { target, rows, cols } => {
             bytes.extend_from_slice(&rows.to_be_bytes());
@@ -316,9 +352,42 @@ pub fn decode_model(bytes: &[u8]) -> Result<(Option<Value>, usize), ()> {
             if !(1..=256).contains(&declared) { return Err(()); }
             Value::ForgetName { name: text(declared)? }
         }
+        14 => {
+            let mut fields = take(declared)?;
+            let target = exec_text(&mut fields)?;
+            let program = exec_text(&mut fields)?;
+            if target.is_empty() || target.len() > 256 || program.is_empty() || program.contains('\0') {
+                return Err(());
+            }
+            let argc = exec_u16(&mut fields)?;
+            // Each argument requires at least its length word.
+            if argc > fields.len() / 2 { return Err(()); }
+            let mut args = Vec::with_capacity(argc);
+            for _ in 0..argc {
+                let arg = exec_text(&mut fields)?;
+                if arg.contains('\0') { return Err(()); }
+                args.push(arg);
+            }
+            if !fields.is_empty() { return Err(()); }
+            Value::Exec { target, program, args }
+        }
         _ => return Err(()),
     };
     Ok((Some(frame), 5 + declared))
+}
+
+fn exec_u16(fields: &mut &[u8]) -> Result<usize, ()> {
+    let word = fields.get(..2).ok_or(())?;
+    let value = u16::from_be_bytes([word[0], word[1]]) as usize;
+    *fields = &fields[2..];
+    Ok(value)
+}
+
+fn exec_text(fields: &mut &[u8]) -> Result<String, ()> {
+    let len = exec_u16(fields)?;
+    let text = std::str::from_utf8(fields.get(..len).ok_or(())?).map_err(|_| ())?.to_owned();
+    *fields = &fields[len..];
+    Ok(text)
 }
 
 fn decode_all_model(bytes: &[u8], frames: &mut Vec<Value>) -> Result<bool, ()> {
@@ -338,6 +407,7 @@ fn decode_all_model(bytes: &[u8], frames: &mut Vec<Value>) -> Result<bool, ()> {
 
 fn from_protocol(frame: Frame) -> Value {
     match frame {
+        Frame::Exec { target, program, args } => Value::Exec { target, program, args },
         Frame::Open { target } => Value::Open { target },
         Frame::OpenTerminal { target, size } => Value::OpenTerminal { target, rows: size.rows, cols: size.cols },
         Frame::Resize(size) => Value::Resize { rows: size.rows, cols: size.cols },
@@ -430,6 +500,9 @@ fn observe_op(op: &Op) -> StepObs {
 
 fn to_protocol(value: &Value) -> Frame {
     match value {
+        Value::Exec { target, program, args } => Frame::Exec {
+            target: target.clone(), program: program.clone(), args: args.clone(),
+        },
         Value::Open { target } => Frame::Open { target: target.clone() },
         Value::OpenTerminal { target, rows, cols } => Frame::OpenTerminal {
             target: target.clone(),
@@ -645,6 +718,33 @@ fn reduce_value(value: &Value) -> Vec<Value> {
         candidates
     };
     match value {
+        Value::Exec { target, program, args } => {
+            if !target.is_empty() {
+                reduced.push(Value::Exec {
+                    target: truncate_text(target, target.len() / 2), program: program.clone(), args: args.clone(),
+                });
+            }
+            if !program.is_empty() {
+                reduced.push(Value::Exec {
+                    target: target.clone(), program: truncate_text(program, program.len() / 2), args: args.clone(),
+                });
+            }
+            if !args.is_empty() {
+                reduced.push(Value::Exec { target: target.clone(), program: program.clone(), args: Vec::new() });
+            }
+            // Bound reducer work even for thousands of empty arguments.
+            for index in (0..args.len()).take(4).chain(args.len().checked_sub(1)).collect::<std::collections::BTreeSet<_>>() {
+                let arg = &args[index];
+                let mut shorter = args.clone();
+                shorter.remove(index);
+                reduced.push(Value::Exec { target: target.clone(), program: program.clone(), args: shorter });
+                if !arg.is_empty() {
+                    let mut shorter = args.clone();
+                    shorter[index] = truncate_text(arg, arg.len() / 2);
+                    reduced.push(Value::Exec { target: target.clone(), program: program.clone(), args: shorter });
+                }
+            }
+        }
         Value::Open { target } | Value::Name(target) | Value::Error(target) => {
             if !target.is_empty() {
                 reduced.push(match value {
@@ -684,7 +784,7 @@ fn reduce_value(value: &Value) -> Vec<Value> {
 pub fn seeds() -> Vec<Case> {
     let mut malformed = Vec::new();
     for bytes in [
-        vec![14, 0, 0, 0, 0],
+        vec![15, 0, 0, 0, 0],
         vec![0, 0, 0, 0, 0],
         vec![2, 0, 0, 1, 1],
         vec![7, 0, 0, 0, 3],
@@ -720,8 +820,9 @@ pub fn seeds() -> Vec<Case> {
         Value::OpenTerminal { target: "terminal".into(), rows: 24, cols: 80 },
         Value::Resize { rows: 45, cols: 132 },
         Value::ForgetName { name: "old-computer".into() },
+        Value::Exec { target: "node".into(), program: "/bin/echo".into(), args: vec!["".into(), "$HOME; * ' \"\n".into(), "雪é".into()] },
     ];
-    vec![
+    let mut cases = vec![
         Case { ops: malformed },
         Case { ops: vec![Op::DecodeAll { bytes: partial, chunk: 1 }] },
         Case { ops: values.iter().cloned().map(Op::Encode).collect() },
@@ -734,13 +835,103 @@ pub fn seeds() -> Vec<Case> {
             Op::Encode(Value::OpenTerminal { target: "terminal".into(), rows: 0, cols: 80 }),
             Op::Encode(Value::ForgetName { name: String::new() }),
         ] },
-    ]
+    ];
+    cases.extend(exec_seeds());
+    cases
+}
+
+fn exec_value(variant: usize) -> Value {
+    let mut target = "n".to_owned();
+    let mut program = "p".to_owned();
+    let mut args = Vec::new();
+    match variant {
+        0 => args = vec!["".into(), "$HOME; * ' \"\n".into(), "雪é".into()],
+        1 => { target = "雪".repeat(85); program = "/路径/程序".into(); }
+        2 => args.push("x".repeat(MODEL_MAX_DATA - 10)),
+        3 => args.push("x".repeat(MODEL_MAX_DATA - 9)),
+        4 => program.clear(),
+        5 => program = "p\0q".into(),
+        6 => args.push("a\0b".into()),
+        7 => target.clear(),
+        8 => target = "n".repeat(257),
+        9 => args = vec![String::new(); (MODEL_MAX_DATA - 8) / 2],
+        10 => { target = "n".repeat(256); args.push(String::new()); }
+        _ => {}
+    }
+    Value::Exec { target, program, args }
+}
+
+// Literal baseline keeps malformed probes independent of encoder validation.
+fn exec_probe(variant: usize) -> Vec<u8> {
+    let mut payload = vec![0, 1, b'n', 0, 1, b'p', 0, 1, 0, 1, b'a'];
+    match variant {
+        0 => payload[2] = 0xff,
+        1 => payload[5] = 0xff,
+        2 => payload[10] = 0xff,
+        3 => payload[5] = 0,
+        4 => payload[10] = 0,
+        5 => payload[7] = 0,
+        6 => payload[7] = 2,
+        7 => { payload[6] = 0xff; payload[7] = 0xff; }
+        8 => payload.push(0),
+        9 => payload[9] = 2,
+        10 => payload[1] = 255,
+        11 => payload[4] = 255,
+        12 => payload.truncate(7),
+        13 => payload.truncate(9),
+        14 => payload.clear(),
+        15 => return vec![14, 0, 0, 0x40, 1],
+        16 => {
+            let mut wire = encode_model(&exec_value(0)).unwrap();
+            wire.pop();
+            return wire;
+        }
+        18 => payload = vec![0, 0, 0, 1, b'p', 0, 0],
+        19 => payload = vec![0, 1, b'n', 0, 0, 0, 0],
+        20 => {
+            payload = vec![1, 1];
+            payload.extend(std::iter::repeat_n(b'n', 257));
+            payload.extend_from_slice(&[0, 1, b'p', 0, 0]);
+        }
+        _ => return encode_model(&exec_value(0)).unwrap(),
+    }
+    let mut wire = vec![14];
+    wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    wire.extend(payload);
+    wire
+}
+
+fn exec_seeds() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for variant in 0..12 {
+        let value = exec_value(variant);
+        let mut ops = vec![Op::Encode(value.clone())];
+        if let Ok(bytes) = encode_model(&value) {
+            ops.push(Op::Decode { bytes, chunk: 1 });
+            ops.push(Op::RoundTrip { frames: vec![value, Value::StdinClosed, Value::Exit(0)], chunk: 3 });
+        }
+        cases.push(Case { ops });
+    }
+    for variant in 0..21 {
+        let bytes = exec_probe(variant);
+        let mut prefixed = encode_model(&exec_value(11)).unwrap();
+        prefixed.extend_from_slice(&bytes);
+        cases.push(Case { ops: vec![
+            Op::Decode { bytes, chunk: 1 },
+            Op::DecodeAll { bytes: prefixed, chunk: 2 },
+        ] });
+    }
+    let wire = exec_probe(17);
+    cases.push(Case { ops: (1..wire.len()).map(|end| Op::Decode {
+        bytes: wire[..end].to_vec(), chunk: 1,
+    }).collect() });
+    cases
 }
 
 pub fn generate(seed: u64, count: usize) -> Vec<Case> {
     let mut random = Random(seed | 1);
     (0..count).map(|_| {
-        let ops = (0..1 + random.below(8)).map(|_| match random.below(5) {
+        let ops = (0..1 + random.below(5)).map(|_| match random.below(5) {
             0 => Op::Encode(random_value(&mut random)),
             1 => {
                 let bytes = random_wire(&mut random);
@@ -775,8 +966,9 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
 }
 
 fn random_wire(random: &mut Random) -> Vec<u8> {
-    match random.below(4) {
+    match random.below(5) {
         0 => encode_model(&random_value(random)).unwrap_or_else(|()| vec![0]),
+        4 => exec_probe(random.below(21)),
         1 => {
             let value = random_value(random);
             let mut bytes = encode_model(&value).unwrap_or_default();
@@ -799,7 +991,7 @@ fn random_value(random: &mut Random) -> Value {
         let len = random.below(max + 1);
         (0..len).map(|_| (b'a' + random.below(26) as u8) as char).collect::<String>()
     };
-    match random.below(14) {
+    match random.below(16) {
         0 => Value::Open { target: text(random, 12) },
         1 => Value::OpenTerminal { target: text(random, 8), rows: 1 + random.below(64) as u16, cols: 1 + random.below(64) as u16 },
         2 => Value::Resize { rows: 1 + random.below(64) as u16, cols: 1 + random.below(64) as u16 },
@@ -813,6 +1005,7 @@ fn random_value(random: &mut Random) -> Value {
         10 => Value::Error(text(random, 24)),
         11 => Value::StdinClosed,
         12 => Value::Ping,
+        13 | 14 => exec_value(random.below(12)),
         _ => {
             let len = 1 + random.below(12);
             Value::ForgetName { name: "n".repeat(len) }
@@ -823,6 +1016,29 @@ fn random_value(random: &mut Random) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fuzz_ir_exec_literal_arguments_negative_oracle_and_replay() {
+        let case = Case { ops: vec![Op::RoundTrip {
+            frames: vec![exec_value(0)], chunk: 1,
+        }] };
+        let serialized = serde_json::to_vec(&case).unwrap();
+        let replay: Case = serde_json::from_slice(&serialized).unwrap();
+        let mut observed = replay.run().unwrap();
+        let StepObs::RoundTrip { frames, .. } = &mut observed.steps[0] else { unreachable!() };
+        let Value::Exec { args, .. } = &mut frames[0] else { unreachable!() };
+        args.remove(0);
+        assert_eq!(check(&replay, &observed).unwrap_err().invariant, "switchboard.frame-fields");
+        assert!(!replay.reductions().is_empty());
+        assert_eq!(encode_model(&exec_value(2)).unwrap().len(), MODEL_MAX_DATA + 5);
+        assert!(encode_model(&exec_value(3)).is_err());
+        for variant in 0..21 {
+            if variant != 17 {
+                assert!(decode_model(&exec_probe(variant)).is_err(), "probe {variant}");
+            }
+        }
+        for seed in exec_seeds() { seed.validate().unwrap(); }
+    }
 
     #[test]
     fn fuzz_ir_frame_partial_read_is_never_counted_twice() {

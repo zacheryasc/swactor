@@ -97,15 +97,23 @@ impl Service {
     pub(crate) async fn request(&self, recv: &mut (impl AsyncRead + Unpin), send: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         let request = self.clock.timeout(Duration::from_secs(10), read_frame(recv)).await
             .map_err(|_| anyhow::anyhow!("shell request timed out"))??.context("shell request closed")?;
-        let (target, size) = match request {
+        let (target, size, exec) = match request {
             Frame::Describe => { write_frame(send, &Frame::Name(self.name.clone())).await?; return Ok(()); }
-            Frame::Open { target } => (target, None),
-            Frame::OpenTerminal { target, size } => (target, Some(size)),
-            _ => bail!("expected a shell open request"),
+            Frame::Open { target } => (target, None, None),
+            Frame::OpenTerminal { target, size } => (target, Some(size), None),
+            Frame::Exec { target, program, args } => (target, None, Some((program, args))),
+            _ => bail!("expected a shell or exec open request"),
         };
         ensure!(target == self.driver.listen_addr(), "shell request targets another node");
+        let spec = match exec {
+            Some((command, args)) => ProcessSpec {
+                command, args, env: Default::default(), working_dir: None,
+                label: Some("remote-exec".to_owned()),
+            },
+            None => shell_spec(&self.shell, size.is_some()),
+        };
         let mut session = start_session(
-            self.clock.blocking_work_sender(), shell_spec(&self.shell, size.is_some()), size,
+            self.clock.blocking_work_sender(), spec, size,
         )?;
         match session.events.recv().await.context("remote shell ended before starting")? {
             ProcessOutput::Started { .. } => {}
@@ -188,32 +196,30 @@ impl Service {
     #[cfg(not(test))]
     async fn local_session(&self, mut stream: LocalStream) -> Result<()> {
         let result = async {
-            let request = self.clock.timeout(Duration::from_secs(10), read_frame(&mut stream)).await
-                .map_err(|_| anyhow::anyhow!("local shell request timed out"))??;
-            let (target, size) = match request {
-                Some(Frame::Open { target }) => (target, None),
-                Some(Frame::OpenTerminal { target, size }) => (target, Some(size)),
-                Some(Frame::ForgetName { name }) => {
-                    self.update_name(name, None).await?;
+            let mut request = self.clock.timeout(Duration::from_secs(10), read_frame(&mut stream)).await
+                .map_err(|_| anyhow::anyhow!("local shell request timed out"))??
+                .context("local shell request closed")?;
+            let (target, terminal) = match &mut request {
+                Frame::Open { target } | Frame::Exec { target, .. } => (target, false),
+                Frame::OpenTerminal { target, .. } => (target, true),
+                Frame::ForgetName { name } => {
+                    self.update_name(std::mem::take(name), None).await?;
                     write_frame(&mut stream, &Frame::Ready).await?;
                     return Ok(());
                 }
-                _ => bail!("expected a shell open request"),
+                _ => bail!("expected a shell or exec open request"),
             };
-            let peer = self.resolve(&target).await?;
+            let peer = self.resolve(target).await?;
+            *target = peer.to_string();
             // Install before open_bi or any fallible/async startup handoff.
             let connection = ConnectionGuard(self.dial(peer).await?);
             let (mut send, mut recv) = connection.0.open_bi().await?;
-            let open = match size {
-                Some(size) => Frame::OpenTerminal { target: peer.to_string(), size },
-                None => Frame::Open { target: peer.to_string() },
-            };
-            write_frame(&mut send, &open).await?;
+            write_frame(&mut send, &request).await?;
             self.await_startup(&mut recv, &mut stream).await?;
             write_frame(&mut stream, &Frame::Ready).await?;
             let (mut local_read, mut local_write) = tokio::io::split(&mut stream);
             tokio::select! {
-                result = forward_input(&mut local_read, &mut send, size.is_some()) => result,
+                result = forward_input(&mut local_read, &mut send, terminal) => result,
                 result = self.forward_output(&mut recv, &mut local_write) => result,
             }
         }.await;
@@ -590,6 +596,8 @@ mod tests {
             for frame in [
                 Frame::Stdin(b"bad".to_vec()), Frame::Open { target: "wrong-node".to_owned() },
                 Frame::OpenTerminal { target: "wrong-node".to_owned(), size: TerminalSize { rows: 24, cols: 80 } },
+                Frame::Exec { target: "wrong-node".to_owned(), program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "exit 0".to_owned()] },
             ] {
                 let mut bytes = Vec::new();
                 write_frame(&mut bytes, &frame).await.unwrap();

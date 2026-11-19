@@ -205,6 +205,40 @@ Unsupported replay is non-success, never a product failure to shrink. Optional
 campaigns report attempted/completed/unsupported separately;
 `SWITCHBOARD_COMPONENT_FUZZ_REQUIRE_SUPPORTED=1` requires every selected case.
 
+### Native exec extension
+
+The Switchboard frame and session languages now include direct exec. The frame
+model independently encodes/decodes executable and argument boundaries, rejects
+malformed/count/length/NUL/trailing-data cases, and retains bounded generation,
+replay and reduction. Session programs drive the real `Service::request` and
+client input pump: literal/empty/Unicode arguments, binary stdin without newline
+completion, separate output streams, selected exit status, spawn failure and
+Linux owned-process/descendant cancellation. Corrupted-history tests exercise
+the exec oracles. Generator version is 2; saved version-1-schema cases still replay.
+
+Verification on Linux:
+
+```sh
+SWITCHBOARD_COMPONENT_FUZZ_SEED=20261119 \
+SWITCHBOARD_COMPONENT_FUZZ_CASES=16 \
+SWITCHBOARD_COMPONENT_FUZZ_REQUIRE_SUPPORTED=1 \
+SWITCHBOARD_COMPONENT_FUZZ_CORPUS_DIR=/tmp/switchboard-exec-ir-corpus \
+  cargo test --locked -p switchboard --bin switchboard -- --nocapture
+```
+
+Observed: 44 tests passed; 167/167 behavioral programs completed with no
+unsupported cases. Saved cases and observations:
+`/tmp/switchboard-exec-ir-corpus/switchboard-component-491-1795112127362261071`.
+
+An isolated native CLI smoke run also passed 25 checks using disposable operator
+and member identities and a private loopback relay. It exercised literal argv,
+binary EOF at frame boundaries and 1,048,577 bytes, stdout/stderr and nonzero/signal
+status, missing executable, ID/name selection, malformed CLI/oversized requests,
+upload/download, three concurrent copies, exec invoked under a real PTY while
+retaining remote pipes, cancellation with a retained pidfd, subsequent recovery,
+and unchanged legacy piped connect. The throwaway runner and script were removed;
+permanent exec regressions remain in the frame/session IRs and CLI/protocol tests.
+
 ## E2E composition
 
 Historical Linux production campaigns passed with clean reported cleanup

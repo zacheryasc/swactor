@@ -267,6 +267,33 @@ key bindings, with predictive suggestions disabled when supported. Piped PowerSh
 uses `-NoLogo -NoProfile -InputFormat Text -OutputFormat Text -Command -`. Unix uses
 `$SHELL` or `/bin/sh`, adding `-i` for interactive sessions.
 
+### Direct execution and streaming files
+
+```sh
+switchboard exec linux-demo -- printf '%s\n' 'one literal argument'
+printf 'input bytes' | switchboard exec linux-demo -- cat
+# Shell interpretation is explicit:
+switchboard exec linux-demo -- sh -c 'uname -a; exit 23'
+# Download and upload (ordinary streaming copies, not atomic file replacement):
+switchboard exec linux-demo -- cat /remote/file > local-file
+switchboard exec linux-demo -- sh -c 'cat > "$1"' sh /remote/file < local-file
+```
+
+`exec` uses the same operator authorization, pinned device names, and session
+ownership as `connect`. It executes the program and arguments directly, without
+implicit shell parsing or expansion, and always uses pipes—even from a terminal.
+The `--` separator and program are required. Stdin is byte-exact: EOF closes it
+without appending a newline; stdout/stderr remain separate and the CLI returns the
+program's exit status. Disconnect cancels the owned process tree; requests are
+never automatically replayed.
+
+The program inherits the member service account, environment, working directory,
+and PATH lookup. Program/argument text must be UTF-8 without NUL; empty arguments
+are preserved. The complete opening payload is bounded to 16 KiB. Upgrade both
+operator and member before using `exec`; older nodes reject the new request.
+Streaming uploads can overwrite destinations and leave partial files on failure.
+No resume, metadata preservation, directory protocol, or port forwarding is added.
+
 ### Reliability and isolated fleet tests
 
 The [Switchboard behavior contract](apps/switchboard/SWITCHBOARD_SPEC.md) defines

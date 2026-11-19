@@ -1,6 +1,7 @@
 //! `session`: real shell pumps and real child sessions. Synthetic duplexes
 //! exercise watchdog/partial-read boundaries; pipe and terminal steps use
-//! actual `/bin/sh` children through the production session API.
+//! actual `/bin/sh` children. Native exec steps enter through `Service::request`
+//! and the CLI input pump, with independent argv, byte-stream, and exit models.
 
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +48,9 @@ pub enum Step {
     RealStartup,
     OpenOrder,
     Concurrent { first: Vec<u8>, second: Vec<u8> },
+    Exec { args: Vec<String>, input: Vec<u8>, status: u8 },
+    ExecCancel,
+    ExecMissing,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -82,6 +86,15 @@ pub enum StepObs {
     TerminalEof { closed_input: bool, exited: bool },
     RealStartup { ready: bool, stdout: Vec<u8>, exit: Option<i32>, error: Option<String> },
     OpenOrder { rejected: bool, ready_sent: bool },
+    Exec {
+        ready: bool,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        exit: Option<i32>,
+        output_failed: bool,
+        request_failed: bool,
+    },
+    ExecCancel { ready: bool, request_failed: bool, exited: bool, descendants: usize },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -152,6 +165,14 @@ impl Case {
                         return Err("pipe input exceeds 4096 bytes".into());
                     }
                 }
+                Step::Exec { args, input, .. } => {
+                    if args.len() > 16 || args.iter().any(|arg| arg.len() > 256 || arg.contains('\0')) {
+                        return Err("exec needs at most 16 NUL-free arguments of at most 256 bytes".into());
+                    }
+                    if input.len() > MAX_INPUT_BYTES {
+                        return Err("exec input exceeds 4096 bytes".into());
+                    }
+                }
                 Step::Concurrent { first, second } => {
                     if first.len() > MAX_INPUT_BYTES || second.len() > MAX_INPUT_BYTES {
                         return Err("pipe input exceeds 4096 bytes".into());
@@ -166,7 +187,7 @@ impl Case {
                     }
                 }
                 Step::PipeExit | Step::PipeSignal | Step::PipeQuiet | Step::TerminalEof
-                | Step::RealStartup | Step::OpenOrder => {}
+                | Step::RealStartup | Step::OpenOrder | Step::ExecCancel | Step::ExecMissing => {}
             }
         }
         Ok(())
@@ -186,7 +207,7 @@ impl Case {
         let blocking = clock.blocking_work_sender();
         let needs_service = self.steps.iter().any(|step| matches!(step,
             Step::Startup { .. } | Step::OutputPump { .. } | Step::DuplicateReady { .. }
-                | Step::RealStartup | Step::OpenOrder));
+                | Step::RealStartup | Step::OpenOrder | Step::Exec { .. } | Step::ExecCancel | Step::ExecMissing));
         let service = if needs_service { Some(test_service(&engine, tasks.clone())?) } else { None };
         let slot: Arc<Mutex<Option<Result<Observation, Failure>>>> = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&slot);
@@ -303,6 +324,20 @@ async fn run(
             Step::TerminalEof => observe_terminal_eof(blocking).await?,
             Step::RealStartup => observe_real_startup(service).await?,
             Step::OpenOrder => observe_open_order(service).await?,
+            Step::Exec { args, input, status } => {
+                // Only this fixed script is interpreted. Generated values are
+                // separate argv entries, never executable shell source.
+                let mut command_args = vec![
+                    "-c".to_owned(),
+                    "code=$1; shift; printf 'EXEC_OUT\\000'; for arg do printf '%s\\000' \"$arg\"; done; printf 'EXEC_ERR\\000' >&2; /bin/cat; exit \"$code\"".to_owned(),
+                    "switchboard-fuzz-exec".to_owned(),
+                    status.to_string(),
+                ];
+                command_args.extend(args.iter().cloned());
+                observe_exec(service, "/bin/sh", command_args, input).await?
+            }
+            Step::ExecMissing => observe_exec(service, "/dev/null/switchboard-fuzz-exec", Vec::new(), &[]).await?,
+            Step::ExecCancel => observe_exec_cancel(service).await?,
             Step::Concurrent { first, second } => {
                 let (first, second) = tokio::join!(
                     pipe_echo(blocking, first),
@@ -403,7 +438,7 @@ async fn observe_client_eof(script: &[u8]) -> Result<StepObs, Failure> {
         }
         (stdin, closed)
     };
-    let send = forward_input(&mut input, &mut writer);
+    let send = forward_input(&mut input, &mut writer, true);
     let (completed, (stdin, closed)) = tokio::select! {
         result = send => (true, { let _ = result; (Vec::new(), false) }),
         output = receive => (false, output),
@@ -639,6 +674,112 @@ async fn observe_real_startup(service: Option<&Service>) -> Result<StepObs, Fail
     Ok(StepObs::RealStartup { ready, stdout, exit, error })
 }
 
+async fn observe_exec(
+    service: Option<&Service>, program: &str, args: Vec<String>, input: &[u8],
+) -> Result<StepObs, Failure> {
+    let service = service.ok_or_else(|| Failure::new("switchboard.exec", "missing shell service fixture"))?;
+    let opening = encode_model(&Value::Exec { target: service.driver.listen_addr(), program: program.to_owned(), args })
+        .map_err(|()| Failure::new("invalid_case", "exec frame"))?;
+    let (mut request_writer, mut request_reader) = tokio::io::duplex(256);
+    let (mut response_reader, mut response_writer) = tokio::io::duplex(256);
+    let request = async move {
+        let result = service.request(&mut request_reader, &mut response_writer).await;
+        drop(response_writer);
+        result
+    };
+    let client = async move {
+        request_writer.write_all(&opening).await
+            .map_err(|error| Failure::new("switchboard.exec", error.to_string()))?;
+        let ready = await_ready(&mut response_reader).await.is_ok();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit = None;
+        let mut output_failed = !ready;
+        if ready {
+            let mut input = input;
+            tokio::select! {
+                result = forward_input(&mut input, &mut request_writer, false) => {
+                    return Err(Failure::new("switchboard.exec-eof", format!("stdin pump preempted remote exit: {result:?}")));
+                }
+                result = forward_output(&mut response_reader, &mut stdout, &mut stderr) => {
+                    match result {
+                        Ok(code) => exit = Some(code),
+                        Err(_) => output_failed = true,
+                    }
+                }
+            }
+        }
+        Ok(StepObs::Exec { ready, stdout, stderr, exit, output_failed, request_failed: false })
+    };
+    let (request, client) = tokio::join!(request, client);
+    let mut observation = client?;
+    if let StepObs::Exec { request_failed, .. } = &mut observation {
+        *request_failed = request.is_err();
+    }
+    Ok(observation)
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn observe_exec_cancel(_service: Option<&Service>) -> Result<StepObs, Failure> {
+    Err(Failure::new("unsupported_capability", "exec cancellation identity checks require Linux pidfds"))
+}
+
+#[cfg(target_os = "linux")]
+async fn observe_exec_cancel(service: Option<&Service>) -> Result<StepObs, Failure> {
+    let service = service.ok_or_else(|| Failure::new("switchboard.exec-cancel", "missing shell service fixture"))?;
+    // The owned shell and its ordinary process-group descendant both remain
+    // live until cancellation. The sleep also bounds a broken cleanup path.
+    let opening = encode_model(&Value::Exec {
+        target: service.driver.listen_addr(),
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "/bin/sleep 10 & child=$!; printf '%s %s\\n' \"$$\" \"$child\"; wait \"$child\"".to_owned(),
+        ],
+    }).map_err(|()| Failure::new("invalid_case", "exec cancellation frame"))?;
+    let (mut request_writer, mut request_reader) = tokio::io::duplex(256);
+    let (mut response_reader, mut response_writer) = tokio::io::duplex(256);
+    let request = async move {
+        let result = service.request(&mut request_reader, &mut response_writer).await;
+        drop(response_writer);
+        result
+    };
+    let client = async move {
+        request_writer.write_all(&opening).await
+            .map_err(|error| Failure::new("switchboard.exec-cancel", error.to_string()))?;
+        let ready = await_ready(&mut response_reader).await.is_ok();
+        let mut identities = Vec::new();
+        if ready {
+            let mut bytes = Vec::new();
+            while !bytes.contains(&b'\n') {
+                match read_frame(&mut response_reader).await {
+                    Ok(Some(Frame::Stdout(part))) if bytes.len() + part.len() <= 64 => bytes.extend(part),
+                    _ => return Err(Failure::new("switchboard.exec-cancel", "missing bounded process identity line")),
+                }
+            }
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| Failure::new("switchboard.exec-cancel", error.to_string()))?;
+            let pids = text.split_whitespace().map(str::parse::<u32>).collect::<Result<Vec<_>, _>>()
+                .map_err(|error| Failure::new("switchboard.exec-cancel", error.to_string()))?;
+            if pids.len() != 2 || pids.contains(&0) || pids[0] == pids[1] {
+                return Err(Failure::new("switchboard.exec-cancel", "expected distinct leader and descendant identities"));
+            }
+            identities.extend(pids.into_iter().map(Identity::open));
+        }
+        // Unlike ordered stdin EOF, transport EOF cancels the whole request.
+        let cancelled_at = std::time::Instant::now();
+        drop(request_writer);
+        Ok::<_, Failure>((ready, identities, cancelled_at))
+    };
+    let (request, client) = tokio::join!(request, client);
+    let (ready, identities, cancelled_at) = client?;
+    let descendants = identities.len().saturating_sub(1);
+    // Natural expiry of the bounded fixture must not masquerade as cancellation.
+    let exited = identities.len() == 2 && identities.iter().all(Identity::exited)
+        && cancelled_at.elapsed() < std::time::Duration::from_secs(5);
+    Ok(StepObs::ExecCancel { ready, request_failed: request.is_err(), exited, descendants })
+}
+
 async fn observe_open_order(service: Option<&Service>) -> Result<StepObs, Failure> {
     let service = service.ok_or_else(|| Failure::new("switchboard.open-order", "missing shell service fixture"))?;
     let mut rejected = true;
@@ -708,6 +849,7 @@ fn frame_value(frame: Frame) -> Value {
     match frame {
         Frame::Open { target } => Value::Open { target },
         Frame::OpenTerminal { target, size } => Value::OpenTerminal { target, rows: size.rows, cols: size.cols },
+        Frame::Exec { target, program, args } => Value::Exec { target, program, args },
         Frame::Resize(size) => Value::Resize { rows: size.rows, cols: size.cols },
         Frame::Describe => Value::Describe,
         Frame::Name(name) => Value::Name(name),
@@ -762,6 +904,24 @@ fn reduce_step(step: &Step) -> Vec<Step> {
             }
             if *chunk > 1 {
                 reduced.push(Step::ClientOutput { frames: frames.clone(), chunk: 1 });
+            }
+        }
+        Step::Exec { args, input, status } => {
+            for index in 0..args.len() {
+                let mut shorter = args.clone();
+                shorter.remove(index);
+                reduced.push(Step::Exec { args: shorter, input: input.clone(), status: *status });
+                if !args[index].is_empty() {
+                    let mut shorter = args.clone();
+                    shorter[index] = args[index].chars().take(args[index].chars().count() / 2).collect();
+                    reduced.push(Step::Exec { args: shorter, input: input.clone(), status: *status });
+                }
+            }
+            if !input.is_empty() {
+                reduced.push(Step::Exec { args: args.clone(), input: input[..input.len() / 2].to_vec(), status: *status });
+            }
+            if *status != 0 {
+                reduced.push(Step::Exec { args: args.clone(), input: input.clone(), status: 0 });
             }
         }
         Step::PipeEcho { input } if input.len() > 1 => {
@@ -858,6 +1018,33 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                     || status != &expected_status || error != &expected_error
                 {
                     return Err(fail("switchboard.status", "client output/status differs from the independent model".into()));
+                }
+            }
+            (Step::Exec { args, input, status }, StepObs::Exec {
+                ready, stdout, stderr, exit, output_failed, request_failed,
+            }) => {
+                // Independently model argv boundaries as NUL-terminated byte
+                // strings, followed by the exact binary stdin (without LF).
+                let mut expected = b"EXEC_OUT\0".to_vec();
+                for arg in args {
+                    expected.extend_from_slice(arg.as_bytes());
+                    expected.push(0);
+                }
+                expected.extend_from_slice(input);
+                if !*ready || *output_failed || *request_failed || *exit != Some(i32::from(*status))
+                    || stdout != &expected || stderr != b"EXEC_ERR\0"
+                {
+                    return Err(fail("switchboard.exec", "literal argv, binary EOF, separate streams, or exit differed from the model".into()));
+                }
+            }
+            (Step::ExecMissing, StepObs::Exec { ready, stdout, stderr, exit, output_failed, request_failed }) => {
+                if *ready || !stdout.is_empty() || !stderr.is_empty() || exit.is_some() || !*output_failed || !*request_failed {
+                    return Err(fail("switchboard.exec-startup", "failed executable was admitted or reported successful completion".into()));
+                }
+            }
+            (Step::ExecCancel, StepObs::ExecCancel { ready, request_failed, exited, descendants }) => {
+                if !*ready || !*request_failed || !*exited || *descendants != 1 {
+                    return Err(fail("switchboard.exec-cancel", "transport cancellation did not terminate the exec leader and descendant".into()));
                 }
             }
             (Step::PipeEcho { input }, StepObs::Pipe { stdout, stderr, exit, started }) => {
@@ -992,6 +1179,16 @@ pub fn seeds() -> Vec<Case> {
         Case { steps: vec![Step::RealStartup] },
         Case { steps: vec![Step::OpenOrder] },
         Case { steps: vec![Step::Concurrent { first: b"one".to_vec(), second: b"two".to_vec() }] },
+        Case { steps: vec![Step::Exec {
+            args: vec!["", "two words", "'single' \"double\"", "; | & < > * ? $HOME $(printf injected) `printf injected`", "雪λ字", "line\nbreak", "--flag"]
+                .into_iter().map(str::to_owned).collect(),
+            input: vec![0, 255, 128, b'\r', b'\n', b'x'],
+            status: 23,
+        }] },
+        Case { steps: vec![Step::Exec { args: Vec::new(), input: Vec::new(), status: 0 }] },
+        Case { steps: vec![Step::Exec { args: vec!["".to_owned()], input: vec![0; MAX_INPUT_BYTES], status: 255 }] },
+        Case { steps: vec![Step::ExecMissing] },
+        Case { steps: vec![Step::ExecCancel] },
     ]
 }
 
@@ -1013,7 +1210,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
     (0..count).map(|_| {
         let mut steps = Vec::new();
         for _ in 0..1 + random.below(3) {
-            steps.push(match random.below(8) {
+            steps.push(match random.below(12) {
                 0 => {
                     let ready = encode_model(&Value::Ready).unwrap();
                     Step::Startup { parts: split(&ready, &[1 + random.below(3), 3 + random.below(2)]) }
@@ -1036,6 +1233,16 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                 5 => Step::PipeExit,
                 6 => Step::Terminal { size: Size { rows: 24, cols: 80 }, resize: Some(Size { rows: 40, cols: 100 }) },
                 7 if random.below(2) == 0 => Step::RealStartup,
+                8 | 9 => {
+                    let literals = ["", "a b", "'\"", ";|&<>", "*?[x]", "$HOME", "$(printf injected)", "`printf injected`", "雪λ", "a\nb", "\\", "--"];
+                    Step::Exec {
+                        args: (0..random.below(9)).map(|_| literals[random.below(literals.len())].to_owned()).collect(),
+                        input: (0..random.below(513)).map(|_| random.below(256) as u8).collect(),
+                        status: random.below(256) as u8,
+                    }
+                }
+                10 => Step::ExecMissing,
+                11 => Step::ExecCancel,
                 _ => Step::Concurrent {
                     first: b"first".to_vec(),
                     second: b"second".to_vec(),
@@ -1059,13 +1266,16 @@ impl Identity {
         Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
     }
 
-    fn wait(&self) {
+    fn exited(&self) -> bool {
         use std::os::fd::AsRawFd;
         let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd retained until poll completes.
         let result = unsafe { libc::poll(&mut fd, 1, 5_000) };
-        assert_eq!(result, 1, "terminal child survived session cleanup");
-        assert_ne!(fd.revents & libc::POLLIN, 0);
+        result == 1 && fd.revents & libc::POLLIN != 0
+    }
+
+    fn wait(&self) {
+        assert!(self.exited(), "terminal child survived session cleanup");
     }
 }
 
@@ -1113,5 +1323,91 @@ mod tests {
             *error = !*error;
             assert_eq!(check(&case, &corrupted).unwrap_err().invariant, "switchboard.status");
         }
+    }
+
+    #[test]
+    fn fuzz_ir_exec_replay_checks_literal_arguments_binary_eof_and_oracle() {
+        super::super::support::install_mint(|engine| engine.task_spawner());
+        for (len, status) in [(0, 0), (1, 1), (246, 23), (247, 127), (4096, 255)] {
+            let case = Case { steps: vec![Step::Exec {
+                args: vec!["", "two words", "'single' \"double\"", ";|&<>*?", "$HOME", "$(printf injected)", "`printf injected`", "雪λ", "a\nb"]
+                    .into_iter().map(str::to_owned).collect(),
+                input: (0..len).map(|index| (index % 256) as u8).collect(),
+                status,
+            }] };
+            let saved = serde_json::to_vec(&case).unwrap();
+            let replay: Case = serde_json::from_slice(&saved).unwrap();
+            let observation = replay.run().unwrap();
+            for field in 0..6 {
+                let mut corrupted = observation.clone();
+                let StepObs::Exec { ready, stdout, stderr, exit, output_failed, request_failed } = &mut corrupted.steps[0]
+                    else { unreachable!() };
+                match field {
+                    0 => *ready = false,
+                    1 => stdout.push(b'\n'),
+                    2 => stderr.clear(),
+                    3 => *exit = Some((i32::from(status) + 1) % 256),
+                    4 => *output_failed = true,
+                    _ => *request_failed = true,
+                }
+                assert_eq!(check(&replay, &corrupted).unwrap_err().invariant, "switchboard.exec");
+            }
+            for reduction in replay.reductions() {
+                reduction.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_ir_exec_failed_spawn_and_cancellation_have_independent_oracles() {
+        super::super::support::install_mint(|engine| engine.task_spawner());
+        let missing = Case { steps: vec![Step::ExecMissing] };
+        let observation = missing.run().unwrap();
+        for field in 0..6 {
+            let mut corrupted = observation.clone();
+            let StepObs::Exec { ready, stdout, stderr, exit, output_failed, request_failed } = &mut corrupted.steps[0]
+                else { unreachable!() };
+            match field {
+                0 => *ready = true,
+                1 => stdout.push(0),
+                2 => stderr.push(0),
+                3 => *exit = Some(0),
+                4 => *output_failed = false,
+                _ => *request_failed = false,
+            }
+            assert_eq!(check(&missing, &corrupted).unwrap_err().invariant, "switchboard.exec-startup");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let cancel = Case { steps: vec![Step::ExecCancel] };
+            let observation = cancel.run().unwrap();
+            for field in 0..4 {
+                let mut corrupted = observation.clone();
+                let StepObs::ExecCancel { ready, request_failed, exited, descendants } = &mut corrupted.steps[0]
+                    else { unreachable!() };
+                match field {
+                    0 => *ready = false,
+                    1 => *request_failed = false,
+                    2 => *exited = false,
+                    _ => *descendants = 0,
+                }
+                assert_eq!(check(&cancel, &corrupted).unwrap_err().invariant, "switchboard.exec-cancel");
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_ir_exec_validation_bounds_generated_data() {
+        for (args, input) in [
+            (vec!["nul\0argument".to_owned()], Vec::new()),
+            (vec!["x".repeat(257)], Vec::new()),
+            (vec![String::new(); 17], Vec::new()),
+            (Vec::new(), vec![0; MAX_INPUT_BYTES + 1]),
+        ] {
+            assert!(Case { steps: vec![Step::Exec { args, input, status: 0 }] }.validate().is_err());
+        }
+        Case { steps: vec![Step::Exec {
+            args: vec!["雪".repeat(85); 16], input: vec![0; MAX_INPUT_BYTES], status: 255,
+        }] }.validate().unwrap();
     }
 }

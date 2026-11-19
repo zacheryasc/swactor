@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u32 = 1;
-const GENERATOR_VERSION: u32 = 1;
+const GENERATOR_VERSION: u32 = 2;
 const MAX_CASE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SHRINK_ATTEMPTS: usize = 40;
 const MAX_ADDITIONAL_CASES: u64 = 16;

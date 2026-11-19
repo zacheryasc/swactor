@@ -84,8 +84,10 @@ mod build_info;
 const HELP: &str = "Switchboard — a standalone swactor node\n\
 Usage: switchboard [identity] [OPTIONS]\n\
        switchboard connect <computer>\n\
+       switchboard exec <computer> -- <program> [args...]\n\
        switchboard forget-name <computer>\n\
   connect COMPUTER         Open an interactive terminal (redirected I/O uses ordinary pipes)\n\
+  exec COMPUTER -- PROGRAM [ARG...]  Execute directly with byte-exact pipes (no shell expansion)\n\
   forget-name COMPUTER     Explicitly remove a remembered name-to-key binding\n\
   identity                 Create/load the identity and print its public node ID, then exit\n\
   --state PATH             Identity directory (default: per-user application data)\n\
@@ -320,12 +322,22 @@ fn main() -> Result<()> {
         println!("{}", build_info::VERSION);
         return Ok(());
     }
-    if matches!(first.as_deref(), Some("connect" | "forget-name")) {
+    if matches!(first.as_deref(), Some("connect" | "exec" | "forget-name")) {
         let forget_name = first.as_deref() == Some("forget-name");
+        let execute = first.as_deref() == Some("exec");
         let usage = if forget_name { "usage: switchboard forget-name <computer>" }
+            else if execute { "usage: switchboard exec <computer> -- <program> [args...]" }
             else { "usage: switchboard connect <computer>" };
         let target = args.next().context(usage)?;
-        ensure!(args.next().is_none(), "{usage}");
+        let exec = if execute {
+            ensure!(args.next().as_deref() == Some("--"), "{usage}");
+            let program = args.next().context(usage)?;
+            ensure!(!program.is_empty(), "{usage}");
+            Some((program, args.collect()))
+        } else {
+            ensure!(args.next().is_none(), "{usage}");
+            None
+        };
         // The CLI has one I/O worker but no node identity, transport, or actors.
         // All async execution still belongs to the engine substrate.
         let engine = Engine::new(
@@ -341,7 +353,7 @@ fn main() -> Result<()> {
             observation.result = Some(tokio::select! {
                 result = async {
                     if forget_name { shell_cli::forget_name(target).await.map(|()| 0) }
-                    else { shell_cli::run(target, &blocking).await }
+                    else { shell_cli::run(target, exec, &blocking).await }
                 } => result,
                 result = stop_signal() => result.map(|()| 130),
             }.map_err(|error| format!("{error:#}")));
