@@ -21,6 +21,15 @@ thread count, or wire implementation.
 - Enrollment remains public in this contract. It is not an authenticated invitation
   system, and knowing the public bootstrap is not proof of installation approval.
   Existing transport allow lists and shell authorization remain separate checks.
+- Telemetry authority is separate from enrollment. The operator MUST NOT serve
+  network telemetry pulls; members MUST serve them only to the authenticated
+  pinned operator. Their local read-only dashboards remain available.
+- Before publishing collected telemetry, Switchboard MUST match the stream's
+  node ID to the authenticated member key and constrain every initial or late
+  channel declaration to that stream and lifetime. A mismatch MUST NOT modify
+  another source's catalog, frames, or replay position.
+- Automatic collectors, concurrent member pulls, and per-stream catalogs MUST
+  be bounded. Pull-request and answer-header reads MUST have finite deadlines.
 - Cross-member application access, a VPN interface, DNS integration, replicated
   controllers, and automatic operator election are outside this contract.
 

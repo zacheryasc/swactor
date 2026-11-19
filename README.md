@@ -165,6 +165,48 @@ relay certificates are no longer implicitly trusted. Plain HTTP loopback relays
 remain supported for isolated tests. Switchboard does not alter relay-server
 configuration.
 
+### Persistent Linux services
+
+The operator and members run the same foreground executable; the operator role
+comes from its retained identity matching `bootstrap.json`, not a separate
+orchestrator program. Install the executable and bootstrap together in a stable
+directory outside the build tree. Keep private state separate from releases and
+preserve `identity.key`, `names.json` (operator), and `telemetry-generation`.
+
+Use the host's existing supervisor rather than assuming systemd:
+
+- **systemd:** `Type=simple`, an explicit account, `UMask=0077`,
+  `Restart=on-failure`, and `KillMode=control-group`. User services need lingering
+  to run before login and after logout.
+- **SysV:** a boot-enabled init script plus a real respawning supervisor such as
+  `daemon(1)`. A backgrounded process alone does not provide restart supervision.
+  Put the service tree in a dedicated cgroup and clean it on stop/restart.
+- **OpenWrt:** an enabled `/etc/rc.common` service with `USE_PROCD=1`,
+  `procd_set_param respawn`, and stdout/stderr directed to the system log.
+
+Set `HOME`, the shell path, and the state path explicitly. The operator CLI must
+run as the same user with the same application-data environment as the daemon:
+its control socket is per-user, even when `--state` overrides identity storage.
+Shells inherit the service account's privileges; root members expose root shells
+to the operator. Keep dashboards on loopback. A running service without a usable
+route and DNS to its relay cannot join the fleet.
+
+Before relying on an installation, verify a shell and its exit status, then
+restart the service and check autonomous reconnection with unchanged public IDs.
+Verify new member IDs through the installation channel before trusting names;
+public enrollment and first-use names are not device approval.
+
+Switchboard's network telemetry policy is separate from the generic telemetry
+crate: members serve only their pinned operator, and the operator does not serve
+network telemetry pulls. Public enrollment does not grant telemetry access.
+Collected stream IDs must match the authenticated member's public key; initial
+and subsequently declared channels must belong to that same stream/lifetime.
+Malformed or foreign-source declarations are rejected before dashboard publication.
+Switchboard bounds automatic collectors (32), concurrent member pulls (4), channels
+per stream (256), and request/header waits (10 seconds). These application limits
+are not a comprehensive transport-level denial-of-service defense. The local
+dashboard remains readable by local users and should stay bound to loopback.
+
 ### Interactive shells and redirected I/O
 
 Keep the operator node running with its existing key, then use a separate client:

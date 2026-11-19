@@ -33,6 +33,7 @@ mod cluster;
 mod cli_terminal;
 #[cfg(not(test))]
 mod telemetry;
+mod telemetry_access;
 mod generation;
 mod lifecycle;
 #[cfg(any(not(test), unix))]

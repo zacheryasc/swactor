@@ -305,6 +305,27 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
     ),
     timing(
         "switchboard",
+        "telemetry_access::serve::{closure#0}::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        2,
+        "authenticated telemetry request-stream and request-body read deadlines",
+    ),
+    timing(
+        "switchboard",
+        "telemetry_access::collect::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "member telemetry QUIC connection establishment deadline",
+    ),
+    timing(
+        "switchboard",
+        "telemetry_access::pull::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        2,
+        "member telemetry answer-header and external stream read deadlines",
+    ),
+    timing(
+        "switchboard",
         "local_control::platform::connect::{closure#0}",
         "tokio::time::sleep",
         1,

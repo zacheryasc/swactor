@@ -10,14 +10,15 @@ use ::telemetry::{
 };
 use anyhow::Result;
 use dashboard::{DashboardHandle, RemoteTelemetry};
-use distribution::types::{MemberState, NodeId as PeerId};
+use distribution::types::MemberState;
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
-use iroh_driver::{IrohDriver, TELEMETRY_ALPN, spawn_pull_server};
+use iroh_driver::{IrohDriver, TELEMETRY_ALPN};
 use serde_json::json;
 use swactor::runtime::Runtime;
 use swactor_engine::{EngineHandle, TaskSpawner};
 
 use crate::cluster::Membership;
+use crate::telemetry_access;
 
 pub struct NodeTelemetry {
     endpoint: Arc<TelemetryEndpoint>,
@@ -89,7 +90,7 @@ impl NodeTelemetry {
             "switchboard.node",
             ChannelContent::JsonRecord { schema: None },
         );
-        let remote = RemoteTelemetry::new(tasks, engine, driver.endpoint(), dashboard);
+        let remote = RemoteTelemetry::new(tasks, engine, driver.endpoint(), dashboard.clone());
         remote.observe_local(&self.endpoint);
         // Independent engine-owned samplers keep blocking OS/GPU queries off
         // the membership loop. A slow probe cannot stall the other channels.
@@ -120,13 +121,18 @@ impl NodeTelemetry {
         let mut ingress = driver.ingress_changed();
         let started = Instant::now();
         let is_operator = driver.node_id().0 == *operator.as_bytes();
+        let pull_slots = Arc::new(tokio::sync::Semaphore::new(telemetry_access::MAX_PULL_SESSIONS));
+        let collection_engine = engine.clone();
         membership.mark_changed();
         tasks.spawn(async move {
-            let mut subscriptions = BTreeMap::<PeerId, u64>::new();
-            let mut next_subscription = 0;
+            let _local = remote;
+            let mut subscriptions = BTreeMap::new();
             loop {
                 for (_, connection) in driver.drain_accepted_for_alpn(TELEMETRY_ALPN) {
-                    spawn_pull_server(&connection_tasks, connection, self.endpoint.clone());
+                    telemetry_access::serve(
+                        &connection_tasks, &collection_engine, connection, self.endpoint.clone(),
+                        operator, is_operator, &pull_slots,
+                    );
                 }
                 tokio::select! {
                     result = ingress.changed() => {
@@ -135,15 +141,12 @@ impl NodeTelemetry {
                     result = membership.changed(), if is_operator => {
                         if result.is_err() { return; }
                         let members = membership.borrow_and_update();
-                        subscriptions.retain(|peer, subscription| {
-                            let alive = members.get(peer) == Some(&MemberState::Alive);
-                            if !alive { remote.unsubscribe(0, *subscription); }
-                            alive
-                        });
+                        subscriptions.retain(|peer, _| members.get(peer) == Some(&MemberState::Alive));
                         for (peer, state) in members.iter() {
                             if *state != MemberState::Alive || *peer == driver.node_id() {
                                 continue;
                             }
+                            if subscriptions.len() >= telemetry_access::MAX_COLLECTORS { break; }
                             if let std::collections::btree_map::Entry::Vacant(entry) = subscriptions.entry(*peer) {
                                 let key = PublicKey::from_bytes(&peer.0).expect("authenticated node identity");
                                 // These are collector keys, not orchestration run/node identities.
@@ -151,14 +154,16 @@ impl NodeTelemetry {
                                 if let Some(relay) = &relay {
                                     address = address.with_relay_url(relay.clone());
                                 }
-                                remote.subscribe(address, 0, next_subscription);
-                                entry.insert(next_subscription);
-                                next_subscription += 1;
+                                entry.insert(telemetry_access::collect(
+                                    &connection_tasks, &collection_engine, driver.endpoint(), address,
+                                    dashboard.clone(),
+                                ));
                             }
                         }
                     }
                     tick = ticks.recv() => {
                         if tick.is_none() { return; }
+                        for collector in subscriptions.values() { collector.retry(); }
                         let statuses = driver.join_statuses();
                         let members = membership.borrow();
                         let mut visible: BTreeSet<_> = statuses.keys().chain(members.keys()).copied().collect();
