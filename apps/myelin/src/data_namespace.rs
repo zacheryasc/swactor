@@ -15,7 +15,7 @@ use distribution::registry_actor::{RegistryIn, RegistryView};
 use distribution::transport_bridge::RouteView;
 use distribution::types::{DirectoryEntry, NodeId};
 use iroh_driver::{ActorRegistrar, ConnectionWatch, IrohBlobTransferSender, IrohDriver};
-use swactor::actor::{ActorAddress, ActorInterface, Ctx};
+use swactor::actor::ActorAddress;
 use swactor::runtime::{ExternalSender, Runtime};
 
 // TODO: Service? What?
@@ -250,94 +250,9 @@ impl NamespaceDiscovery for RegistryNamespaceDiscovery {
     }
 }
 
-struct NamespaceServicePublisher {
-    registry: ActorAddress,
-    view: RegistryView,
-    directory: ActorAddress,
-    timestamp: u64,
-    /// Persist until each peer acknowledges the exact current binding.
-    rebind: Vec<swactor_transport::NodeId>,
-}
-
-impl ActorInterface for NamespaceServicePublisher {
-    type Incoming = RegistryIn;
-    type Response = ();
-
-    fn handle(&mut self, ctx: &Ctx<'_>, message: RegistryIn) {
-        match message {
-            RegistryIn::NameAcknowledged { entry, peer } => {
-                let current = entry.name == DATA_DIRECTORY_SERVICE
-                    && entry.actor_addr == self.directory
-                    && !entry.tombstone
-                    && self
-                        .view
-                        .read()
-                        .expect("registry view poisoned")
-                        .entries
-                        .iter()
-                        .any(|current| {
-                            current.name == entry.name
-                                && current.actor_addr == entry.actor_addr
-                                && current.node_id == entry.node_id
-                                && current.timestamp == entry.timestamp
-                                && current.generation == entry.generation
-                                && !current.tombstone
-                        });
-                if current {
-                    self.rebind.retain(|pending| *pending != peer);
-                }
-            }
-            RegistryIn::RegisterNameAt {
-                name,
-                actor_addr,
-                timestamp,
-            } if name == DATA_DIRECTORY_SERVICE
-                && actor_addr == self.directory
-                && timestamp == self.timestamp =>
-            {
-                let published = self
-                    .view
-                    .read()
-                    .expect("registry view poisoned")
-                    .entries
-                    .iter()
-                    .any(|entry| {
-                        entry.name == DATA_DIRECTORY_SERVICE
-                            && !entry.tombstone
-                            && entry.actor_addr == self.directory
-                    });
-                if !published {
-                    let _ = ctx.send(
-                        self.registry,
-                        RegistryIn::RegisterNameAt {
-                            name: DATA_DIRECTORY_SERVICE.to_owned(),
-                            actor_addr: self.directory,
-                            timestamp: self.timestamp,
-                        },
-                    );
-                }
-                // Registry and transport observations retry outstanding recovery
-                // obligations; elapsed time never abandons a persisted worker.
-                if !self.rebind.is_empty() {
-                    let _ = ctx.send(
-                        self.registry,
-                        RegistryIn::DisseminateNameTo {
-                            name: DATA_DIRECTORY_SERVICE.to_owned(),
-                            peers: self.rebind.clone(),
-                            reply_to: ctx.self_addr(),
-                        },
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 pub(crate) struct DataNamespaceAuthority {
     service: DataNamespaceService,
-    _publication_wake: Arc<dyn Fn() + Send + Sync>,
-    _connection_watch: ConnectionWatch,
+    _publication: crate::orchestration::distribution_stack::RegistryServicePublication,
 }
 
 impl DataNamespaceAuthority {
@@ -382,52 +297,18 @@ impl DataNamespaceAuthority {
         let service_timestamp =
             RECOVERED_SERVICE_TIMESTAMP_BASE.saturating_add(service.authority_epoch());
         publisher.publish(directory, service_timestamp)?;
-        runtime
-            .send_to(
-                stack.actors.registry,
-                RegistryIn::RegisterNameAt {
-                    name: DATA_DIRECTORY_SERVICE.to_owned(),
-                    actor_addr: directory,
-                    timestamp: service_timestamp,
-                },
-            )
-            .map_err(|error| format!("publish data directory service: {error}"))?;
-        let service_publisher = runtime
-            .spawn(NamespaceServicePublisher {
-                registry: stack.actors.registry,
-                view: Arc::clone(&stack.registry_view),
+        let publication =
+            crate::orchestration::distribution_stack::RegistryServicePublication::start(
+                stack,
+                driver,
+                DATA_DIRECTORY_SERVICE,
                 directory,
-                timestamp: service_timestamp,
-                rebind: recovery_peers,
-            })
-            .map_err(|error| format!("spawn namespace service publisher: {error}"))?;
-        let sender = runtime.create_sender();
-        let publication_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = sender.send_to(
-                service_publisher,
-                RegistryIn::RegisterNameAt {
-                    name: DATA_DIRECTORY_SERVICE.to_owned(),
-                    actor_addr: directory,
-                    timestamp: service_timestamp,
-                },
-            );
-        });
-        runtime
-            .send_to(
-                stack.actors.registry,
-                RegistryIn::WatchName {
-                    name: DATA_DIRECTORY_SERVICE.to_owned(),
-                    changed: Arc::downgrade(&publication_wake),
-                },
-            )
-            .map_err(|error| format!("watch namespace publication: {error}"))?;
-        let connection_watch = driver
-            .connection_observer()
-            .watch_connections(publication_wake.clone());
+                service_timestamp,
+                recovery_peers,
+            )?;
         Ok(Self {
             service,
-            _publication_wake: publication_wake,
-            _connection_watch: connection_watch,
+            _publication: publication,
         })
     }
 
@@ -524,6 +405,7 @@ pub(crate) fn install_namespace_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swactor::actor::{ActorInterface, Ctx};
     use data_plane::namespace::{
         DataDirectoryActor, DataDirectoryOut, NamespaceError, NamespaceRequest,
         register_namespace_codecs,
@@ -613,136 +495,6 @@ mod tests {
                 .unwrap();
         }
         step(backend);
-    }
-
-    #[test]
-    fn recovery_acknowledgements_retire_only_exact_current_peer() {
-        use distribution::registry::{ClusterRegistry, RegistryConfig, RegistryEntry};
-
-        let owner = NodeId([1; 32]);
-        let first = NodeId([2; 32]);
-        let second = NodeId([3; 32]);
-        let (_engine, backend, stack) = node(owner);
-        let outbound = stack.runtime.new_inbox::<RegistryIn>().unwrap();
-        let entry = RegistryEntry {
-            name: DATA_DIRECTORY_SERVICE.to_owned(),
-            actor_addr: ActorAddress([4; 32]),
-            node_id: owner,
-            timestamp: RECOVERED_SERVICE_TIMESTAMP_BASE + 2,
-            generation: 2,
-            tombstone: false,
-        };
-        let mut registry = ClusterRegistry::new(RegistryConfig::default());
-        registry.merge(entry.clone());
-        let publisher = stack
-            .runtime
-            .spawn(NamespaceServicePublisher {
-                registry: *outbound.addr(),
-                view: Arc::new(std::sync::RwLock::new(registry.snapshot())),
-                directory: entry.actor_addr,
-                timestamp: entry.timestamp,
-                rebind: vec![first, second],
-            })
-            .unwrap();
-        let observe = || {
-            stack
-                .runtime
-                .send_to(
-                    publisher,
-                    RegistryIn::RegisterNameAt {
-                        name: DATA_DIRECTORY_SERVICE.to_owned(),
-                        actor_addr: entry.actor_addr,
-                        timestamp: entry.timestamp,
-                    },
-                )
-                .unwrap();
-            step(&backend);
-            outbound.try_recv()
-        };
-        let acknowledge = |entry: RegistryEntry, peer| {
-            stack
-                .runtime
-                .send_to(publisher, RegistryIn::NameAcknowledged { entry, peer })
-                .unwrap();
-        };
-        let mut stale = entry.clone();
-        stale.generation -= 1;
-        acknowledge(stale, first);
-        let mut stale = entry.clone();
-        stale.actor_addr = ActorAddress([5; 32]);
-        acknowledge(stale, first);
-        let mut stale = entry.clone();
-        stale.timestamp -= 1;
-        acknowledge(stale, first);
-        let mut stale = entry.clone();
-        stale.node_id = second;
-        acknowledge(stale, first);
-        let mut stale = entry.clone();
-        stale.name = "other-service".to_owned();
-        acknowledge(stale, first);
-        let mut stale = entry.clone();
-        stale.tombstone = true;
-        acknowledge(stale, first);
-        assert!(matches!(observe(),
-            Some(RegistryIn::DisseminateNameTo { peers, .. }) if peers == vec![first, second]
-        ));
-
-        acknowledge(entry.clone(), first);
-        acknowledge(entry.clone(), first);
-        acknowledge(entry.clone(), NodeId([9; 32]));
-        assert!(matches!(observe(),
-            Some(RegistryIn::DisseminateNameTo { peers, .. }) if peers == vec![second]
-        ));
-        acknowledge(entry.clone(), second);
-        assert!(
-            observe().is_none(),
-            "all exact peer ACKs retire directed recovery"
-        );
-    }
-
-    #[test]
-    fn missing_recovery_peer_remains_pending_until_acknowledged() {
-        use distribution::registry::{ClusterRegistry, RegistryConfig};
-
-        let owner = NodeId([1; 32]);
-        let peer = NodeId([2; 32]);
-        let (_engine, backend, stack) = node(owner);
-        let outbound = stack.runtime.new_inbox::<RegistryIn>().unwrap();
-        let directory = ActorAddress([4; 32]);
-        let mut registry = ClusterRegistry::new(RegistryConfig::default());
-        registry.register_at(DATA_DIRECTORY_SERVICE.to_owned(), directory, owner, 100, 1);
-        let publisher = stack
-            .runtime
-            .spawn(NamespaceServicePublisher {
-                registry: *outbound.addr(),
-                view: Arc::new(std::sync::RwLock::new(registry.snapshot())),
-                directory,
-                timestamp: 100,
-                rebind: vec![peer],
-            })
-            .unwrap();
-        for _ in 0..3 {
-            stack
-                .runtime
-                .send_to(
-                    publisher,
-                    RegistryIn::RegisterNameAt {
-                        name: DATA_DIRECTORY_SERVICE.to_owned(),
-                        actor_addr: directory,
-                        timestamp: 100,
-                    },
-                )
-                .unwrap();
-            step(&backend);
-            assert!(matches!(outbound.try_recv(),
-                Some(RegistryIn::DisseminateNameTo { peers, .. }) if peers == vec![peer]
-            ));
-        }
-        step(&backend);
-        assert!(
-            outbound.try_recv().is_none(),
-            "no observations means no retry work"
-        );
     }
 
     #[test]

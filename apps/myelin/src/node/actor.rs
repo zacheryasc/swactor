@@ -490,6 +490,16 @@ impl NodeAgentActor {
                         );
                         return None;
                     }
+                    ContextualNodeCommand::Query {
+                        request_id,
+                        reply_to,
+                    } if reply_to != self.orchestrator => (
+                        request_id,
+                        reply_to,
+                        ContextualProcessEventKind::ControlUnavailable {
+                            error: "contextual query targets a superseded orchestrator".to_owned(),
+                        },
+                    ),
                     command if self.contextual_controller.is_some() => {
                         let _ = ctx.send(
                             self.contextual_controller
@@ -558,6 +568,16 @@ impl NodeAgentActor {
         } = msg
         {
             if control_generation >= self.control_generation {
+                if orchestrator_actor != self.orchestrator
+                    && let Some(controller) = self.contextual_controller
+                {
+                    let _ = ctx.send(
+                        controller,
+                        ContextualProcessControllerIn::SupersedeOrchestrator {
+                            previous: self.orchestrator,
+                        },
+                    );
+                }
                 self.orchestrator = orchestrator_actor;
                 self.control_generation = control_generation;
             }

@@ -31,7 +31,7 @@ struct ExplorerStream {
 }
 
 impl LiveTelemetryExplorer {
-    fn ingest_at(&self, event: &FrameEvent, now: Instant) {
+    pub(crate) fn ingest_at(&self, event: &FrameEvent, now: Instant) {
         let mut state = self.state.write();
         let newest_life = state
             .streams
@@ -64,7 +64,7 @@ impl LiveTelemetryExplorer {
         prune_stale(&mut state.streams, now);
     }
 
-    fn snapshot_at(&self, now: Instant) -> Value {
+    pub(crate) fn snapshot_at(&self, now: Instant) -> Value {
         let mut state = self.state.write();
         prune_stale(&mut state.streams, now);
 

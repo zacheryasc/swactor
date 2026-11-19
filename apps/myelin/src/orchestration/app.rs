@@ -51,7 +51,6 @@ use crate::run_fsm::{RunConfig, RunId};
 use crate::run_plan::{GgufSource, TokenizerSource};
 use distribution::directory_actor::DirectoryIn;
 use distribution::node::DistributedNodeConfig;
-use distribution::registry_actor::RegistryIn;
 use distribution::transport_bridge::RouteBinder;
 use distribution::types::{MemberState, NodeId as DistNodeId};
 use iroh::{EndpointAddr, RelayMode};
@@ -459,7 +458,7 @@ where
             &stack,
             &driver,
             data_namespace_path,
-            recovery_swim_peers,
+            recovery_swim_peers.clone(),
         )?;
         let recovery_nodes = snapshot
             .nodes
@@ -718,6 +717,7 @@ where
                         bootstrap_command: None,
                     })
             });
+        let control_generation = state_dir.allocate_control_generation()?;
         let manual = ManualActorControl::new(
             manual_core,
             stack.runtime.clone(),
@@ -729,7 +729,7 @@ where
                 spec_builder,
                 config_validator: Some(config_validator),
                 offer_searcher,
-                control_generation: state_dir.allocate_control_generation()?,
+                control_generation,
             },
         );
         let orchestrator_actor = match stack.runtime.spawn(
@@ -754,16 +754,15 @@ where
         // tooling (the control endpoint route) needs it before any SSH
         // bootstrap has driven the spec builder.
         *live_orchestrator_actor.lock() = Some(orchestrator_actor);
-        stack
-            .runtime
-            .send_to(
-                stack.actors.registry,
-                RegistryIn::RegisterName {
-                    name: CONTROL_REGISTRY_NAME.to_owned(),
-                    actor_addr: orchestrator_actor,
-                },
-            )
-            .map_err(|error| format!("register manual control actor: {error}"))?;
+        let _control_publication =
+            crate::orchestration::distribution_stack::RegistryServicePublication::start(
+                &stack,
+                &driver,
+                CONTROL_REGISTRY_NAME,
+                orchestrator_actor,
+                control_generation,
+                recovery_swim_peers,
+            )?;
 
         let control_plugin = control::plugin(
             stack.runtime.clone(),

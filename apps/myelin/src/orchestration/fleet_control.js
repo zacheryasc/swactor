@@ -10,6 +10,7 @@
   let invalidated = false;
   let notifications = null;
   let requests = new AbortController();
+  let confirming = false;
   const page = document.getElementById('page');
   if (!page) return;
 
@@ -43,6 +44,8 @@
   }
 
   function confirmTermination(title, message, action) {
+    if (confirming) return false;
+    confirming = true;
     let dialog = document.getElementById(CONFIRM_ID);
     if (!dialog) {
       dialog = document.createElement('dialog');
@@ -65,7 +68,11 @@
     dialog.querySelector('[value="confirm"]').textContent = action;
     dialog.returnValue = 'cancel';
     return new Promise(resolve => {
-      dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
+      dialog.addEventListener('close', () => {
+        const accepted = dialog.returnValue === 'confirm';
+        confirming = false;
+        resolve(accepted);
+      }, { once: true });
       dialog.showModal();
     });
   }

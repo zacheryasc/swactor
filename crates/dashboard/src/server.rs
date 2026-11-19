@@ -61,7 +61,7 @@ pub(crate) async fn run_server_with_routes(state: AppState, address: SocketAddr,
         .expect("HTTP server error");
 }
 
-fn router(state: AppState) -> Router {
+pub(crate) fn router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/", get(root_page))
         .route("/events", get(frame_stream))
@@ -361,7 +361,9 @@ mod tests {
     #[tokio::test]
     async fn dashboard_listener_defaults_to_loopback() {
         let config = crate::DashboardConfig::default();
-        let listener = bind_listener(SocketAddr::new(config.bind, 0)).await.expect("bind dashboard listener");
+        let listener = bind_listener(SocketAddr::new(config.bind, 0))
+            .await
+            .expect("bind dashboard listener");
         let address = listener.local_addr().expect("read dashboard address");
         assert!(address.ip().is_loopback(), "dashboard bound to {address}");
     }

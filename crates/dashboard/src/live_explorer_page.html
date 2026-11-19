@@ -28,8 +28,8 @@ input{min-width:280px;font-weight:400}
 .pill.warn{color:var(--amber);border-color:var(--amber)}
 .pill.bad{color:var(--bad);border-color:var(--bad)}
 .metrics{display:grid;grid-template-columns:repeat(5,minmax(110px,1fr));gap:12px;margin-bottom:12px}
-.grid{display:grid;grid-template-columns:1fr 420px;gap:12px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--r);padding:14px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 420px;gap:12px}
+.card{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:var(--r);padding:14px}
 .label{font:600 10px var(--mono);color:var(--amber);text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px}
 .seg{position:relative;display:inline-flex;justify-content:flex-end;font:700 20px/1 var(--mono);color:var(--amber);font-variant-numeric:tabular-nums;letter-spacing:.05em}
 .seg::before{content:attr(data-ghost);position:absolute;right:0;top:0;color:var(--ghost)}

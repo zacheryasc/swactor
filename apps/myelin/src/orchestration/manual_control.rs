@@ -468,7 +468,15 @@ impl ManualControl {
         }
         let already_stopped = node.phase == NodePhase::Stopped;
         if !already_stopped {
-            if node.phase != NodePhase::Running && node.last_error.is_none() {
+            if matches!(
+                node.phase,
+                NodePhase::Requested
+                    | NodePhase::Creating
+                    | NodePhase::Bootstrapping
+                    | NodePhase::Joining
+                    | NodePhase::Acknowledging
+            ) && node.last_error.is_none()
+            {
                 node.last_error = Some("provision cancelled by Kill".to_owned());
             }
             node.phase = NodePhase::KillRequested;
@@ -664,7 +672,10 @@ impl ManualControl {
             .snapshot
             .node_mut(node_id)
             .ok_or_else(|| format!("terminal failure for unknown node {node_id}"))?;
-        if matches!(node.phase, NodePhase::Stopped | NodePhase::Orphan) {
+        if matches!(
+            node.phase,
+            NodePhase::Stopped | NodePhase::Orphan | NodePhase::KillRequested | NodePhase::Stopping
+        ) {
             return Ok(());
         }
         node.phase = NodePhase::KillRequested;
@@ -2649,6 +2660,41 @@ mod tests {
             ProviderReadiness::ready(),
         )
     }
+
+    #[test]
+    fn requested_shutdown_does_not_record_expected_provider_exit_as_failure() {
+        for phase in [
+            NodePhase::Running,
+            NodePhase::KillRequested,
+            NodePhase::Stopping,
+        ] {
+            let mut core = ready_core();
+            core.request_provision(
+                ProvisionRequest {
+                    command_id: "provision".to_owned(),
+                    count: 1,
+                    selected_offer_ids: Vec::new(),
+                    search_id: None,
+                    image: None,
+                },
+                None,
+                |node_id| Ok(spec(node_id)),
+            )
+            .unwrap();
+            core.snapshot.node_mut(1).unwrap().phase = phase;
+            let error = "provider process exited with status None";
+            core.terminal_failure(1, error.to_owned()).unwrap();
+            let node = core.snapshot.node(1).unwrap();
+            if phase == NodePhase::Running {
+                assert_eq!(node.phase, NodePhase::KillRequested);
+                assert_eq!(node.last_error.as_deref(), Some(error));
+            } else {
+                assert_eq!(node.phase, phase);
+                assert_eq!(node.last_error, None);
+            }
+        }
+    }
+
     #[test]
     fn read_model_exposes_configured_runtime_image() {
         let core = ManualControl::new(

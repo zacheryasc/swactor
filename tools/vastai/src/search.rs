@@ -26,6 +26,30 @@ pub async fn browse_offers(
     api_key: &str,
     criteria: &OfferBrowseCriteria,
 ) -> Result<Vec<Offer>, String> {
+    query_offers(client, base_url, api_key, criteria, None).await
+}
+
+/// Revalidate an exact ask rather than a representative from grouped search results.
+pub async fn find_offer(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    criteria: &OfferBrowseCriteria,
+    offer_id: u64,
+) -> Result<Option<Offer>, String> {
+    Ok(query_offers(client, base_url, api_key, criteria, Some(offer_id))
+        .await?
+        .into_iter()
+        .find(|offer| offer.id == offer_id))
+}
+
+async fn query_offers(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    criteria: &OfferBrowseCriteria,
+    offer_id: Option<u64>,
+) -> Result<Vec<Offer>, String> {
     // These are technical eligibility gates, not provisioning preferences.
     let mut query = serde_json::json!({
         "rentable": {"eq": true},
@@ -35,6 +59,11 @@ pub async fn browse_offers(
         "num_gpus": {"eq": 1},
         "limit": 5000,
     });
+    if let Some(offer_id) = offer_id {
+        // The returned `id` is an ask contract. Filtering the API's `id`
+        // field does not address it; grouped browsing can choose a sibling ask.
+        query["ask_contract_id"] = serde_json::json!({"eq": offer_id});
+    }
     if let Some(value) = criteria.min_reliability {
         query["reliability2"] = serde_json::json!({"gte": value});
     }
@@ -77,6 +106,13 @@ pub async fn browse_offers(
         })
         .filter(|offer| {
             gpu_query.is_none_or(|query| contains_ascii_case_insensitive(&offer.gpu_name, query))
+        })
+        // Vast can return totals above its query cap. Keep the operator's
+        // ceiling authoritative for the displayed and selectable lease price.
+        .filter(|offer| {
+            criteria
+                .max_dph_total
+                .is_none_or(|maximum| offer.dph_total <= maximum)
         })
         .collect::<Vec<_>>();
     offers.sort_by(|left, right| {
@@ -329,6 +365,62 @@ mod tests {
         .expect("browse offers");
 
         assert_eq!(offers.iter().map(|offer| offer.id).collect::<Vec<_>>(), [1]);
+    }
+
+    #[tokio::test]
+    async fn exact_ask_lookup_preserves_identity_and_operator_price_cap() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/bundles/"))
+            .respond_with(|request: &wiremock::Request| {
+                let query = request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == "q")
+                    .unwrap()
+                    .1;
+                let query: serde_json::Value = serde_json::from_str(&query).unwrap();
+                assert_eq!(query["compute_cap"], json!({"gte": 890}));
+                assert_eq!(query["rentable"], json!({"eq": true}));
+                assert!(query.get("id").is_none());
+                // Broad searches return another representative of the same machine.
+                let id = if query["ask_contract_id"] == json!({"eq": 2}) {
+                    2
+                } else {
+                    1
+                };
+                ResponseTemplate::new(200).set_body_json(json!({"offers": [offer(id, Some(10))]}))
+            })
+            .expect(4)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let mut criteria = OfferBrowseCriteria {
+            min_compute_cap: Some(890),
+            max_dph_total: Some(0.03),
+            ..OfferBrowseCriteria::default()
+        };
+        let broad = browse_offers(&client, &server.uri(), "secret", &criteria)
+            .await
+            .unwrap();
+        assert_eq!(broad[0].id, 1);
+        let exact = find_offer(&client, &server.uri(), "secret", &criteria, 2)
+            .await
+            .unwrap();
+        assert_eq!(exact.unwrap().id, 2);
+        assert!(
+            find_offer(&client, &server.uri(), "secret", &criteria, 3)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        criteria.max_dph_total = Some(0.01);
+        assert!(
+            find_offer(&client, &server.uri(), "secret", &criteria, 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
