@@ -207,6 +207,34 @@ per stream (256), and request/header waits (10 seconds). These application limit
 are not a comprehensive transport-level denial-of-service defense. The local
 dashboard remains readable by local users and should stay bound to loopback.
 
+### Live release procedure
+
+There is no repository-wide one-command deployer yet. Use this explicit release
+contract rather than deploying whichever executable happens to be in `target/`:
+
+1. Commit the tested changes and push the intended revision. Build with `--locked`
+   from that clean revision for each required Linux architecture.
+2. Freeze the binaries and public bootstrap in a release directory; record the
+   full `--version`, SHA-256 hashes, target identities, and service startup methods.
+3. Reach enrolled members through Switchboard. Stage the binary beside the live
+   executable, verify its hash and revision, preserve the prior executable, then
+   rename the staged file into place. Preserve keys, name pins and telemetry state.
+4. Restart with the host's existing supervisor. Expect existing sessions to end.
+   Schedule restarts outside the member's process group, or submit an asynchronous
+   service restart and verify reconnection rather than treating connection loss
+   as proof of failure or success.
+5. Verify the **running process's** revision, unchanged identity, and an exec
+   command with exact input/output and a nonzero exit status. Record per-host
+   results; restore the prior binary and restart if acceptance fails.
+
+An unprivileged system-service member can update without SSH when its account
+owns the installation directory and may restart only its own service. A root-owned
+sudoers rule can authorize the exact command
+`/usr/bin/systemctl --no-block restart switchboard.service`; keep the unit file
+root-owned and `User=switchboard`. This does not grant arbitrary root commands.
+Do not silently fall back to SSH: unavailable or insufficiently privileged targets
+remain pending unless that access is explicitly authorized.
+
 ### Interactive shells and redirected I/O
 
 Keep the operator node running with its existing key, then use a separate client:

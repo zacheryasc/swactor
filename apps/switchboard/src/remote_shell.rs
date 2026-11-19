@@ -396,6 +396,7 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R, writer: &mut W, terminal: bool,
 ) -> Result<()> {
     let mut closed = false;
+    let mut stopped = false;
     loop {
         let frame = read_frame(reader).await?.context("local shell disconnected")?;
         match &frame {
@@ -404,7 +405,21 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Frame::Resize(_) if terminal && !closed => {}
             _ => bail!("invalid local shell input"),
         }
-        write_frame(writer, &frame).await?;
+        if !stopped {
+            match write_frame(writer, &frame).await {
+                Ok(()) => {}
+                Err(error) if error.downcast_ref::<io::Error>()
+                    .and_then(io::Error::get_ref)
+                    .and_then(|source| source.downcast_ref::<iroh::endpoint::WriteError>())
+                    .is_some_and(|error| matches!(error, iroh::endpoint::WriteError::Stopped(_))) => {
+                    // A completed command can stop stdin before its Exit reaches
+                    // the operator. Drain authoritative output instead; keep
+                    // watching local disconnect so cancellation still works.
+                    stopped = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         // Do not finish after StdinClosed: keep observing real IPC disconnect
         // while remote output/Exit drains, even for a long-running final command.
     }
@@ -624,6 +639,58 @@ mod tests {
             };
             let (result, ()) = tokio::join!(pump, peer);
             assert!(result.unwrap_err().to_string().contains("disconnected"));
+        });
+    }
+
+    #[test]
+    fn stopped_quic_input_preserves_remote_exit_and_local_cancellation() {
+        run!(|service| async move {
+            let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .alpns(vec![b"exec-regression".to_vec()]).bind().await.unwrap();
+            let mut address = iroh::EndpointAddr::new(endpoint.id());
+            for mut socket in endpoint.bound_sockets() {
+                if socket.ip().is_unspecified() {
+                    socket.set_ip(if socket.is_ipv4() {
+                        std::net::Ipv4Addr::LOCALHOST.into()
+                    } else { std::net::Ipv6Addr::LOCALHOST.into() });
+                }
+                address = address.with_ip_addr(socket);
+            }
+            let client_endpoint = service.driver.endpoint();
+            let (client, server) = tokio::join!(
+                client_endpoint.connect(address, b"exec-regression"),
+                async { endpoint.accept().await.unwrap().await.unwrap() },
+            );
+            let client = client.unwrap();
+            let (mut send, mut recv) = client.open_bi().await.unwrap();
+            write_frame(&mut send, &Frame::Describe).await.unwrap();
+            let (mut remote_send, mut remote_recv) = server.accept_bi().await.unwrap();
+            assert_eq!(read_frame(&mut remote_recv).await.unwrap(), Some(Frame::Describe));
+            remote_recv.stop(0u32.into()).unwrap();
+            assert_eq!(send.stopped().await.unwrap(), Some(0u32.into()));
+            for frame in [Frame::Stdout(b"completed".to_vec()), Frame::Exit(23)] {
+                write_frame(&mut remote_send, &frame).await.unwrap();
+            }
+            remote_send.finish().unwrap();
+            let (mut source, mut local) = tokio::io::duplex(32);
+            write_frame(&mut source, &Frame::StdinClosed).await.unwrap();
+            let input = forward_input(&mut local, &mut send, false);
+            tokio::pin!(input);
+            let mut output = Vec::new();
+            tokio::select! {
+                biased;
+                result = &mut input => panic!("stopped stdin masked remote exit: {result:?}"),
+                result = service.forward_output(&mut recv, &mut output) => result.unwrap(),
+            }
+            let mut bytes = output.as_slice();
+            assert_eq!(read_frame(&mut bytes).await.unwrap(), Some(Frame::Stdout(b"completed".to_vec())));
+            assert_eq!(read_frame(&mut bytes).await.unwrap(), Some(Frame::Exit(23)));
+            drop(source);
+            assert!(input.await.unwrap_err().to_string().contains("disconnected"));
+            client.close(0u32.into(), b"test done");
+            server.close(0u32.into(), b"test done");
+            endpoint.close().await;
         });
     }
 

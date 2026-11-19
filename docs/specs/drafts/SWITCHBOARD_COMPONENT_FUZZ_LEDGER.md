@@ -239,6 +239,15 @@ retaining remote pipes, cancellation with a retained pidfd, subsequent recovery,
 and unchanged legacy piped connect. The throwaway runner and script were removed;
 permanent exec regressions remain in the frame/session IRs and CLI/protocol tests.
 
+Live VPS deployment subsequently exposed a fast-exit race absent from the
+loopback smoke: QUIC `STOP_SENDING` on stdin could win over the already-sent
+stdout/Exit and turn success into a transport-write error. The operator now
+recognizes that input-half closure while continuing to drain authoritative output
+and observe local cancellation. Connection-loss and other write errors still
+fail. A deterministic real-QUIC stopped-input regression passed with the complete
+12-test `remote_shell::tests` target.
+
+
 ## E2E composition
 
 Historical Linux production campaigns passed with clean reported cleanup
