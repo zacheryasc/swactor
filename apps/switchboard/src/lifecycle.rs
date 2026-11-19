@@ -18,12 +18,19 @@ pub enum NodeIn {
     Telemetry,
     Peers(Vec<PeerObservation>),
     Stopped(Result<(), String>),
+    /// Test-only mailbox barrier: proves all earlier messages were handled
+    /// without changing lifecycle state or scheduling another effect.
+    #[cfg(test)]
+    Barrier,
 }
 
 pub enum Effect {
     Observe,
     Join(usize),
     Telemetry,
+    /// Test-only acknowledgment for `NodeIn::Barrier`.
+    #[cfg(test)]
+    Barrier,
 }
 
 pub struct Lifecycle {
@@ -83,6 +90,13 @@ impl ActorInterface for Lifecycle {
     }
 
     fn handle(&mut self, ctx: &Ctx<'_>, message: NodeIn) {
+        #[cfg(test)]
+        if matches!(&message, NodeIn::Barrier) {
+            // The barrier remains observable after a terminal stop so the IR
+            // can prove stale notifications produced no further effects.
+            let _ = self.effects.send(Effect::Barrier);
+            return;
+        }
         if self.stopped {
             return;
         }
@@ -121,6 +135,8 @@ impl ActorInterface for Lifecycle {
                 self.cancel_timers();
                 let _ = self.completion.complete(result);
             }
+            #[cfg(test)]
+            NodeIn::Barrier => {}
         }
     }
 

@@ -869,7 +869,6 @@ impl IrohDriver {
             RelayMode::Custom(relay_map) => relay_map.urls::<Vec<_>>().into_iter().next(),
             _ => None,
         };
-        let custom_relay = matches!(&effective_relay_mode, RelayMode::Custom(_));
 
         // Bind the endpoint inside an engine-hosted task. The result is
         // delivered through a synchronous channel so this constructor blocks
@@ -887,7 +886,13 @@ impl IrohDriver {
             #[cfg(feature = "data-plane")]
             all_alpns.push(STREAM_ALPN.to_vec());
             all_alpns.extend(additional_alpns);
-            let mut builder = Endpoint::builder(iroh::endpoint::presets::Minimal).hooks(liveness);
+            // Public endpoints publish and resolve signed addresses through n0.
+            // Explicit relay configurations stay isolated from public discovery.
+            let mut builder = match &effective_relay_mode {
+                RelayMode::Default => Endpoint::builder(iroh::endpoint::presets::N0),
+                _ => Endpoint::builder(iroh::endpoint::presets::Minimal),
+            }
+            .hooks(liveness);
             if let Some(port) = config.bind_port {
                 builder = match builder.bind_addr((Ipv4Addr::UNSPECIFIED, port)) {
                     Ok(builder) => builder,
@@ -898,12 +903,6 @@ impl IrohDriver {
                 };
             }
             builder = builder.relay_mode(effective_relay_mode).alpns(all_alpns);
-
-            // Only relax relay-cert verification for a custom relay; Default /
-            // Staging relays keep full WebPKI verification.
-            if custom_relay {
-                builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
-            }
 
             if let Some(key) = secret_key {
                 builder = builder.secret_key(key);
@@ -3043,4 +3042,121 @@ impl data_plane::edge_wire::EdgeTransport for IrohEdgePort {
     fn drain_events(&mut self) -> Vec<data_plane::edge_wire::WireEvent> {
         self.events.lock().drain(..).collect()
     }
+}
+
+/// Test-only seam used by the crate-local behavioral IR.
+///
+/// The IR executes the real endpoint, bridge, pump, and reader paths; these
+/// helpers only expose the same internal handler seams the crate's private
+/// reconnect tests already drive directly. They add no product behavior.
+#[cfg(test)]
+pub(crate) mod fuzz_seam {
+    use super::*;
+
+    pub(crate) fn enqueue_outbox(driver: &IrohDriver, frame: OutFrame) {
+        driver
+            .actor_bridge
+            .as_ref()
+            .expect("actor bridge installed")
+            .outbox
+            .lock()
+            .unwrap()
+            .push(frame);
+        driver.wake.notify_one();
+    }
+
+    pub(crate) fn enqueue_pending(driver: &IrohDriver, frames: impl IntoIterator<Item = OutFrame>) {
+        let bridge = driver.actor_bridge.as_ref().expect("actor bridge installed");
+        bridge.pending_outbound.lock().extend(frames);
+    }
+
+    pub(crate) fn inject_incoming(
+        driver: &IrohDriver,
+        dest: ActorAddress,
+        tag: String,
+        payload: Vec<u8>,
+        from: NodeId,
+        generation: u64,
+    ) {
+        driver
+            .incoming
+            .lock()
+            .push((dest, tag, payload, from, generation));
+        driver.wake.notify_one();
+    }
+
+    pub(crate) fn inject_evict(driver: &IrohDriver, node_id: NodeId, generation: u64) {
+        driver.evict.lock().push(FailedConnection {
+            node_id,
+            generation,
+        });
+        driver.wake.notify_one();
+    }
+
+    pub(crate) fn bridge_dial_failed(driver: &IrohDriver, peer: NodeId) {
+        driver
+            .actor_bridge
+            .as_ref()
+            .expect("actor bridge installed")
+            .dial_failed(peer);
+    }
+
+    pub(crate) fn pending_len(driver: &IrohDriver) -> usize {
+        driver
+            .actor_bridge
+            .as_ref()
+            .map(|bridge| bridge.pending_outbound.lock().len())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn current_generation(driver: &IrohDriver, node: &NodeId) -> Option<u64> {
+        driver
+            .conns
+            .lock()
+            .connections
+            .get(node)
+            .filter(|cached| cached.conn.close_reason().is_none())
+            .map(|cached| cached.generation)
+    }
+
+    pub(crate) fn close_current(driver: &IrohDriver, node: &NodeId) -> bool {
+        let connection = driver
+            .conns
+            .lock()
+            .connections
+            .get(node)
+            .map(|cached| cached.conn.clone());
+        match connection {
+            Some(conn) => {
+                conn.close(iroh::endpoint::VarInt::from_u32(0), b"fuzz-ir close");
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn known_cluster_peers(driver: &IrohDriver) -> Vec<NodeId> {
+        let mut peers: Vec<NodeId> = driver
+            .conns
+            .lock()
+            .known_cluster_peers
+            .iter()
+            .copied()
+            .collect();
+        peers.sort_by_key(|peer| peer.0);
+        peers
+    }
+
+    pub(crate) fn self_peer_addr(driver: &IrohDriver) -> ActorAddress {
+        driver
+            .actor_bridge
+            .as_ref()
+            .expect("actor bridge installed")
+            .self_peer_addr
+    }
+
+    pub(crate) fn directory_sender_verified(message: &Box<dyn Any + Send>, carrier: NodeId) -> bool {
+        directory_sender_is_verified(message, carrier)
+    }
+
 }

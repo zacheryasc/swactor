@@ -63,7 +63,7 @@ impl Drop for Terminal {
     }
 }
 
-struct EventSink {
+pub(crate) struct EventSink {
     events: mpsc::Sender<Event>,
     done: Option<oneshot::Sender<io::Result<()>>>,
 }
@@ -72,9 +72,23 @@ impl EventSink {
     fn finish(&mut self, result: io::Result<()>) {
         if let Some(done) = self.done.take() { let _ = done.send(result); }
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn finish_for_test(&mut self, result: io::Result<()>) {
+        self.finish(result);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_channel(
+        capacity: usize,
+    ) -> (Self, mpsc::Receiver<Event>, oneshot::Receiver<io::Result<()>>) {
+        let (events, receiver) = mpsc::channel(capacity);
+        let (done, completion) = oneshot::channel();
+        (Self { events, done: Some(done) }, receiver, completion)
+    }
 }
 
-fn send_event(send: &mut EventSink, event: Event) -> io::Result<()> {
+pub(crate) fn send_event(send: &mut EventSink, event: Event) -> io::Result<()> {
     if let Event::Input(bytes) = &event {
         if bytes.contains(&0x1d) {
             // Explicit local cancellation discards this pending input, rather
@@ -91,7 +105,7 @@ fn send_event(send: &mut EventSink, event: Event) -> io::Result<()> {
     })
 }
 
-fn send_resize(send: &mut EventSink, previous: &mut TerminalSize, size: TerminalSize) -> io::Result<()> {
+pub(crate) fn send_resize(send: &mut EventSink, previous: &mut TerminalSize, size: TerminalSize) -> io::Result<()> {
     // A minimized terminal may transiently report zero dimensions.
     if size.rows != 0 && size.cols != 0 && size != *previous {
         send_event(send, Event::Resize(size))?;

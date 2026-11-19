@@ -38,6 +38,8 @@ pub struct Service {
     #[cfg(not(test))]
     pub operator: PublicKey,
     #[cfg(not(test))]
+    pub relay: Option<RelayUrl>,
+    #[cfg(not(test))]
     pub names: Option<Arc<crate::names::NameBindings>>,
     pub name: String,
     pub shell: String,
@@ -92,7 +94,7 @@ impl Service {
         }
     }
 
-    async fn request(&self, recv: &mut (impl AsyncRead + Unpin), send: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    pub(crate) async fn request(&self, recv: &mut (impl AsyncRead + Unpin), send: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         let request = self.clock.timeout(Duration::from_secs(10), read_frame(recv)).await
             .map_err(|_| anyhow::anyhow!("shell request timed out"))??.context("shell request closed")?;
         let (target, size) = match request {
@@ -121,9 +123,12 @@ impl Service {
 
     #[cfg(not(test))]
     async fn dial(&self, peer: PublicKey) -> Result<Connection> {
-        let relay: RelayUrl = self.driver.relay_url().context("relay is not configured")?.parse()?;
+        let mut address = EndpointAddr::new(peer);
+        if let Some(relay) = &self.relay {
+            address = address.with_relay_url(relay.clone());
+        }
         Ok(self.clock.timeout(Duration::from_secs(10),
-            self.driver.endpoint().connect(EndpointAddr::new(peer).with_relay_url(relay), ALPN)
+            self.driver.endpoint().connect(address, ALPN)
         ).await.map_err(|_| anyhow::anyhow!("remote node connection timed out"))??)
     }
 
@@ -218,7 +223,7 @@ impl Service {
         Ok(())
     }
 
-    async fn await_startup<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    pub(crate) async fn await_startup<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         &self, remote: &mut R, local: &mut W,
     ) -> Result<()> {
         // One absolute admission deadline; watchdog ticks borrow the same read,
@@ -241,7 +246,7 @@ impl Service {
         }
     }
 
-    async fn forward_output<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    pub(crate) async fn forward_output<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         &self, remote: &mut R, local: &mut W,
     ) -> Result<()> {
         loop {
@@ -262,7 +267,7 @@ impl Service {
     }
 }
 
-fn shell_spec(shell: &str, terminal: bool) -> ProcessSpec {
+pub(crate) fn shell_spec(shell: &str, terminal: bool) -> ProcessSpec {
     let args: &[&str] = if cfg!(windows) {
         if terminal {
             &[
@@ -283,16 +288,24 @@ fn shell_spec(shell: &str, terminal: bool) -> ProcessSpec {
     }
 }
 
-enum ShellInput {
+pub(crate) enum ShellInput {
     Pipe(ProcessStdin),
     Terminal(TerminalInput),
 }
 
 impl ShellInput {
-    async fn write_all(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+    pub(crate) async fn write_all(&mut self, bytes: Vec<u8>) -> io::Result<()> {
         match self {
             Self::Pipe(input) => input.write_all(bytes).await,
             Self::Terminal(input) => input.write_all(bytes).await,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn resize(&mut self, size: TerminalSize) -> io::Result<()> {
+        match self {
+            Self::Pipe(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "pipe session has no terminal size")),
+            Self::Terminal(input) => input.resize(size).await,
         }
     }
 }
@@ -304,12 +317,12 @@ impl Drop for ConnectionGuard {
     fn drop(&mut self) { self.0.close(0u32.into(), b"shell request complete"); }
 }
 
-struct ShellSession {
-    input: ShellInput,
-    events: ProcessOutputStream,
+pub(crate) struct ShellSession {
+    pub(crate) input: ShellInput,
+    pub(crate) events: ProcessOutputStream,
 }
 
-fn start_session(
+pub(crate) fn start_session(
     blocking: BlockingWorkSender, spec: ProcessSpec, size: Option<TerminalSize>,
 ) -> Result<ShellSession> {
     let (events, input) = match size {
@@ -321,7 +334,7 @@ fn start_session(
     Ok(ShellSession { input, events })
 }
 
-async fn receive_input<R: AsyncRead + Unpin>(reader: &mut R, input: &mut ShellInput) -> Result<()> {
+pub(crate) async fn receive_input<R: AsyncRead + Unpin>(reader: &mut R, input: &mut ShellInput) -> Result<()> {
     let mut closed = false;
     loop {
         let result = match read_frame(reader).await? {
@@ -354,7 +367,7 @@ async fn receive_input<R: AsyncRead + Unpin>(reader: &mut R, input: &mut ShellIn
     }
 }
 
-async fn session_output<W: AsyncWrite + Unpin>(
+pub(crate) async fn session_output<W: AsyncWrite + Unpin>(
     writer: &mut W, events: &mut ProcessOutputStream,
 ) -> Result<()> {
     loop {
@@ -373,7 +386,7 @@ async fn session_output<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R, writer: &mut W, terminal: bool,
 ) -> Result<()> {
     let mut closed = false;

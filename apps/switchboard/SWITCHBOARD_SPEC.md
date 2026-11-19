@@ -9,6 +9,10 @@ thread count, or wire implementation.
 
 - One persistent operator identity belongs to the laptop. Each member has its own
   persistent private identity and pins the operator public key in `bootstrap.json`.
+- Omitting `relay_url` selects iroh's public relays and signed public address
+  discovery. An explicit `relay_url` (or `--relay URL` override) retains the
+  custom-relay fleet path without public discovery. Neither mode changes the
+  pinned operator's authority or the shell protocol.
 - Installing and starting a member makes it discoverable to the operator. The
   member retries while the configured operator is absent; starting the operator
   first is not required.
@@ -138,8 +142,9 @@ an explicit stream rather than assume the actor API provides it.
   cgroups/service containment; Windows retains kill-on-close Job ownership.
 - Backpressure must not turn into silently truncated successful output. Resource
   exhaustion/admission failure must have an explicit observable error.
-- Existing custom-relay TLS policy is not strengthened by this work. Authenticated
-  peer identity and relay-server certificate trust are distinct boundaries.
+- HTTPS relay certificates are verified, including for custom relays.
+  Authenticated peer identity and relay-server certificate trust are distinct
+  boundaries; selecting a custom relay does not disable certificate verification.
 
 ## 7. Acceptance and fault testing
 

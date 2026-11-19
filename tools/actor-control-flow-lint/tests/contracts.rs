@@ -99,6 +99,26 @@ fn compiler_policy_contracts() {
     };
     let fail_cases: &[(&str, &[&str], &[&str])] = &[
         (
+            "fixture-boundaries",
+            &["--features=async-spawn"],
+            &["asynchronous task spawning"],
+        ),
+        (
+            "fixture-boundaries",
+            &["--features=mint-outside-boundary"],
+            &["task-capability minting violation"],
+        ),
+        (
+            "fixture-boundaries",
+            &["--features=actor-processes"],
+            &["process creation", "OS thread creation"],
+        ),
+        (
+            "fixture-boundaries",
+            &["--features=timer"],
+            &["unapproved timing primitive"],
+        ),
+        (
             "fail-domain-capabilities",
             &[],
             &[
@@ -311,6 +331,7 @@ fn compiler_policy_contracts() {
     }
 
     for (fixture, args) in [
+        ("fixture-boundaries", &[][..]),
         ("pass-actor-domain", &[][..]),
         ("pass-execution-owner", &[][..]),
         ("pass-binary-root", &[][..]),

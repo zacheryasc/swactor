@@ -322,6 +322,7 @@ enum CommandOutcome {
 struct ChildOwner {
     child: Option<Child>,
     input_writer: Option<ProcessInputWriter>,
+    #[cfg(target_os = "linux")]
     terminal_session: bool,
     events: ThreadEventSink,
 }
@@ -402,6 +403,7 @@ fn supervisor_thread_main(
     let mut child = ChildOwner {
         child: None,
         input_writer: None,
+        #[cfg(target_os = "linux")]
         terminal_session: input.as_ref().is_some_and(|input| input.terminal_size.is_some()),
         events: events.clone(),
     };

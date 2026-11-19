@@ -50,7 +50,7 @@ mod platform {
         unsafe { libc::geteuid() }
     }
 
-    fn check_directory(path: &Path, private: bool) -> Result<()> {
+    pub(crate) fn check_directory(path: &Path, private: bool) -> Result<()> {
         let metadata = fs::symlink_metadata(path)
             .with_context(|| format!("inspect local control directory {}", path.display()))?;
         ensure!(metadata.is_dir() && !metadata.file_type().is_symlink(),
@@ -86,7 +86,7 @@ mod platform {
         Ok(directory.join(format!("terminal-{}.sock", &operator.to_string()[..16])))
     }
 
-    fn check_socket(path: &Path) -> Result<fs::Metadata> {
+    pub(crate) fn check_socket(path: &Path) -> Result<fs::Metadata> {
         let metadata = fs::symlink_metadata(path).context("inspect local terminal socket")?;
         ensure!(metadata.file_type().is_socket() && metadata.uid() == user_id(),
             "refusing non-socket or foreign-owned local endpoint {}", path.display());
@@ -107,7 +107,7 @@ mod platform {
         bind_at(endpoint(operator, true)?).await
     }
 
-    async fn bind_at(path: PathBuf) -> Result<Listener> {
+    pub(crate) async fn bind_at(path: PathBuf) -> Result<Listener> {
         let lock = OpenOptions::new().read(true).write(true).create(true)
             .truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path.with_extension("lock")).context("open local terminal endpoint lock")?;
@@ -430,3 +430,5 @@ mod platform {
 
 #[cfg(not(test))]
 pub use platform::{Listener, LocalStream, bind, connect};
+#[cfg(all(test, unix))]
+pub(crate) use platform::{Listener, bind_at, check_directory};

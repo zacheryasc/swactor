@@ -75,7 +75,7 @@ pub async fn forget_name(name: String) -> Result<()> {
     }
 }
 
-async fn await_ready(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+pub(crate) async fn await_ready(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
     loop {
         match read_frame(reader).await? {
             Some(Frame::Ready) => return Ok(()),
@@ -87,7 +87,13 @@ async fn await_ready(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
     }
 }
 
-async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
+pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     input: &mut R, writer: &mut W,
 ) -> Result<()> {
     let mut data = Vec::with_capacity(MAX_DATA);
@@ -100,11 +106,25 @@ async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if !data.is_empty() {
             needs_newline = data.last() != Some(&b'\n');
             let frame = Frame::Stdin(data);
-            write_frame(writer, &frame).await?;
+            if let Err(error) = write_frame(writer, &frame).await {
+                if is_broken_pipe(&error) {
+                    // The remote process may have exited after consuming the
+                    // command; its real exit status is authoritative. Keep the
+                    // receive half alive instead of replacing it with a local
+                    // broken-pipe error.
+                    return std::future::pending().await;
+                }
+                return Err(error);
+            }
             data = match frame { Frame::Stdin(data) => data, _ => unreachable!() };
         }
         if eof {
-            write_frame(writer, &Frame::StdinClosed).await?;
+            if let Err(error) = write_frame(writer, &Frame::StdinClosed).await {
+                if is_broken_pipe(&error) {
+                    return std::future::pending().await;
+                }
+                return Err(error);
+            }
             // EOF closes only remote stdin. Output owns normal session completion.
             return std::future::pending().await;
         }
@@ -140,7 +160,7 @@ async fn forward_terminal_events<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn forward_output<R: AsyncRead + Unpin, O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
+pub(crate) async fn forward_output<R: AsyncRead + Unpin, O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
     reader: &mut R, output: &mut O, error: &mut E,
 ) -> Result<i32> {
     loop {

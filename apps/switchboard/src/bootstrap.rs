@@ -8,7 +8,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bootstrap {
-    pub relay_url: RelayUrl,
+    pub relay_url: Option<RelayUrl>,
     pub operator_public_key: PublicKey,
     #[serde(default)]
     pub dashboard: DashboardSettings,

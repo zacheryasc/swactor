@@ -1,0 +1,940 @@
+//! `frames`: exact tag/length/field interpretation, independent of
+//! `protocol.rs`. The model computes expected bytes and outcomes; the SUT is
+//! the real `write_frame`/`read_frame` implementation.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, ReadBuf};
+
+use crate::protocol::{self, Frame, MAX_DATA};
+
+use super::support::Random;
+use super::Failure;
+
+pub const MAX_OPS: usize = 64;
+const MODEL_MAX_DATA: usize = 16 * 1024;
+const MAX_WIRE_BYTES: usize = 64 * 1024;
+const MAX_AGGREGATE_BYTES: usize = 256 * 1024;
+const MAX_ROUND_TRIP: usize = 16;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "frame", content = "value", rename_all = "snake_case")]
+pub enum Value {
+    Open { target: String },
+    OpenTerminal { target: String, rows: u16, cols: u16 },
+    Resize { rows: u16, cols: u16 },
+    Describe,
+    Name(String),
+    Ready,
+    Stdin(Vec<u8>),
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    Exit(i32),
+    Error(String),
+    StdinClosed,
+    Ping,
+    ForgetName { name: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Op {
+    Encode(Value),
+    Decode { bytes: Vec<u8>, chunk: usize },
+    DecodeAll { bytes: Vec<u8>, chunk: usize },
+    RoundTrip { frames: Vec<Value>, chunk: usize },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Case {
+    pub ops: Vec<Op>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Observation {
+    pub steps: Vec<StepObs>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum StepObs {
+    Encode { bytes: Vec<u8>, error: bool },
+    Decode { frames: Vec<Value>, eof: bool, error: bool },
+    DecodeAll { frames: Vec<Value>, eof: bool, error: bool },
+    RoundTrip { frames: Vec<Value>, eof: bool, error: bool },
+}
+
+impl Case {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.ops.is_empty() || self.ops.len() > MAX_OPS {
+            return Err(format!("frame case needs 1..={MAX_OPS} operations"));
+        }
+        let mut aggregate = 0usize;
+        for op in &self.ops {
+            match op {
+                Op::Encode(value) => validate_value(value, true)?,
+                Op::Decode { bytes, chunk } | Op::DecodeAll { bytes, chunk } => {
+                    if bytes.len() > MAX_WIRE_BYTES {
+                        return Err("wire probe exceeds 64 KiB".into());
+                    }
+                    if *chunk == 0 {
+                        return Err("decode chunk must be positive".into());
+                    }
+                    aggregate = aggregate.saturating_add(bytes.len());
+                }
+                Op::RoundTrip { frames, chunk } => {
+                    if frames.is_empty() || frames.len() > MAX_ROUND_TRIP {
+                        return Err(format!("round trip needs 1..={MAX_ROUND_TRIP} frames"));
+                    }
+                    if *chunk == 0 {
+                        return Err("round trip chunk must be positive".into());
+                    }
+                    let bytes = model_encode_all(frames)?;
+                    aggregate = aggregate.saturating_add(bytes.len());
+                }
+            }
+        }
+        if aggregate > MAX_AGGREGATE_BYTES {
+            return Err("aggregate frame program exceeds 256 KiB".into());
+        }
+        Ok(())
+    }
+
+    pub fn run(&self) -> Result<Observation, Failure> {
+        let observation = self.observe()?;
+        check(self, &observation)?;
+        Ok(observation)
+    }
+
+    pub fn observe(&self) -> Result<Observation, Failure> {
+        self.validate().map_err(|detail| Failure::new("invalid_case", detail))?;
+        let mut steps = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            steps.push(observe_op(op));
+        }
+        Ok(Observation { steps })
+    }
+
+    pub fn reductions(&self) -> Vec<Self> {
+        let mut reduced = Vec::new();
+        if self.ops.len() > 1 {
+            for index in 0..self.ops.len() {
+                let mut ops = self.ops.clone();
+                ops.remove(index);
+                reduced.push(Self { ops });
+            }
+        }
+        for (index, op) in self.ops.iter().enumerate() {
+            for replacement in reduce_op(op) {
+                let mut ops = self.ops.clone();
+                ops[index] = replacement;
+                reduced.push(Self { ops });
+            }
+        }
+        // A malformed-tail failure depends on successfully decoded prefix
+        // frames. Do not reduce it into an unrelated first-frame error or EOF.
+        if self.ops.iter().any(has_damaged_tail) {
+            reduced.retain(|case| case.ops.iter().any(has_damaged_tail));
+        }
+        reduced
+    }
+}
+
+fn validate_value(value: &Value, allow_invalid: bool) -> Result<(), String> {
+    let check_text = |text: &str, max: usize, path: &str| {
+        if text.len() > max {
+            Err(format!("{path} exceeds {max} bytes"))
+        } else {
+            Ok(())
+        }
+    };
+    match value {
+        Value::Open { target } | Value::OpenTerminal { target, .. } | Value::ForgetName { name: target } => {
+            if !allow_invalid && (target.is_empty() || target.len() > 256) {
+                return Err("invalid node selector".into());
+            }
+            check_text(target, 257, "selector")
+        }
+        Value::Name(name) => check_text(name, 257, "name"),
+        Value::Error(text) => check_text(text, 4097, "error"),
+        Value::Stdin(bytes) | Value::Stdout(bytes) | Value::Stderr(bytes) => {
+            if bytes.len() > MODEL_MAX_DATA + 1 {
+                Err("data payload exceeds modelled boundary".into())
+            } else {
+                Ok(())
+            }
+        }
+        Value::Resize { .. } => Ok(()),
+        Value::Describe | Value::Ready | Value::Exit(_) | Value::StdinClosed | Value::Ping => Ok(()),
+    }
+}
+
+fn model_encode_all(frames: &[Value]) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for frame in frames {
+        bytes.extend(encode_model(frame).map_err(|()| "round trip frame is not encodable".to_owned())?);
+    }
+    Ok(bytes)
+}
+
+/// Independent encoder. It duplicates only the wire contract, never
+/// `protocol.rs` decisions.
+pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
+    let (tag, len) = match value {
+        Value::Open { target } => {
+            if target.is_empty() || target.len() > 256 { return Err(()); }
+            (0u8, target.len())
+        }
+        Value::OpenTerminal { target, rows, cols } => {
+            if target.is_empty() || target.len() > 256 || *rows == 0 || *cols == 0 { return Err(()); }
+            (11u8, target.len() + 4)
+        }
+        Value::Resize { rows, cols } => {
+            if *rows == 0 || *cols == 0 { return Err(()); }
+            (12u8, 4)
+        }
+        Value::Describe => (1u8, 0),
+        Value::Name(name) => {
+            if name.len() > 256 { return Err(()); }
+            (2u8, name.len())
+        }
+        Value::Ready => (3u8, 0),
+        Value::Stdin(bytes) => (4u8, bytes.len()),
+        Value::Stdout(bytes) => (5u8, bytes.len()),
+        Value::Stderr(bytes) => (6u8, bytes.len()),
+        Value::Exit(_) => (7u8, 4),
+        Value::Error(text) => {
+            if text.len() > 4096 { return Err(()); }
+            (8u8, text.len())
+        }
+        Value::StdinClosed => (9u8, 0),
+        Value::Ping => (10u8, 0),
+        Value::ForgetName { name } => {
+            if name.is_empty() || name.len() > 256 { return Err(()); }
+            (13u8, name.len())
+        }
+    };
+    if len > MODEL_MAX_DATA { return Err(()); }
+    let mut bytes = Vec::with_capacity(5 + len);
+    bytes.push(tag);
+    bytes.extend_from_slice(&(len as u32).to_be_bytes());
+    match value {
+        Value::Open { target } | Value::ForgetName { name: target } => bytes.extend_from_slice(target.as_bytes()),
+        Value::OpenTerminal { target, rows, cols } => {
+            bytes.extend_from_slice(&rows.to_be_bytes());
+            bytes.extend_from_slice(&cols.to_be_bytes());
+            bytes.extend_from_slice(target.as_bytes());
+        }
+        Value::Resize { rows, cols } => {
+            bytes.extend_from_slice(&rows.to_be_bytes());
+            bytes.extend_from_slice(&cols.to_be_bytes());
+        }
+        Value::Name(text) | Value::Error(text) => bytes.extend_from_slice(text.as_bytes()),
+        Value::Stdin(data) | Value::Stdout(data) | Value::Stderr(data) => bytes.extend_from_slice(data),
+        Value::Exit(code) => bytes.extend_from_slice(&code.to_be_bytes()),
+        Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping => {}
+    }
+    Ok(bytes)
+}
+
+/// Independent single-frame decoder over an already materialized buffer.
+pub fn decode_model(bytes: &[u8]) -> Result<(Option<Value>, usize), ()> {
+    if bytes.is_empty() { return Ok((None, 0)); }
+    if bytes.len() < 5 { return Err(()); }
+    let tag = bytes[0];
+    let declared = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+    if declared > MODEL_MAX_DATA { return Err(()); }
+    let payload = &bytes[5..];
+    let take = |count: usize| payload.get(..count).ok_or(());
+    let text = |count: usize| -> Result<String, ()> {
+        let data = take(count)?;
+        String::from_utf8(data.to_vec()).map_err(|_| ())
+    };
+    let frame = match tag {
+        0 => {
+            if !(1..=256).contains(&declared) { return Err(()); }
+            Value::Open { target: text(declared)? }
+        }
+        1 => {
+            if declared != 0 { return Err(()); }
+            Value::Describe
+        }
+        2 => {
+            if declared > 256 { return Err(()); }
+            Value::Name(text(declared)?)
+        }
+        3 => {
+            if declared != 0 { return Err(()); }
+            Value::Ready
+        }
+        4..=6 => {
+            let data = take(declared)?.to_vec();
+            match tag {
+                4 => Value::Stdin(data),
+                5 => Value::Stdout(data),
+                _ => Value::Stderr(data),
+            }
+        }
+        7 => {
+            if declared != 4 { return Err(()); }
+            let data = take(4)?;
+            Value::Exit(i32::from_be_bytes([data[0], data[1], data[2], data[3]]))
+        }
+        8 => {
+            if declared > 4096 { return Err(()); }
+            Value::Error(text(declared)?)
+        }
+        9 => {
+            if declared != 0 { return Err(()); }
+            Value::StdinClosed
+        }
+        10 => {
+            if declared != 0 { return Err(()); }
+            Value::Ping
+        }
+        11 => {
+            if !(5..=260).contains(&declared) { return Err(()); }
+            let size = take(4)?;
+            let rows = u16::from_be_bytes([size[0], size[1]]);
+            let cols = u16::from_be_bytes([size[2], size[3]]);
+            if rows == 0 || cols == 0 { return Err(()); }
+            let target = payload.get(4..declared).ok_or(())?;
+            let target = String::from_utf8(target.to_vec()).map_err(|_| ())?;
+            Value::OpenTerminal { target, rows, cols }
+        }
+        12 => {
+            if declared != 4 { return Err(()); }
+            let size = take(4)?;
+            let rows = u16::from_be_bytes([size[0], size[1]]);
+            let cols = u16::from_be_bytes([size[2], size[3]]);
+            if rows == 0 || cols == 0 { return Err(()); }
+            Value::Resize { rows, cols }
+        }
+        13 => {
+            if !(1..=256).contains(&declared) { return Err(()); }
+            Value::ForgetName { name: text(declared)? }
+        }
+        _ => return Err(()),
+    };
+    Ok((Some(frame), 5 + declared))
+}
+
+fn decode_all_model(bytes: &[u8], frames: &mut Vec<Value>) -> Result<bool, ()> {
+    let mut remaining = bytes;
+    loop {
+        let (frame, consumed) = decode_model(remaining)?;
+        match frame {
+            Some(frame) => {
+                frames.push(frame);
+                remaining = &remaining[consumed..];
+                if remaining.is_empty() { return Ok(true); }
+            }
+            None => return Ok(true),
+        }
+    }
+}
+
+fn from_protocol(frame: Frame) -> Value {
+    match frame {
+        Frame::Open { target } => Value::Open { target },
+        Frame::OpenTerminal { target, size } => Value::OpenTerminal { target, rows: size.rows, cols: size.cols },
+        Frame::Resize(size) => Value::Resize { rows: size.rows, cols: size.cols },
+        Frame::Describe => Value::Describe,
+        Frame::Name(name) => Value::Name(name),
+        Frame::Ready => Value::Ready,
+        Frame::Stdin(bytes) => Value::Stdin(bytes),
+        Frame::Stdout(bytes) => Value::Stdout(bytes),
+        Frame::Stderr(bytes) => Value::Stderr(bytes),
+        Frame::Exit(code) => Value::Exit(code),
+        Frame::Error(text) => Value::Error(text),
+        Frame::StdinClosed => Value::StdinClosed,
+        Frame::Ping => Value::Ping,
+        Frame::ForgetName { name } => Value::ForgetName { name },
+    }
+}
+
+pub(super) struct Fragmented {
+    bytes: Vec<u8>,
+    position: usize,
+    chunk: usize,
+}
+
+impl AsyncRead for Fragmented {
+    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let remaining = &self.bytes[self.position..];
+        let count = remaining.len().min(self.chunk).min(buf.remaining());
+        buf.put_slice(&remaining[..count]);
+        self.position += count;
+        Poll::Ready(Ok(()))
+    }
+}
+
+pub(super) fn fragmented(bytes: Vec<u8>, chunk: usize) -> Fragmented {
+    Fragmented { bytes, position: 0, chunk }
+}
+
+fn observe_op(op: &Op) -> StepObs {
+    match op {
+        Op::Encode(value) => {
+            let mut bytes = Vec::new();
+            match block_on_codec(protocol::write_frame(&mut bytes, &to_protocol(value))) {
+                Ok(()) => StepObs::Encode { bytes, error: false },
+                Err(_) => StepObs::Encode { bytes: Vec::new(), error: true },
+            }
+        }
+        Op::Decode { bytes, chunk } => {
+            let mut reader = fragmented(bytes.clone(), *chunk);
+            match block_on_codec(protocol::read_frame(&mut reader)) {
+                Ok(Some(frame)) => StepObs::Decode { frames: vec![from_protocol(frame)], eof: false, error: false },
+                Ok(None) => StepObs::Decode { frames: Vec::new(), eof: true, error: false },
+                Err(_) => StepObs::Decode { frames: Vec::new(), eof: false, error: true },
+            }
+        }
+        Op::DecodeAll { bytes, chunk } => {
+            let mut reader = fragmented(bytes.clone(), *chunk);
+            let mut frames = Vec::new();
+            loop {
+                match block_on_codec(protocol::read_frame(&mut reader)) {
+                    Ok(Some(frame)) => frames.push(from_protocol(frame)),
+                    Ok(None) => return StepObs::DecodeAll { frames, eof: true, error: false },
+                    Err(_) => return StepObs::DecodeAll { frames, eof: false, error: true },
+                }
+            }
+        }
+        Op::RoundTrip { frames, chunk } => {
+            let mut bytes = Vec::new();
+            let mut write_error = false;
+            for frame in frames {
+                if block_on_codec(protocol::write_frame(&mut bytes, &to_protocol(frame))).is_err() {
+                    write_error = true;
+                    break;
+                }
+            }
+            if write_error {
+                return StepObs::RoundTrip { frames: Vec::new(), eof: false, error: true };
+            }
+            let mut reader = fragmented(bytes, *chunk);
+            let mut decoded = Vec::new();
+            loop {
+                match block_on_codec(protocol::read_frame(&mut reader)) {
+                    Ok(Some(frame)) => decoded.push(from_protocol(frame)),
+                    Ok(None) => return StepObs::RoundTrip { frames: decoded, eof: true, error: false },
+                    Err(_) => return StepObs::RoundTrip { frames: decoded, eof: false, error: true },
+                }
+            }
+        }
+    }
+}
+
+fn to_protocol(value: &Value) -> Frame {
+    match value {
+        Value::Open { target } => Frame::Open { target: target.clone() },
+        Value::OpenTerminal { target, rows, cols } => Frame::OpenTerminal {
+            target: target.clone(),
+            size: swactor_process::TerminalSize { rows: *rows, cols: *cols },
+        },
+        Value::Resize { rows, cols } => Frame::Resize(swactor_process::TerminalSize { rows: *rows, cols: *cols }),
+        Value::Describe => Frame::Describe,
+        Value::Name(name) => Frame::Name(name.clone()),
+        Value::Ready => Frame::Ready,
+        Value::Stdin(bytes) => Frame::Stdin(bytes.clone()),
+        Value::Stdout(bytes) => Frame::Stdout(bytes.clone()),
+        Value::Stderr(bytes) => Frame::Stderr(bytes.clone()),
+        Value::Exit(code) => Frame::Exit(*code),
+        Value::Error(text) => Frame::Error(text.clone()),
+        Value::StdinClosed => Frame::StdinClosed,
+        Value::Ping => Frame::Ping,
+        Value::ForgetName { name } => Frame::ForgetName { name: name.clone() },
+    }
+}
+
+/// The executor is synchronous; the engine test macro supplies no runtime to
+/// these pure codec cases, so drive the immediately-ready futures directly.
+fn block_on_codec<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let waker = std::task::Waker::noop();
+    let mut context = Context::from_waker(waker);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
+    if observation.steps.len() != case.ops.len() {
+        return Err(Failure::new("switchboard.frame-fields", "observation count does not match the program"));
+    }
+    for (index, (op, observed)) in case.ops.iter().zip(&observation.steps).enumerate() {
+        match (op, observed) {
+            (Op::Encode(value), StepObs::Encode { bytes, error }) => match encode_model(value) {
+                Ok(expected) => {
+                    if *error || bytes != &expected {
+                        return Err(Failure::new(
+                            "switchboard.frame-fields",
+                            format!("step {index}: encoded bytes differ from the independent wire model"),
+                        ));
+                    }
+                }
+                Err(()) => {
+                    if !*error || !bytes.is_empty() {
+                        return Err(Failure::new(
+                            "switchboard.frame-fields",
+                            format!("step {index}: invalid frame was not rejected before writing"),
+                        ));
+                    }
+                }
+            },
+            (Op::Decode { bytes, .. }, StepObs::Decode { frames, eof, error }) => match decode_model(bytes) {
+                Ok((Some(frame), _)) => {
+                    if *error || *eof || frames != &[frame] {
+                        return Err(Failure::new(
+                            "switchboard.frame-fields",
+                            format!("step {index}: decoded frame differs from the independent wire model"),
+                        ));
+                    }
+                }
+                Ok((None, _)) => {
+                    if *error || !*eof || !frames.is_empty() {
+                        return Err(Failure::new("switchboard.frame-fields", format!("step {index}: unexpected empty read result")));
+                    }
+                }
+                Err(()) => {
+                    if !*error || !frames.is_empty() {
+                        return Err(Failure::new(
+                            "switchboard.frame-fields",
+                            format!("step {index}: malformed/truncated frame was not rejected boundedly"),
+                        ));
+                    }
+                }
+            },
+            (Op::DecodeAll { bytes, .. }, StepObs::DecodeAll { frames, eof, error }) => {
+                let mut expected = Vec::new();
+                match decode_all_model(bytes, &mut expected) {
+                    Ok(expected_eof) => {
+                        if *error || *eof != expected_eof || frames != &expected {
+                            return Err(Failure::new(
+                                "switchboard.partial-read",
+                                format!("step {index}: fragmented multi-frame read differs from the wire model"),
+                            ));
+                        }
+                    }
+                    Err(()) => {
+                        if !*error || *eof || frames != &expected {
+                            return Err(Failure::new(
+                                "switchboard.partial-read",
+                                format!("step {index}: malformed tail did not preserve the decoded prefix and error"),
+                            ));
+                        }
+                    }
+                }
+            }
+            (Op::RoundTrip { frames, .. }, StepObs::RoundTrip { frames: observed, eof, error }) => {
+                let mut expected_bytes = Vec::new();
+                let mut encodable = true;
+                for frame in frames {
+                    match encode_model(frame) {
+                        Ok(bytes) => expected_bytes.extend(bytes),
+                        Err(()) => encodable = false,
+                    }
+                }
+                if !encodable {
+                    if !*error {
+                        return Err(Failure::new("switchboard.frame-fields", format!("step {index}: unencodable round trip was accepted")));
+                    }
+                    continue;
+                }
+                let mut expected = Vec::new();
+                let expected_eof = decode_all_model(&expected_bytes, &mut expected).unwrap_or(false);
+                if *error || *eof != expected_eof || observed != &expected {
+                    return Err(Failure::new(
+                        "switchboard.frame-fields",
+                        format!("step {index}: round trip did not preserve frame order and bytes; observed {observed:?}, expected {expected:?}, eof {eof}/{expected_eof}, error {error}"),
+                    ));
+                }
+            }
+            _ => return Err(Failure::new("switchboard.frame-fields", format!("step {index}: observation kind mismatch"))),
+        }
+    }
+    Ok(())
+}
+
+fn has_damaged_tail(op: &Op) -> bool {
+    let Op::DecodeAll { bytes, .. } = op else { return false };
+    let mut prefix = Vec::new();
+    decode_all_model(bytes, &mut prefix).is_err() && !prefix.is_empty()
+}
+
+fn reduce_op(op: &Op) -> Vec<Op> {
+    let mut reduced = Vec::new();
+    match op {
+        Op::Encode(value) => {
+            for value in reduce_value(value) {
+                reduced.push(Op::Encode(value));
+            }
+        }
+        Op::Decode { bytes, chunk } => {
+            for bytes in reduce_bytes(bytes) {
+                reduced.push(Op::Decode { bytes, chunk: (*chunk).min(1) });
+            }
+            if bytes.len() > 1 && *chunk > 1 {
+                reduced.push(Op::Decode { bytes: bytes.clone(), chunk: 1 });
+            }
+        }
+        Op::DecodeAll { bytes, chunk } => {
+            for bytes in reduce_bytes(bytes) {
+                reduced.push(Op::DecodeAll { bytes, chunk: (*chunk).min(1) });
+            }
+            if bytes.len() > 1 && *chunk >= bytes.len() {
+                reduced.push(Op::DecodeAll { bytes: bytes.clone(), chunk: bytes.len() - 1 });
+            }
+        }
+        Op::RoundTrip { frames, chunk } => {
+            if frames.len() > 1 {
+                for index in 0..frames.len() {
+                    let mut frames = frames.clone();
+                    frames.remove(index);
+                    reduced.push(Op::RoundTrip { frames, chunk: *chunk });
+                }
+            }
+            for (index, frame) in frames.iter().enumerate() {
+                for value in reduce_value(frame) {
+                    let mut frames = frames.clone();
+                    frames[index] = value;
+                    reduced.push(Op::RoundTrip { frames, chunk: *chunk });
+                }
+            }
+            if *chunk > 1 {
+                reduced.push(Op::RoundTrip { frames: frames.clone(), chunk: 1 });
+            }
+        }
+    }
+    reduced
+}
+
+fn reduce_bytes(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut reduced = Vec::new();
+    if bytes.len() > 1 {
+        let shorter = bytes.len() - 1;
+        reduced.push(bytes[..shorter].to_vec());
+        let half = shorter / 2;
+        if half > 0 {
+            reduced.push(bytes[..half].to_vec());
+        }
+    }
+    reduced
+}
+
+fn truncate_text(text: &str, limit: usize) -> String {
+    let mut end = limit.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) { end -= 1; }
+    text[..end].to_owned()
+}
+
+fn reduce_value(value: &Value) -> Vec<Value> {
+    let mut reduced = Vec::new();
+    let shrink_data = |data: &[u8]| {
+        let mut candidates = Vec::new();
+        if !data.is_empty() {
+            candidates.push(data[..data.len() - 1].to_vec());
+            candidates.push(data[..data.len() / 2].to_vec());
+        }
+        candidates
+    };
+    match value {
+        Value::Open { target } | Value::Name(target) | Value::Error(target) => {
+            if !target.is_empty() {
+                reduced.push(match value {
+                    Value::Open { .. } => Value::Open { target: truncate_text(target, target.len() / 2) },
+                    Value::Name(_) => Value::Name(truncate_text(target, target.len() / 2)),
+                    _ => Value::Error(truncate_text(target, target.len() / 2)),
+                });
+            }
+        }
+        Value::ForgetName { name } => {
+            if name.len() > 1 {
+                reduced.push(Value::ForgetName { name: truncate_text(name, name.len() / 2) });
+            }
+        }
+        Value::OpenTerminal { target, rows, cols } => {
+            reduced.push(Value::OpenTerminal { target: target.clone(), rows: 1, cols: 1 });
+            let _ = (rows, cols);
+        }
+        Value::Resize { .. } => reduced.push(Value::Resize { rows: 1, cols: 1 }),
+        Value::Stdin(data) => {
+            for data in shrink_data(data) { reduced.push(Value::Stdin(data)); }
+        }
+        Value::Stdout(data) => {
+            for data in shrink_data(data) { reduced.push(Value::Stdout(data)); }
+        }
+        Value::Stderr(data) => {
+            for data in shrink_data(data) { reduced.push(Value::Stderr(data)); }
+        }
+        Value::Exit(code) => {
+            if *code != 0 { reduced.push(Value::Exit(0)); }
+        }
+        Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping => {}
+    }
+    reduced
+}
+
+pub fn seeds() -> Vec<Case> {
+    let mut malformed = Vec::new();
+    for bytes in [
+        vec![14, 0, 0, 0, 0],
+        vec![0, 0, 0, 0, 0],
+        vec![2, 0, 0, 1, 1],
+        vec![7, 0, 0, 0, 3],
+        vec![8, 0, 0, 16, 1],
+        vec![9, 0, 0, 0, 1],
+        vec![11, 0, 0, 0, 4, 0, 24, 0, 80],
+        vec![12, 0, 0, 0, 4, 0, 24, 0, 0],
+        vec![0, 0, 0, 0, 1, 0xff],
+        vec![5, 0, 0, 0, 8, 1, 2],
+        vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        vec![5, 0, 0, 0x40, 1],
+        vec![0],
+        vec![0, 0, 0],
+    ] {
+        malformed.push(Op::Decode { bytes, chunk: 1 });
+    }
+    let fragment = encode_model(&Value::Stdout(b"ab".to_vec())).unwrap();
+    let exit = encode_model(&Value::Exit(23)).unwrap();
+    let mut partial = fragment;
+    partial.extend_from_slice(&exit);
+    let values = vec![
+        Value::Open { target: "computer".into() },
+        Value::Describe,
+        Value::Name("node".into()),
+        Value::Ready,
+        Value::Stdin(vec![0, 255, 10]),
+        Value::Stdout(vec![7; 64]),
+        Value::Stderr(vec![0, 254]),
+        Value::Exit(-23),
+        Value::Error("é".into()),
+        Value::StdinClosed,
+        Value::Ping,
+        Value::OpenTerminal { target: "terminal".into(), rows: 24, cols: 80 },
+        Value::Resize { rows: 45, cols: 132 },
+        Value::ForgetName { name: "old-computer".into() },
+    ];
+    vec![
+        Case { ops: malformed },
+        Case { ops: vec![Op::DecodeAll { bytes: partial, chunk: 1 }] },
+        Case { ops: values.iter().cloned().map(Op::Encode).collect() },
+        Case { ops: vec![Op::RoundTrip { frames: values, chunk: 1 }] },
+        Case { ops: vec![Op::Decode { bytes: Vec::new(), chunk: 1 }] },
+        Case { ops: vec![
+            Op::Encode(Value::Stdin(vec![0; MAX_DATA + 1])),
+            Op::Encode(Value::Error("x".repeat(4097))),
+            Op::Encode(Value::Open { target: String::new() }),
+            Op::Encode(Value::OpenTerminal { target: "terminal".into(), rows: 0, cols: 80 }),
+            Op::Encode(Value::ForgetName { name: String::new() }),
+        ] },
+    ]
+}
+
+pub fn generate(seed: u64, count: usize) -> Vec<Case> {
+    let mut random = Random(seed | 1);
+    (0..count).map(|_| {
+        let ops = (0..1 + random.below(8)).map(|_| match random.below(5) {
+            0 => Op::Encode(random_value(&mut random)),
+            1 => {
+                let bytes = random_wire(&mut random);
+                let chunk = 1 + random.below(bytes.len().max(1));
+                Op::Decode { bytes, chunk }
+            }
+            2 => {
+                let bytes = random_wire(&mut random);
+                let chunk = 1 + random.below(bytes.len().max(1));
+                Op::DecodeAll { bytes, chunk }
+            }
+            3 => {
+                let mut bytes = Vec::new();
+                for _ in 0..1 + random.below(3) {
+                    bytes.extend(encode_model(&random_value(&mut random)).unwrap_or_default());
+                }
+                let chunk = 1 + random.below(bytes.len().max(1));
+                Op::DecodeAll { bytes, chunk }
+            }
+            _ => {
+                let mut frames = Vec::new();
+                for _ in 0..1 + random.below(3) {
+                    let value = random_value(&mut random);
+                    if encode_model(&value).is_ok() { frames.push(value); }
+                }
+                if frames.is_empty() { frames.push(Value::Ready); }
+                Op::RoundTrip { frames, chunk: 1 + random.below(9) }
+            }
+        }).collect();
+        Case { ops }
+    }).collect()
+}
+
+fn random_wire(random: &mut Random) -> Vec<u8> {
+    match random.below(4) {
+        0 => encode_model(&random_value(random)).unwrap_or_else(|()| vec![0]),
+        1 => {
+            let value = random_value(random);
+            let mut bytes = encode_model(&value).unwrap_or_default();
+            if !bytes.is_empty() { bytes.truncate(bytes.len().saturating_sub(1 + random.below(3))); }
+            bytes
+        }
+        2 => {
+            let declared = random.below(17 * 1024) as u32;
+            let mut bytes = vec![random.below(16) as u8];
+            bytes.extend_from_slice(&declared.to_be_bytes());
+            bytes.extend(std::iter::repeat_n(0x41, random.below(8)));
+            bytes
+        }
+        _ => (0..random.below(12)).map(|_| random.below(256) as u8).collect(),
+    }
+}
+
+fn random_value(random: &mut Random) -> Value {
+    let text = |random: &mut Random, max: usize| {
+        let len = random.below(max + 1);
+        (0..len).map(|_| (b'a' + random.below(26) as u8) as char).collect::<String>()
+    };
+    match random.below(14) {
+        0 => Value::Open { target: text(random, 12) },
+        1 => Value::OpenTerminal { target: text(random, 8), rows: 1 + random.below(64) as u16, cols: 1 + random.below(64) as u16 },
+        2 => Value::Resize { rows: 1 + random.below(64) as u16, cols: 1 + random.below(64) as u16 },
+        3 => Value::Describe,
+        4 => Value::Name(text(random, 16)),
+        5 => Value::Ready,
+        6 => Value::Stdin((0..random.below(24)).map(|_| random.below(256) as u8).collect()),
+        7 => Value::Stdout((0..random.below(24)).map(|_| random.below(256) as u8).collect()),
+        8 => Value::Stderr((0..random.below(24)).map(|_| random.below(256) as u8).collect()),
+        9 => Value::Exit(random.next() as i32),
+        10 => Value::Error(text(random, 24)),
+        11 => Value::StdinClosed,
+        12 => Value::Ping,
+        _ => {
+            let len = 1 + random.below(12);
+            Value::ForgetName { name: "n".repeat(len) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzz_ir_frame_partial_read_is_never_counted_twice() {
+        let case = Case {
+            ops: vec![Op::DecodeAll {
+                bytes: {
+                    let mut bytes = encode_model(&Value::Stdout(b"one".to_vec())).unwrap();
+                    bytes.extend(encode_model(&Value::Exit(0)).unwrap());
+                    bytes
+                },
+                chunk: 1,
+            }],
+        };
+        case.validate().unwrap();
+        let observation = case.observe().unwrap();
+        check(&case, &observation).unwrap();
+        // Corrupt a copy of a real history: duplicate the first decoded frame
+        // across the same fragmented read.
+        let mut corrupted = observation.clone();
+        if let StepObs::DecodeAll { frames, .. } = &mut corrupted.steps[0] {
+            frames.insert(1, frames[0].clone());
+        }
+        let failure = check(&case, &corrupted).expect_err("duplicated partial-read history must be rejected");
+        assert_eq!(failure.invariant, "switchboard.partial-read");
+        // Reduction must retain the fragmented read boundary; deleting it must
+        // not satisfy the predicate with a different (or absent) failure.
+        let predicate = |candidate: &Case| {
+            let observation = candidate.observe().ok()?;
+            let mut corrupted = observation.clone();
+            let fragmented = candidate.ops.iter().any(|op| matches!(op,
+                Op::DecodeAll { bytes, chunk } if *chunk < bytes.len().max(2)
+            ));
+            if !fragmented { return None; }
+            if let Some(StepObs::DecodeAll { frames, .. }) = corrupted.steps.first_mut() {
+                if frames.is_empty() { return None; }
+                frames.insert(1, frames[0].clone());
+            }
+            check(candidate, &corrupted).err()
+        };
+        let (minimal, _) = super::super::support::minimize_case(
+            &case, &failure, |candidate: &Case| candidate.reductions(), predicate,
+        );
+        assert_ne!(serde_json::to_value(&minimal).unwrap(), serde_json::to_value(&case).unwrap());
+        assert_eq!(predicate(&minimal).unwrap().invariant, "switchboard.partial-read");
+        // A different required invariant must not accept the same reduction.
+        let wrong = Failure::new("switchboard.status", "wrong failure");
+        let (unchanged, _) = super::super::support::minimize_case(
+            &case, &wrong, |candidate: &Case| candidate.reductions(), predicate,
+        );
+        assert_eq!(serde_json::to_value(&unchanged).unwrap(), serde_json::to_value(&case).unwrap());
+        // Removing the fragmented read leaves no prerequisite for the failure.
+        let unfragmented = Case { ops: vec![Op::Decode {
+            bytes: encode_model(&Value::Exit(0)).unwrap(), chunk: 1,
+        }] };
+        assert!(predicate(&unfragmented).is_none());
+        eprintln!("frame oracle-negative: one fragmented read duplicated; reduced to {} operation(s)", minimal.ops.len());
+    }
+
+    #[test]
+    fn fuzz_ir_malformed_tail_preserves_prefix_and_reduction_prerequisites() {
+        for tail in [vec![255, 0, 0, 0, 0], vec![5, 0, 0, 0, 4, b'x']] {
+            let mut bytes = model_encode_all(&[
+                Value::Stdout(b"prefix".to_vec()), Value::Stderr(b"second".to_vec()),
+            ]).unwrap();
+            bytes.extend(tail);
+            let case = Case { ops: vec![
+                Op::DecodeAll { bytes, chunk: 1 },
+                Op::DecodeAll { bytes: vec![255, 0, 0, 0, 0], chunk: 1 },
+            ] };
+            let observation = case.run().unwrap();
+            for mutation in 0..3 {
+                let mut corrupted = observation.clone();
+                let StepObs::DecodeAll { frames, error, eof } = &mut corrupted.steps[0] else { unreachable!() };
+                assert!(*error && !*eof);
+                match mutation {
+                    0 => { frames.remove(0); }
+                    1 => frames.insert(0, frames[0].clone()),
+                    _ => frames[0] = Value::Ping,
+                }
+                assert_eq!(check(&case, &corrupted).unwrap_err().invariant, "switchboard.partial-read");
+            }
+            let failure = Failure::new("switchboard.partial-read", "missing prefix");
+            let predicate = |candidate: &Case| {
+                let mut observed = candidate.observe().ok()?;
+                for step in &mut observed.steps {
+                    if let StepObs::DecodeAll { frames, .. } = step {
+                        if !frames.is_empty() { frames.remove(0); }
+                    }
+                }
+                check(candidate, &observed).err()
+            };
+            let (minimal, attempts) = super::super::support::minimize_case(
+                &case, &failure, |candidate: &Case| candidate.reductions(), predicate,
+            );
+            assert!(attempts > 0);
+            assert!(minimal.ops.iter().any(has_damaged_tail));
+            assert_eq!(predicate(&minimal).unwrap().invariant, failure.invariant);
+            assert!(minimal.reductions().iter().all(|candidate| candidate.ops.iter().any(has_damaged_tail)));
+            let prefix_only = Case { ops: vec![Op::DecodeAll {
+                bytes: encode_model(&Value::Ping).unwrap(), chunk: 1,
+            }] };
+            assert!(!prefix_only.ops.iter().any(has_damaged_tail));
+        }
+    }
+
+    #[test]
+    fn fuzz_ir_frame_model_rejects_oversized_and_truncated_wire() {
+        let mut bytes = vec![5, 0, 0, 0, 4];
+        bytes.extend_from_slice(b"abc");
+        assert!(decode_model(&bytes).is_err());
+        let oversized = [5, 0, 0, 0x40, 0x01];
+        assert!(decode_model(&oversized).is_err());
+        assert!(encode_model(&Value::Stdin(vec![0; MAX_DATA + 1])).is_err());
+    }
+}

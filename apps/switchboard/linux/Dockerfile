@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && install -d -m 0700 -o switchboard -g switchboard /var/lib/switchboard
 WORKDIR /opt/switchboard
 COPY --chmod=0755 target/debug/switchboard ./switchboard
-COPY apps/switchboard/bootstrap.json ./bootstrap.json
+COPY target/debug/bootstrap.json ./bootstrap.json
 ENV TERM=xterm-256color LANG=C.UTF-8 XDG_DATA_HOME=/var/lib/switchboard
 USER switchboard
 WORKDIR /home/switchboard

@@ -17,6 +17,7 @@ members = [
     "tools/vastai",
     "tools/actor-control-flow-lint",
     "tools/myelin-e2e-fuzz",
+    "tools/switchboard-e2e-fuzz",
     "tools/benchmarks",
 ]
 default-members = [
@@ -45,6 +46,11 @@ iroh-base = { version = "1.1", default-features = false, features = ["key"] }
 iroh-relay = { version = "1.1", default-features = false, features = ["test-utils"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[patch.crates-io]
+# Q01: noq 1.4.0 rejects contiguous buffered input as "too many gaps".
+# Pin the upstream compaction fix (n0-computer/noq#866), not a larger buffer.
+noq-proto = { git = "https://github.com/n0-computer/noq", rev = "3ff2822f9e6ef327501f75cd6bc0f7d0f3e9b76a" }
 
 [package]
 name = "swactor"
@@ -124,6 +130,8 @@ crossbeam-utils = "0.8.21"
 parking_lot = "0.12"
 
 [dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 proptest = "1"
 proptest-state-machine = "0.3"
 loom = "0.7"
