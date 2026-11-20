@@ -115,6 +115,60 @@ environment, working directory and PATH. Text arguments must be UTF-8 without NU
 empty arguments are preserved; the opening payload is limited to 16 KiB. Upgrade
 both operator and member before using `exec`; older nodes reject it.
 
+### Latency and transfer tracing
+
+`trace` runs the normal client, writes one JSONL trace, and generates an HTML
+report. It prints the report path and never opens a browser. `--out PATH` names
+the report; the trace is the same path with a `.jsonl` extension. The default is
+`$TMPDIR/switchboard-trace.html`, so runs overwrite each other unless you choose
+a path; there is no trace archive, index, or retention pass. A control probe
+writes `<stem>.probe.jsonl` beside the trace.
+
+```sh
+switchboard trace exec linux-demo -- cat /remote/file
+switchboard trace workload linux-demo --out /tmp/download.html  # 16 MiB download
+switchboard trace workload linux-demo --direction up  # upload, remote count check
+switchboard trace workload linux-demo --direction both
+switchboard trace workload linux-demo --source zero    # no remote disk
+switchboard trace workload linux-demo --source paced --block 65536 --gap-ms 10
+switchboard trace workload linux-demo --probe          # add a control session
+switchboard trace workload linux-demo --label loopback # local-member baseline
+switchboard trace sweep linux-demo --mib 1,4,16 --repeat 3 --out /tmp/sweep.html
+```
+
+`sweep` runs the sizes interleaved by repeat, writes one JSONL per run beside
+the report, and builds one HTML report. Its top section is a completion-curve
+chart over all repeats plus a per-size table of completion p50/range, wall
+rate, flow rate, and paused share. The detailed charts default to the largest
+first repeat; the selector exposes all runs. Use it for scaling questions, not
+for a single transfer diagnosis.
+
+`workload` uses POSIX `sh`, `yes`, `head`, `wc`, `sleep`, and `cat` on the remote host.
+The download sources are a generated text file, `/dev/zero`, a generator pipe,
+or a paced zero stream. Upload sends a deterministic local pattern and has the
+remote verify the byte count. Bidirectional runs a remote `cat` echo. Every run
+records schema-versioned metadata (direction, source, expected bytes, client
+build, control trace) in the JSONL.
+
+The terminal and HTML reports separate client connect/handshake, remote
+readiness, first byte, payload window, and exit; they also report throughput and
+pauses (gaps in the measured direction of ≥20 ms after the previous write), with
+the longest pause and a sensitivity table. Round trips (one input frame to the
+next output chunk) are only meaningful for request/response sessions; a bulk
+download has none.
+
+`--probe` runs a second, independent `cat` echo session. The daemon's 1 s
+heartbeat drives one probe at a time; the report shows raw p50/p99/max and missed
+counts for before/during/after the transfer. Probe pre/post roll is included in
+wall time but excluded from the payload window. The probe is a control endpoint,
+not a pure network RTT. It does not generate conclusions.
+
+For a code/transport baseline, run the same workload against a member on the
+same host and label it with `--label loopback`; compare the traces directly.
+`SWITCHBOARD_TRACE=/path` still enables a raw trace on normal `connect`/`exec`.
+Tracing stays client-side; it adds no wire-protocol frames. Report math is
+covered by `python3 -m unittest discover -s tools -p 'test_trace_report.py'`.
+
 Both modes use the same authorization and name pins. Disconnect cancels the owned
 process tree, not either node; commands are never automatically replayed. Slow
 readers backpressure children; cancellation remains independent of full buffers.
