@@ -46,6 +46,11 @@ mod shell_cli;
 #[cfg(not(test))]
 mod telemetry;
 mod telemetry_access;
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "command entrypoints run outside unit tests")
+)]
+mod trace_cli;
 
 #[cfg(test)]
 mod fuzz_ir;
@@ -74,7 +79,7 @@ use swactor::actor::ActorAddress;
 #[cfg(not(test))]
 use swactor::runtime::Runtime;
 #[cfg(not(test))]
-use swactor_engine::{ActorCompletion, Engine, TokioBackend, TokioConfig};
+use swactor_engine::{ActorCompletion, Engine, TaskSpawner, TokioBackend, TokioConfig};
 
 #[cfg(not(test))]
 use bootstrap::Bootstrap;
@@ -91,9 +96,20 @@ const HELP: &str = "Switchboard — a standalone swactor node\n\
 Usage: switchboard [identity] [OPTIONS]\n\
        switchboard connect <computer>\n\
        switchboard exec <computer> -- <program> [args...]\n\
+       switchboard trace connect <computer> [--out PATH]\n\
+       switchboard trace exec <computer> [--out PATH] -- <program> [args...]\n\
+       switchboard trace workload <computer> [--out PATH] [--mib N] [--direction ...] [--source ...] [--probe]\n\
+       switchboard trace sweep <computer> [--mib 1,4,16] [--repeat N] [--out PATH]\n\
        switchboard forget-name <computer>\n\
   connect COMPUTER         Open an interactive terminal (redirected I/O uses ordinary pipes)\n\
   exec COMPUTER -- PROGRAM [ARG...]  Execute directly with byte-exact pipes (no shell expansion)\n\
+  trace connect COMPUTER   Run the real client, keep a trace, and show its report\n\
+  trace exec COMPUTER -- PROGRAM [ARG...]  Byte-exact exec with a trace and report\n\
+  trace workload COMPUTER [--mib N] [--direction ...] [--source ...] [--probe]\n\
+                                              Run a deterministic transfer workload\n\
+                                              Reports default to $TMPDIR/switchboard-trace.html\n\
+  trace sweep COMPUTER [--mib LIST] [--repeat N]\n\
+                                              Interleaved size sweep with one report\n\
   forget-name COMPUTER     Explicitly remove a remembered name-to-key binding\n\
   identity                 Create/load the identity and print its public node ID, then exit\n\
   --state PATH             Identity directory (default: per-user application data)\n\
@@ -343,6 +359,80 @@ async fn stop_signal() -> Result<()> {
 }
 
 #[cfg(not(test))]
+fn client_engine() -> Result<Engine> {
+    // The CLI has one I/O worker but no node identity, transport, or actors.
+    // All async execution still belongs to the engine substrate.
+    Ok(Engine::new(
+        swactor::runtime::RuntimeParts::new(Default::default()),
+        TokioBackend::new(TokioConfig {
+            worker_threads: 1,
+            ..Default::default()
+        })?,
+    )?)
+}
+
+#[cfg(not(test))]
+fn wait_for_client(
+    engine: Engine,
+    tasks: TaskSpawner,
+    task: impl Future<Output = Result<i32>> + Send + 'static,
+) -> Result<i32> {
+    let completion = ActorCompletion::new();
+    let observation = ClientCompletion {
+        done: completion.clone(),
+        result: None,
+    };
+    tasks.spawn(async move {
+        let mut observation = observation;
+        observation.result = Some(
+            tokio::select! {
+                result = task => result,
+                result = stop_signal() => result.map(|()| 130),
+            }
+            .map_err(|error| format!("{error:#}")),
+        );
+    });
+    let result = completion.wait().map_err(anyhow::Error::msg);
+    drop(engine);
+    result
+}
+
+#[cfg(not(test))]
+pub(crate) fn run_client(
+    engine: Engine,
+    tasks: TaskSpawner,
+    target: String,
+    exec: Option<(String, Vec<String>)>,
+    trace: shell_cli::TraceOptions,
+    discard_stdout: bool,
+    input_bytes: Option<u64>,
+) -> Result<i32> {
+    let blocking = engine.handle().blocking_work_sender();
+    wait_for_client(engine, tasks, async move {
+        shell_cli::run(target, exec, &blocking, trace, discard_stdout, input_bytes).await
+    })
+}
+
+#[cfg(not(test))]
+pub(crate) fn run_probe(
+    engine: Engine,
+    tasks: TaskSpawner,
+    target: String,
+    config: shell_cli::ProbeConfig,
+) -> Result<i32> {
+    wait_for_client(engine, tasks, async move {
+        shell_cli::probe(target, config).await.map(|()| 0)
+    })
+}
+
+#[cfg(not(test))]
+fn run_forget_name(engine: Engine, tasks: TaskSpawner, name: String) -> Result<i32> {
+    wait_for_client(engine, tasks, async move {
+        shell_cli::forget_name(name).await.map(|()| 0)
+    })
+}
+
+#[cfg(not(test))]
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
@@ -350,6 +440,30 @@ fn main() -> Result<()> {
         ensure!(args.next().is_none(), "usage: switchboard --version");
         println!("{}", build_info::VERSION);
         return Ok(());
+    }
+    if first.as_deref() == Some("trace") {
+        let code = trace_cli::run(args.collect(), |spec| {
+            let engine = client_engine()?;
+            let tasks = engine.task_spawner();
+            if let Some(probe) = spec.probe {
+                run_probe(engine, tasks, spec.target, probe)
+            } else {
+                run_client(
+                    engine,
+                    tasks,
+                    spec.target,
+                    spec.exec,
+                    shell_cli::TraceOptions {
+                        path: spec.trace_path,
+                        env: false,
+                        info: spec.info,
+                    },
+                    spec.discard_stdout,
+                    spec.input_bytes,
+                )
+            }
+        })?;
+        std::process::exit(code);
     }
     if matches!(first.as_deref(), Some("connect" | "exec" | "forget-name")) {
         let forget_name = first.as_deref() == Some("forget-name");
@@ -371,38 +485,26 @@ fn main() -> Result<()> {
             ensure!(args.next().is_none(), "{usage}");
             None
         };
-        // The CLI has one I/O worker but no node identity, transport, or actors.
-        // All async execution still belongs to the engine substrate.
-        let engine = Engine::new(
-            swactor::runtime::RuntimeParts::new(Default::default()),
-            TokioBackend::new(TokioConfig {
-                worker_threads: 1,
-                ..Default::default()
-            })?,
-        )?;
-        let completion = ActorCompletion::new();
-        let observation = ClientCompletion {
-            done: completion.clone(),
-            result: None,
-        };
+        let engine = client_engine()?;
         let tasks = engine.task_spawner();
-        let blocking = engine.handle().blocking_work_sender();
-        tasks.spawn(async move {
-            let mut observation = observation;
-            observation.result = Some(
-                tokio::select! {
-                    result = async {
-                        if forget_name { shell_cli::forget_name(target).await.map(|()| 0) }
-                        else { shell_cli::run(target, exec, &blocking).await }
-                    } => result,
-                    result = stop_signal() => result.map(|()| 130),
-                }
-                .map_err(|error| format!("{error:#}")),
-            );
-        });
-        let result = completion.wait().map_err(anyhow::Error::msg);
-        drop(engine);
-        std::process::exit(result?);
+        let code = if forget_name {
+            run_forget_name(engine, tasks, target)?
+        } else {
+            run_client(
+                engine,
+                tasks,
+                target,
+                exec,
+                shell_cli::TraceOptions {
+                    path: None,
+                    env: true,
+                    info: None,
+                },
+                false,
+                None,
+            )?
+        };
+        std::process::exit(code);
     }
     let Some(mut options) = Options::parse(first.into_iter().chain(args))? else {
         return Ok(());
