@@ -21,8 +21,8 @@ pub(crate) fn generate(seed: u64, count: usize) -> Vec<Case> {
         let base = seed
             .wrapping_add((index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
             .wrapping_add(1);
-        cases.push(runtime_random(base ^ 0x7275_6e));
-        cases.push(inbox_admin_random(base ^ 0xa11d_501));
+        cases.push(runtime_random(base ^ 0x0072_756e));
+        cases.push(inbox_admin_random(base ^ 0x0a11_d501));
         cases.push(multiworker_random(base ^ 0x3a17_ab1e));
     }
     cases

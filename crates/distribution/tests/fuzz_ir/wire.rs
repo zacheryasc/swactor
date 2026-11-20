@@ -3,16 +3,16 @@
 //! are materialized in the case, so replay never reinterprets a newer codec.
 
 use crate::Failure;
-use distribution::messages::{
-    distribution_codec_registry, Ack, IndirectAck, JoinRequest, JoinResponse, MembershipGossip,
-    MembershipPeer, MetadataGossip, Ping, PingReq, RegistryGossip,
-};
-use swactor_transport::NetworkMessage;
 use distribution::messages::actor_codec_registry;
+use distribution::messages::{
+    Ack, IndirectAck, JoinRequest, JoinResponse, MembershipGossip, MembershipPeer, MetadataGossip,
+    Ping, PingReq, RegistryGossip, distribution_codec_registry,
+};
 use distribution::swim::actor::SwimIn;
 use distribution::types::{MemberState, NodeId, NodeRecord};
 use serde::{Deserialize, Serialize};
 use std::any::TypeId;
+use swactor_transport::NetworkMessage;
 
 const MAX_OPS: usize = 128;
 const MAX_BYTES: usize = 4096;
@@ -23,13 +23,38 @@ fn node(seed: u8) -> NodeId {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageSpec {
-    Ping { from: u8, sequence: u64, piggyback: Vec<u8> },
-    Ack { from: u8, sequence: u64, piggyback: Vec<u8> },
-    PingReq { from: u8, target: u8, sequence: u64, piggyback: Vec<u8> },
-    IndirectAck { target: u8, sequence: u64, piggyback: Vec<u8> },
-    JoinRequest { from: u8 },
-    JoinResponse { members: Vec<(u8, bool, u64)> },
-    MembershipGossip { from: u8, peers: Vec<u8>, leaving: bool },
+    Ping {
+        from: u8,
+        sequence: u64,
+        piggyback: Vec<u8>,
+    },
+    Ack {
+        from: u8,
+        sequence: u64,
+        piggyback: Vec<u8>,
+    },
+    PingReq {
+        from: u8,
+        target: u8,
+        sequence: u64,
+        piggyback: Vec<u8>,
+    },
+    IndirectAck {
+        target: u8,
+        sequence: u64,
+        piggyback: Vec<u8>,
+    },
+    JoinRequest {
+        from: u8,
+    },
+    JoinResponse {
+        members: Vec<(u8, bool, u64)>,
+    },
+    MembershipGossip {
+        from: u8,
+        peers: Vec<u8>,
+        leaving: bool,
+    },
     RegistryGossipEmpty,
     MetadataGossipEmpty,
 }
@@ -58,10 +83,18 @@ pub enum Expected {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
-    Encode { message: MessageSpec },
-    Decode { tag: String, bytes: Vec<u8>, expected: Expected },
+    Encode {
+        message: MessageSpec,
+    },
+    Decode {
+        tag: String,
+        bytes: Vec<u8>,
+        expected: Expected,
+    },
     ActorLocal,
-    ActorRoundTrip { message: MessageSpec },
+    ActorRoundTrip {
+        message: MessageSpec,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,10 +104,19 @@ pub struct Case {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Step {
-    Encode { tag: String, decoded: Option<MessageSpec> },
-    Decode { result: Option<MessageSpec> },
-    ActorLocal { rejected: bool },
-    ActorRoundTrip { decoded: Option<MessageSpec> },
+    Encode {
+        tag: String,
+        decoded: Option<MessageSpec>,
+    },
+    Decode {
+        result: Option<MessageSpec>,
+    },
+    ActorLocal {
+        rejected: bool,
+    },
+    ActorRoundTrip {
+        decoded: Option<MessageSpec>,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -90,7 +132,8 @@ impl Case {
         for (index, op) in self.ops.iter().enumerate() {
             match op {
                 Op::Encode { message } | Op::ActorRoundTrip { message } => {
-                    validate_message(message).map_err(|error| format!("instruction {index}: {error}"))?;
+                    validate_message(message)
+                        .map_err(|error| format!("instruction {index}: {error}"))?;
                 }
                 Op::Decode { tag, bytes, .. } => {
                     if tag.len() > 256 || bytes.len() > MAX_BYTES {
@@ -199,27 +242,41 @@ impl Case {
         self.validate()
             .map_err(|error| Failure::new("wire.invalid_case", error))?;
         if observation.steps.len() != self.ops.len() {
-            return Err(Failure::new("distribution.wire", "observation does not cover every instruction"));
+            return Err(Failure::new(
+                "distribution.wire",
+                "observation does not cover every instruction",
+            ));
         }
         let registry = distribution_codec_registry();
         for (index, op) in self.ops.iter().enumerate() {
             let expected = match op {
                 Op::Encode { message } => {
-                    let (tag, _) = encode(&registry, message)
-                        .map_err(|error| Failure::new("distribution.wire", format!("instruction {index}: {error}")))?;
-                    Step::Encode { tag, decoded: Some(message.clone()) }
+                    let (tag, _) = encode(&registry, message).map_err(|error| {
+                        Failure::new("distribution.wire", format!("instruction {index}: {error}"))
+                    })?;
+                    Step::Encode {
+                        tag,
+                        decoded: Some(message.clone()),
+                    }
                 }
                 Op::Decode { expected, .. } => match expected {
-                    Expected::Message(message) => Step::Decode { result: Some(message.clone()) },
+                    Expected::Message(message) => Step::Decode {
+                        result: Some(message.clone()),
+                    },
                     Expected::Rejected => Step::Decode { result: None },
                 },
                 Op::ActorLocal => Step::ActorLocal { rejected: true },
-                Op::ActorRoundTrip { message } => Step::ActorRoundTrip { decoded: Some(message.clone()) },
+                Op::ActorRoundTrip { message } => Step::ActorRoundTrip {
+                    decoded: Some(message.clone()),
+                },
             };
             if observation.steps[index] != expected {
                 return Err(Failure::new(
                     "distribution.wire",
-                    format!("instruction {index}: recorded {:?}, expected {expected:?}", observation.steps[index]),
+                    format!(
+                        "instruction {index}: recorded {:?}, expected {expected:?}",
+                        observation.steps[index]
+                    ),
                 ));
             }
         }
@@ -253,21 +310,32 @@ fn validate_message(message: &MessageSpec) -> Result<(), String> {
         }
     };
     match message {
-        MessageSpec::Ping { from, piggyback, .. }
-        | MessageSpec::Ack { from, piggyback, .. } => {
+        MessageSpec::Ping {
+            from, piggyback, ..
+        }
+        | MessageSpec::Ack {
+            from, piggyback, ..
+        } => {
             check_peer(*from)?;
             if piggyback.len() > 256 {
                 return Err("piggyback exceeds bound".into());
             }
         }
-        MessageSpec::PingReq { from, target, piggyback, .. } => {
+        MessageSpec::PingReq {
+            from,
+            target,
+            piggyback,
+            ..
+        } => {
             check_peer(*from)?;
             check_peer(*target)?;
             if piggyback.len() > 256 {
                 return Err("piggyback exceeds bound".into());
             }
         }
-        MessageSpec::IndirectAck { target, piggyback, .. } => {
+        MessageSpec::IndirectAck {
+            target, piggyback, ..
+        } => {
             check_peer(*target)?;
             if piggyback.len() > 256 {
                 return Err("piggyback exceeds bound".into());
@@ -303,20 +371,69 @@ type Codec = swactor_transport::CodecRegistry;
 
 fn encode(registry: &Codec, spec: &MessageSpec) -> Result<(String, Vec<u8>), String> {
     match spec {
-        MessageSpec::Ping { from, sequence, piggyback } => registry
-            .encode(TypeId::of::<Ping>(), Box::new(Ping { from: node(*from), sequence: *sequence, piggyback: piggyback.clone() }))
+        MessageSpec::Ping {
+            from,
+            sequence,
+            piggyback,
+        } => registry
+            .encode(
+                TypeId::of::<Ping>(),
+                Box::new(Ping {
+                    from: node(*from),
+                    sequence: *sequence,
+                    piggyback: piggyback.clone(),
+                }),
+            )
             .map_err(|error| error.to_string()),
-        MessageSpec::Ack { from, sequence, piggyback } => registry
-            .encode(TypeId::of::<Ack>(), Box::new(Ack { from: node(*from), sequence: *sequence, piggyback: piggyback.clone() }))
+        MessageSpec::Ack {
+            from,
+            sequence,
+            piggyback,
+        } => registry
+            .encode(
+                TypeId::of::<Ack>(),
+                Box::new(Ack {
+                    from: node(*from),
+                    sequence: *sequence,
+                    piggyback: piggyback.clone(),
+                }),
+            )
             .map_err(|error| error.to_string()),
-        MessageSpec::PingReq { from, target, sequence, piggyback } => registry
-            .encode(TypeId::of::<PingReq>(), Box::new(PingReq { from: node(*from), target: node(*target), sequence: *sequence, piggyback: piggyback.clone() }))
+        MessageSpec::PingReq {
+            from,
+            target,
+            sequence,
+            piggyback,
+        } => registry
+            .encode(
+                TypeId::of::<PingReq>(),
+                Box::new(PingReq {
+                    from: node(*from),
+                    target: node(*target),
+                    sequence: *sequence,
+                    piggyback: piggyback.clone(),
+                }),
+            )
             .map_err(|error| error.to_string()),
-        MessageSpec::IndirectAck { target, sequence, piggyback } => registry
-            .encode(TypeId::of::<IndirectAck>(), Box::new(IndirectAck { target: node(*target), sequence: *sequence, piggyback: piggyback.clone() }))
+        MessageSpec::IndirectAck {
+            target,
+            sequence,
+            piggyback,
+        } => registry
+            .encode(
+                TypeId::of::<IndirectAck>(),
+                Box::new(IndirectAck {
+                    target: node(*target),
+                    sequence: *sequence,
+                    piggyback: piggyback.clone(),
+                }),
+            )
             .map_err(|error| error.to_string()),
         MessageSpec::JoinRequest { from } => registry
-            .encode(TypeId::of::<JoinRequest>(), Box::new(JoinRequest { from: node(*from) }))
+            .encode(
+                TypeId::of::<JoinRequest>(),
+                Box::new(JoinRequest { from: node(*from) }),
+            )
             .map_err(|error| error.to_string()),
         MessageSpec::JoinResponse { members } => registry
             .encode(
@@ -326,58 +443,112 @@ fn encode(registry: &Codec, spec: &MessageSpec) -> Result<(String, Vec<u8>), Str
                         .iter()
                         .map(|(peer, alive, incarnation)| NodeRecord {
                             node_id: node(*peer),
-                            state: if *alive { MemberState::Alive } else { MemberState::Dead },
+                            state: if *alive {
+                                MemberState::Alive
+                            } else {
+                                MemberState::Dead
+                            },
                             incarnation: *incarnation,
                         })
                         .collect(),
                 }),
             )
             .map_err(|error| error.to_string()),
-        MessageSpec::MembershipGossip { from, peers, leaving } => registry
+        MessageSpec::MembershipGossip {
+            from,
+            peers,
+            leaving,
+        } => registry
             .encode(
                 TypeId::of::<MembershipGossip>(),
                 Box::new(MembershipGossip {
-                    from: MembershipPeer { node_id: node(*from), direct_addrs: Vec::new(), relay_url: None },
+                    from: MembershipPeer {
+                        node_id: node(*from),
+                        direct_addrs: Vec::new(),
+                        relay_url: None,
+                    },
                     peers: peers
                         .iter()
-                        .map(|peer| MembershipPeer { node_id: node(*peer), direct_addrs: Vec::new(), relay_url: None })
+                        .map(|peer| MembershipPeer {
+                            node_id: node(*peer),
+                            direct_addrs: Vec::new(),
+                            relay_url: None,
+                        })
                         .collect(),
                     leaving: *leaving,
                 }),
             )
             .map_err(|error| error.to_string()),
         MessageSpec::RegistryGossipEmpty => registry
-            .encode(TypeId::of::<RegistryGossip>(), Box::new(RegistryGossip { entries: Vec::new(), delivery: None }))
+            .encode(
+                TypeId::of::<RegistryGossip>(),
+                Box::new(RegistryGossip {
+                    entries: Vec::new(),
+                    delivery: None,
+                }),
+            )
             .map_err(|error| error.to_string()),
         MessageSpec::MetadataGossipEmpty => registry
-            .encode(TypeId::of::<MetadataGossip>(), Box::new(MetadataGossip { entries: Vec::new() }))
+            .encode(
+                TypeId::of::<MetadataGossip>(),
+                Box::new(MetadataGossip {
+                    entries: Vec::new(),
+                }),
+            )
             .map_err(|error| error.to_string()),
     }
 }
 
 fn decode(registry: &Codec, tag: &str, bytes: &[u8]) -> Result<MessageSpec, String> {
-    let any = registry.decode(tag, bytes).map_err(|error| error.to_string())?;
+    let any = registry
+        .decode(tag, bytes)
+        .map_err(|error| error.to_string())?;
     if let Some(value) = any.downcast_ref::<Ping>() {
-        return Ok(MessageSpec::Ping { from: value.from.0[0], sequence: value.sequence, piggyback: value.piggyback.clone() });
+        return Ok(MessageSpec::Ping {
+            from: value.from.0[0],
+            sequence: value.sequence,
+            piggyback: value.piggyback.clone(),
+        });
     }
     if let Some(value) = any.downcast_ref::<Ack>() {
-        return Ok(MessageSpec::Ack { from: value.from.0[0], sequence: value.sequence, piggyback: value.piggyback.clone() });
+        return Ok(MessageSpec::Ack {
+            from: value.from.0[0],
+            sequence: value.sequence,
+            piggyback: value.piggyback.clone(),
+        });
     }
     if let Some(value) = any.downcast_ref::<PingReq>() {
-        return Ok(MessageSpec::PingReq { from: value.from.0[0], target: value.target.0[0], sequence: value.sequence, piggyback: value.piggyback.clone() });
+        return Ok(MessageSpec::PingReq {
+            from: value.from.0[0],
+            target: value.target.0[0],
+            sequence: value.sequence,
+            piggyback: value.piggyback.clone(),
+        });
     }
     if let Some(value) = any.downcast_ref::<IndirectAck>() {
-        return Ok(MessageSpec::IndirectAck { target: value.target.0[0], sequence: value.sequence, piggyback: value.piggyback.clone() });
+        return Ok(MessageSpec::IndirectAck {
+            target: value.target.0[0],
+            sequence: value.sequence,
+            piggyback: value.piggyback.clone(),
+        });
     }
     if let Some(value) = any.downcast_ref::<JoinRequest>() {
-        return Ok(MessageSpec::JoinRequest { from: value.from.0[0] });
+        return Ok(MessageSpec::JoinRequest {
+            from: value.from.0[0],
+        });
     }
     if let Some(value) = any.downcast_ref::<JoinResponse>() {
         return Ok(MessageSpec::JoinResponse {
             members: value
                 .members
                 .iter()
-                .map(|member| (member.node_id.0[0], member.state == MemberState::Alive, member.incarnation))
+                .map(|member| {
+                    (
+                        member.node_id.0[0],
+                        member.state == MemberState::Alive,
+                        member.incarnation,
+                    )
+                })
                 .collect(),
         });
     }
@@ -388,15 +559,16 @@ fn decode(registry: &Codec, tag: &str, bytes: &[u8]) -> Result<MessageSpec, Stri
             leaving: value.leaving,
         });
     }
-    if let Some(value) = any.downcast_ref::<RegistryGossip>() {
-        if value.entries.is_empty() && value.delivery.is_none() {
-            return Ok(MessageSpec::RegistryGossipEmpty);
-        }
+    if let Some(value) = any.downcast_ref::<RegistryGossip>()
+        && value.entries.is_empty()
+        && value.delivery.is_none()
+    {
+        return Ok(MessageSpec::RegistryGossipEmpty);
     }
-    if let Some(value) = any.downcast_ref::<MetadataGossip>() {
-        if value.entries.is_empty() {
-            return Ok(MessageSpec::MetadataGossipEmpty);
-        }
+    if let Some(value) = any.downcast_ref::<MetadataGossip>()
+        && value.entries.is_empty()
+    {
+        return Ok(MessageSpec::MetadataGossipEmpty);
     }
     Err("decoded a variant outside the wire language".into())
 }
@@ -431,7 +603,13 @@ fn swim_to_spec(swim: &SwimIn) -> Option<MessageSpec> {
             members: value
                 .members
                 .iter()
-                .map(|member| (member.node_id.0[0], member.state == MemberState::Alive, member.incarnation))
+                .map(|member| {
+                    (
+                        member.node_id.0[0],
+                        member.state == MemberState::Alive,
+                        member.incarnation,
+                    )
+                })
                 .collect(),
         }),
         SwimIn::MembershipGossip(value) => Some(MessageSpec::MembershipGossip {
@@ -468,7 +646,11 @@ impl Random {
 fn seeds(seed: u64) -> Vec<Case> {
     let mut cases = Vec::new();
     let registry = distribution_codec_registry();
-    let ping = MessageSpec::Ping { from: 1, sequence: 42, piggyback: vec![0, 255, 1] };
+    let ping = MessageSpec::Ping {
+        from: 1,
+        sequence: 42,
+        piggyback: vec![0, 255, 1],
+    };
     let (tag, bytes) = encode(&registry, &ping).unwrap();
     let mut truncated = bytes.clone();
     truncated.truncate(bytes.len() / 2);
@@ -481,23 +663,57 @@ fn seeds(seed: u64) -> Vec<Case> {
         (tag.clone(), trailing, Expected::Rejected),
         (tag.clone(), Vec::new(), Expected::Rejected),
         (tag.clone(), br#"{"from":[]}"#.to_vec(), Expected::Rejected),
-        ("swactor_dist::Unknown".to_owned(), bytes.clone(), Expected::Rejected),
+        (
+            "swactor_dist::Unknown".to_owned(),
+            bytes.clone(),
+            Expected::Rejected,
+        ),
         (tag.clone(), wrong_tag, Expected::Rejected),
     ];
     let mut ops = vec![
-        Op::Encode { message: ping.clone() },
-        Op::Decode { tag: tag.clone(), bytes: bytes.clone(), expected: Expected::Message(ping.clone()) },
-        Op::ActorRoundTrip { message: ping.clone() },
+        Op::Encode {
+            message: ping.clone(),
+        },
+        Op::Decode {
+            tag: tag.clone(),
+            bytes: bytes.clone(),
+            expected: Expected::Message(ping.clone()),
+        },
+        Op::ActorRoundTrip {
+            message: ping.clone(),
+        },
         Op::ActorLocal,
     ];
-    ops.extend(malformed.into_iter().map(|(tag, bytes, expected)| Op::Decode { tag, bytes, expected }));
+    ops.extend(
+        malformed
+            .into_iter()
+            .map(|(tag, bytes, expected)| Op::Decode {
+                tag,
+                bytes,
+                expected,
+            }),
+    );
     cases.push(Case { ops });
     cases.push(Case {
         ops: vec![
-            Op::Encode { message: MessageSpec::JoinResponse { members: vec![(0, true, 3), (1, false, 4)] } },
-            Op::Encode { message: MessageSpec::MembershipGossip { from: 0, peers: vec![2, 1], leaving: false } },
-            Op::Encode { message: MessageSpec::RegistryGossipEmpty },
-            Op::Encode { message: MessageSpec::MetadataGossipEmpty },
+            Op::Encode {
+                message: MessageSpec::JoinResponse {
+                    members: vec![(0, true, 3), (1, false, 4)],
+                },
+            },
+            Op::Encode {
+                message: MessageSpec::MembershipGossip {
+                    from: 0,
+                    peers: vec![2, 1],
+                    leaving: false,
+                },
+            },
+            Op::Encode {
+                message: MessageSpec::RegistryGossipEmpty,
+            },
+            Op::Encode {
+                message: MessageSpec::MetadataGossipEmpty,
+            },
             Op::ActorLocal,
         ],
     });
@@ -519,9 +735,15 @@ fn generated(random: &mut Random) -> Case {
                 sequence: random.next(),
                 piggyback: Vec::new(),
             },
-            2 => MessageSpec::JoinRequest { from: random.pick(4) as u8 },
+            2 => MessageSpec::JoinRequest {
+                from: random.pick(4) as u8,
+            },
             3 => MessageSpec::JoinResponse {
-                members: vec![(random.pick(4) as u8, random.next() & 1 == 0, 1 + random.next() % 8)],
+                members: vec![(
+                    random.pick(4) as u8,
+                    random.next() & 1 == 0,
+                    1 + random.next() % 8,
+                )],
             },
             _ => MessageSpec::MembershipGossip {
                 from: random.pick(4) as u8,
@@ -540,7 +762,11 @@ fn generated(random: &mut Random) -> Case {
                         let index = random.pick(corrupted.len());
                         corrupted[index] ^= 0xff;
                     }
-                    ops.push(Op::Decode { tag, bytes: corrupted, expected: Expected::Rejected });
+                    ops.push(Op::Decode {
+                        tag,
+                        bytes: corrupted,
+                        expected: Expected::Rejected,
+                    });
                 }
             }
         }
@@ -562,7 +788,13 @@ mod tests {
         let mut observation = case.execute().unwrap();
         case.check(&observation).unwrap();
         let first = observation.steps.len() - 1;
-        observation.steps[first] = Step::Decode { result: Some(MessageSpec::Ping { from: 1, sequence: 42, piggyback: vec![] }) };
+        observation.steps[first] = Step::Decode {
+            result: Some(MessageSpec::Ping {
+                from: 1,
+                sequence: 42,
+                piggyback: vec![],
+            }),
+        };
         let failure = case.check(&observation).unwrap_err();
         assert_eq!(failure.invariant, "distribution.wire");
         let saved = crate::SavedCase {
@@ -577,7 +809,13 @@ mod tests {
             };
             let mut observation = case.execute()?;
             if let Some(last) = observation.steps.last_mut() {
-                *last = Step::Decode { result: Some(MessageSpec::Ping { from: 1, sequence: 42, piggyback: vec![] }) };
+                *last = Step::Decode {
+                    result: Some(MessageSpec::Ping {
+                        from: 1,
+                        sequence: 42,
+                        piggyback: vec![],
+                    }),
+                };
             }
             case.check(&observation)
         });

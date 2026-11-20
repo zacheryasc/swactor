@@ -11,8 +11,8 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::protocol::{self, Frame, MAX_DATA};
 
-use super::support::Random;
 use super::Failure;
+use super::support::Random;
 
 pub const MAX_OPS: usize = 64;
 const MODEL_MAX_DATA: usize = 16 * 1024;
@@ -23,10 +23,23 @@ const MAX_ROUND_TRIP: usize = 16;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "frame", content = "value", rename_all = "snake_case")]
 pub enum Value {
-    Open { target: String },
-    OpenTerminal { target: String, rows: u16, cols: u16 },
-    Exec { target: String, program: String, args: Vec<String> },
-    Resize { rows: u16, cols: u16 },
+    Open {
+        target: String,
+    },
+    OpenTerminal {
+        target: String,
+        rows: u16,
+        cols: u16,
+    },
+    Exec {
+        target: String,
+        program: String,
+        args: Vec<String>,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
     Describe,
     Name(String),
     Ready,
@@ -37,7 +50,9 @@ pub enum Value {
     Error(String),
     StdinClosed,
     Ping,
-    ForgetName { name: String },
+    ForgetName {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,10 +76,25 @@ pub struct Observation {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum StepObs {
-    Encode { bytes: Vec<u8>, error: bool },
-    Decode { frames: Vec<Value>, eof: bool, error: bool },
-    DecodeAll { frames: Vec<Value>, eof: bool, error: bool },
-    RoundTrip { frames: Vec<Value>, eof: bool, error: bool },
+    Encode {
+        bytes: Vec<u8>,
+        error: bool,
+    },
+    Decode {
+        frames: Vec<Value>,
+        eof: bool,
+        error: bool,
+    },
+    DecodeAll {
+        frames: Vec<Value>,
+        eof: bool,
+        error: bool,
+    },
+    RoundTrip {
+        frames: Vec<Value>,
+        eof: bool,
+        error: bool,
+    },
 }
 
 impl Case {
@@ -110,7 +140,8 @@ impl Case {
     }
 
     pub fn observe(&self) -> Result<Observation, Failure> {
-        self.validate().map_err(|detail| Failure::new("invalid_case", detail))?;
+        self.validate()
+            .map_err(|detail| Failure::new("invalid_case", detail))?;
         let mut steps = Vec::with_capacity(self.ops.len());
         for op in &self.ops {
             steps.push(observe_op(op));
@@ -152,10 +183,17 @@ fn validate_value(value: &Value, allow_invalid: bool) -> Result<(), String> {
         }
     };
     match value {
-        Value::Exec { target, program, args } => {
-            let size = args.iter().try_fold(6 + target.len() + program.len(), |size, arg| {
-                size.checked_add(2)?.checked_add(arg.len())
-            }).ok_or("exec size overflow")?;
+        Value::Exec {
+            target,
+            program,
+            args,
+        } => {
+            let size = args
+                .iter()
+                .try_fold(6 + target.len() + program.len(), |size, arg| {
+                    size.checked_add(2)?.checked_add(arg.len())
+                })
+                .ok_or("exec size overflow")?;
             if size > MODEL_MAX_DATA + 1 {
                 return Err("exec payload exceeds modelled boundary".into());
             }
@@ -164,7 +202,9 @@ fn validate_value(value: &Value, allow_invalid: bool) -> Result<(), String> {
             }
             Ok(())
         }
-        Value::Open { target } | Value::OpenTerminal { target, .. } | Value::ForgetName { name: target } => {
+        Value::Open { target }
+        | Value::OpenTerminal { target, .. }
+        | Value::ForgetName { name: target } => {
             if !allow_invalid && (target.is_empty() || target.len() > 256) {
                 return Err("invalid node selector".into());
             }
@@ -180,14 +220,18 @@ fn validate_value(value: &Value, allow_invalid: bool) -> Result<(), String> {
             }
         }
         Value::Resize { .. } => Ok(()),
-        Value::Describe | Value::Ready | Value::Exit(_) | Value::StdinClosed | Value::Ping => Ok(()),
+        Value::Describe | Value::Ready | Value::Exit(_) | Value::StdinClosed | Value::Ping => {
+            Ok(())
+        }
     }
 }
 
 fn model_encode_all(frames: &[Value]) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     for frame in frames {
-        bytes.extend(encode_model(frame).map_err(|()| "round trip frame is not encodable".to_owned())?);
+        bytes.extend(
+            encode_model(frame).map_err(|()| "round trip frame is not encodable".to_owned())?,
+        );
     }
     Ok(bytes)
 }
@@ -196,33 +240,51 @@ fn model_encode_all(frames: &[Value]) -> Result<Vec<u8>, String> {
 /// `protocol.rs` decisions.
 pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
     let (tag, len) = match value {
-        Value::Exec { target, program, args } => {
-            if target.is_empty() || target.len() > 256 || program.is_empty()
-                || program.contains('\0') || args.len() > u16::MAX as usize
+        Value::Exec {
+            target,
+            program,
+            args,
+        } => {
+            if target.is_empty()
+                || target.len() > 256
+                || program.is_empty()
+                || program.contains('\0')
+                || args.len() > u16::MAX as usize
                 || args.iter().any(|arg| arg.contains('\0'))
             {
                 return Err(());
             }
-            let len = args.iter().try_fold(6 + target.len() + program.len(), |len, arg| {
-                len.checked_add(2)?.checked_add(arg.len())
-            }).ok_or(())?;
+            let len = args
+                .iter()
+                .try_fold(6 + target.len() + program.len(), |len, arg| {
+                    len.checked_add(2)?.checked_add(arg.len())
+                })
+                .ok_or(())?;
             (14u8, len)
         }
         Value::Open { target } => {
-            if target.is_empty() || target.len() > 256 { return Err(()); }
+            if target.is_empty() || target.len() > 256 {
+                return Err(());
+            }
             (0u8, target.len())
         }
         Value::OpenTerminal { target, rows, cols } => {
-            if target.is_empty() || target.len() > 256 || *rows == 0 || *cols == 0 { return Err(()); }
+            if target.is_empty() || target.len() > 256 || *rows == 0 || *cols == 0 {
+                return Err(());
+            }
             (11u8, target.len() + 4)
         }
         Value::Resize { rows, cols } => {
-            if *rows == 0 || *cols == 0 { return Err(()); }
+            if *rows == 0 || *cols == 0 {
+                return Err(());
+            }
             (12u8, 4)
         }
         Value::Describe => (1u8, 0),
         Value::Name(name) => {
-            if name.len() > 256 { return Err(()); }
+            if name.len() > 256 {
+                return Err(());
+            }
             (2u8, name.len())
         }
         Value::Ready => (3u8, 0),
@@ -231,22 +293,32 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
         Value::Stderr(bytes) => (6u8, bytes.len()),
         Value::Exit(_) => (7u8, 4),
         Value::Error(text) => {
-            if text.len() > 4096 { return Err(()); }
+            if text.len() > 4096 {
+                return Err(());
+            }
             (8u8, text.len())
         }
         Value::StdinClosed => (9u8, 0),
         Value::Ping => (10u8, 0),
         Value::ForgetName { name } => {
-            if name.is_empty() || name.len() > 256 { return Err(()); }
+            if name.is_empty() || name.len() > 256 {
+                return Err(());
+            }
             (13u8, name.len())
         }
     };
-    if len > MODEL_MAX_DATA { return Err(()); }
+    if len > MODEL_MAX_DATA {
+        return Err(());
+    }
     let mut bytes = Vec::with_capacity(5 + len);
     bytes.push(tag);
     bytes.extend_from_slice(&(len as u32).to_be_bytes());
     match value {
-        Value::Exec { target, program, args } => {
+        Value::Exec {
+            target,
+            program,
+            args,
+        } => {
             for text in [target, program] {
                 bytes.extend_from_slice(&(text.len() as u16).to_be_bytes());
                 bytes.extend_from_slice(text.as_bytes());
@@ -257,7 +329,9 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
                 bytes.extend_from_slice(arg.as_bytes());
             }
         }
-        Value::Open { target } | Value::ForgetName { name: target } => bytes.extend_from_slice(target.as_bytes()),
+        Value::Open { target } | Value::ForgetName { name: target } => {
+            bytes.extend_from_slice(target.as_bytes())
+        }
         Value::OpenTerminal { target, rows, cols } => {
             bytes.extend_from_slice(&rows.to_be_bytes());
             bytes.extend_from_slice(&cols.to_be_bytes());
@@ -268,7 +342,9 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
             bytes.extend_from_slice(&cols.to_be_bytes());
         }
         Value::Name(text) | Value::Error(text) => bytes.extend_from_slice(text.as_bytes()),
-        Value::Stdin(data) | Value::Stdout(data) | Value::Stderr(data) => bytes.extend_from_slice(data),
+        Value::Stdin(data) | Value::Stdout(data) | Value::Stderr(data) => {
+            bytes.extend_from_slice(data)
+        }
         Value::Exit(code) => bytes.extend_from_slice(&code.to_be_bytes()),
         Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping => {}
     }
@@ -277,11 +353,17 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
 
 /// Independent single-frame decoder over an already materialized buffer.
 pub fn decode_model(bytes: &[u8]) -> Result<(Option<Value>, usize), ()> {
-    if bytes.is_empty() { return Ok((None, 0)); }
-    if bytes.len() < 5 { return Err(()); }
+    if bytes.is_empty() {
+        return Ok((None, 0));
+    }
+    if bytes.len() < 5 {
+        return Err(());
+    }
     let tag = bytes[0];
     let declared = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
-    if declared > MODEL_MAX_DATA { return Err(()); }
+    if declared > MODEL_MAX_DATA {
+        return Err(());
+    }
     let payload = &bytes[5..];
     let take = |count: usize| payload.get(..count).ok_or(());
     let text = |count: usize| -> Result<String, ()> {
@@ -290,19 +372,29 @@ pub fn decode_model(bytes: &[u8]) -> Result<(Option<Value>, usize), ()> {
     };
     let frame = match tag {
         0 => {
-            if !(1..=256).contains(&declared) { return Err(()); }
-            Value::Open { target: text(declared)? }
+            if !(1..=256).contains(&declared) {
+                return Err(());
+            }
+            Value::Open {
+                target: text(declared)?,
+            }
         }
         1 => {
-            if declared != 0 { return Err(()); }
+            if declared != 0 {
+                return Err(());
+            }
             Value::Describe
         }
         2 => {
-            if declared > 256 { return Err(()); }
+            if declared > 256 {
+                return Err(());
+            }
             Value::Name(text(declared)?)
         }
         3 => {
-            if declared != 0 { return Err(()); }
+            if declared != 0 {
+                return Err(());
+            }
             Value::Ready
         }
         4..=6 => {
@@ -314,62 +406,96 @@ pub fn decode_model(bytes: &[u8]) -> Result<(Option<Value>, usize), ()> {
             }
         }
         7 => {
-            if declared != 4 { return Err(()); }
+            if declared != 4 {
+                return Err(());
+            }
             let data = take(4)?;
             Value::Exit(i32::from_be_bytes([data[0], data[1], data[2], data[3]]))
         }
         8 => {
-            if declared > 4096 { return Err(()); }
+            if declared > 4096 {
+                return Err(());
+            }
             Value::Error(text(declared)?)
         }
         9 => {
-            if declared != 0 { return Err(()); }
+            if declared != 0 {
+                return Err(());
+            }
             Value::StdinClosed
         }
         10 => {
-            if declared != 0 { return Err(()); }
+            if declared != 0 {
+                return Err(());
+            }
             Value::Ping
         }
         11 => {
-            if !(5..=260).contains(&declared) { return Err(()); }
+            if !(5..=260).contains(&declared) {
+                return Err(());
+            }
             let size = take(4)?;
             let rows = u16::from_be_bytes([size[0], size[1]]);
             let cols = u16::from_be_bytes([size[2], size[3]]);
-            if rows == 0 || cols == 0 { return Err(()); }
+            if rows == 0 || cols == 0 {
+                return Err(());
+            }
             let target = payload.get(4..declared).ok_or(())?;
             let target = String::from_utf8(target.to_vec()).map_err(|_| ())?;
             Value::OpenTerminal { target, rows, cols }
         }
         12 => {
-            if declared != 4 { return Err(()); }
+            if declared != 4 {
+                return Err(());
+            }
             let size = take(4)?;
             let rows = u16::from_be_bytes([size[0], size[1]]);
             let cols = u16::from_be_bytes([size[2], size[3]]);
-            if rows == 0 || cols == 0 { return Err(()); }
+            if rows == 0 || cols == 0 {
+                return Err(());
+            }
             Value::Resize { rows, cols }
         }
         13 => {
-            if !(1..=256).contains(&declared) { return Err(()); }
-            Value::ForgetName { name: text(declared)? }
+            if !(1..=256).contains(&declared) {
+                return Err(());
+            }
+            Value::ForgetName {
+                name: text(declared)?,
+            }
         }
         14 => {
             let mut fields = take(declared)?;
             let target = exec_text(&mut fields)?;
             let program = exec_text(&mut fields)?;
-            if target.is_empty() || target.len() > 256 || program.is_empty() || program.contains('\0') {
+            if target.is_empty()
+                || target.len() > 256
+                || program.is_empty()
+                || program.contains('\0')
+            {
                 return Err(());
             }
             let argc = exec_u16(&mut fields)?;
             // Each argument requires at least its length word.
-            if argc > fields.len() / 2 { return Err(()); }
+            if argc > fields.len() / 2 {
+                return Err(());
+            }
             let mut args = Vec::with_capacity(argc);
             for _ in 0..argc {
                 let arg = exec_text(&mut fields)?;
-                if arg.contains('\0') { return Err(()); }
+                if arg.contains('\0') {
+                    return Err(());
+                }
                 args.push(arg);
             }
-            if !fields.is_empty() { return Err(()); }
-            Value::Exec { target, program, args }
+            if !fields.is_empty() {
+                return Err(());
+            }
+            Value::Exec {
+                target,
+                program,
+                args,
+            }
         }
         _ => return Err(()),
     };
@@ -385,7 +511,9 @@ fn exec_u16(fields: &mut &[u8]) -> Result<usize, ()> {
 
 fn exec_text(fields: &mut &[u8]) -> Result<String, ()> {
     let len = exec_u16(fields)?;
-    let text = std::str::from_utf8(fields.get(..len).ok_or(())?).map_err(|_| ())?.to_owned();
+    let text = std::str::from_utf8(fields.get(..len).ok_or(())?)
+        .map_err(|_| ())?
+        .to_owned();
     *fields = &fields[len..];
     Ok(text)
 }
@@ -398,7 +526,9 @@ fn decode_all_model(bytes: &[u8], frames: &mut Vec<Value>) -> Result<bool, ()> {
             Some(frame) => {
                 frames.push(frame);
                 remaining = &remaining[consumed..];
-                if remaining.is_empty() { return Ok(true); }
+                if remaining.is_empty() {
+                    return Ok(true);
+                }
             }
             None => return Ok(true),
         }
@@ -407,10 +537,25 @@ fn decode_all_model(bytes: &[u8], frames: &mut Vec<Value>) -> Result<bool, ()> {
 
 fn from_protocol(frame: Frame) -> Value {
     match frame {
-        Frame::Exec { target, program, args } => Value::Exec { target, program, args },
+        Frame::Exec {
+            target,
+            program,
+            args,
+        } => Value::Exec {
+            target,
+            program,
+            args,
+        },
         Frame::Open { target } => Value::Open { target },
-        Frame::OpenTerminal { target, size } => Value::OpenTerminal { target, rows: size.rows, cols: size.cols },
-        Frame::Resize(size) => Value::Resize { rows: size.rows, cols: size.cols },
+        Frame::OpenTerminal { target, size } => Value::OpenTerminal {
+            target,
+            rows: size.rows,
+            cols: size.cols,
+        },
+        Frame::Resize(size) => Value::Resize {
+            rows: size.rows,
+            cols: size.cols,
+        },
         Frame::Describe => Value::Describe,
         Frame::Name(name) => Value::Name(name),
         Frame::Ready => Value::Ready,
@@ -432,7 +577,11 @@ pub(super) struct Fragmented {
 }
 
 impl AsyncRead for Fragmented {
-    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         let remaining = &self.bytes[self.position..];
         let count = remaining.len().min(self.chunk).min(buf.remaining());
         buf.put_slice(&remaining[..count]);
@@ -442,7 +591,11 @@ impl AsyncRead for Fragmented {
 }
 
 pub(super) fn fragmented(bytes: Vec<u8>, chunk: usize) -> Fragmented {
-    Fragmented { bytes, position: 0, chunk }
+    Fragmented {
+        bytes,
+        position: 0,
+        chunk,
+    }
 }
 
 fn observe_op(op: &Op) -> StepObs {
@@ -450,16 +603,34 @@ fn observe_op(op: &Op) -> StepObs {
         Op::Encode(value) => {
             let mut bytes = Vec::new();
             match block_on_codec(protocol::write_frame(&mut bytes, &to_protocol(value))) {
-                Ok(()) => StepObs::Encode { bytes, error: false },
-                Err(_) => StepObs::Encode { bytes: Vec::new(), error: true },
+                Ok(()) => StepObs::Encode {
+                    bytes,
+                    error: false,
+                },
+                Err(_) => StepObs::Encode {
+                    bytes: Vec::new(),
+                    error: true,
+                },
             }
         }
         Op::Decode { bytes, chunk } => {
             let mut reader = fragmented(bytes.clone(), *chunk);
             match block_on_codec(protocol::read_frame(&mut reader)) {
-                Ok(Some(frame)) => StepObs::Decode { frames: vec![from_protocol(frame)], eof: false, error: false },
-                Ok(None) => StepObs::Decode { frames: Vec::new(), eof: true, error: false },
-                Err(_) => StepObs::Decode { frames: Vec::new(), eof: false, error: true },
+                Ok(Some(frame)) => StepObs::Decode {
+                    frames: vec![from_protocol(frame)],
+                    eof: false,
+                    error: false,
+                },
+                Ok(None) => StepObs::Decode {
+                    frames: Vec::new(),
+                    eof: true,
+                    error: false,
+                },
+                Err(_) => StepObs::Decode {
+                    frames: Vec::new(),
+                    eof: false,
+                    error: true,
+                },
             }
         }
         Op::DecodeAll { bytes, chunk } => {
@@ -468,8 +639,20 @@ fn observe_op(op: &Op) -> StepObs {
             loop {
                 match block_on_codec(protocol::read_frame(&mut reader)) {
                     Ok(Some(frame)) => frames.push(from_protocol(frame)),
-                    Ok(None) => return StepObs::DecodeAll { frames, eof: true, error: false },
-                    Err(_) => return StepObs::DecodeAll { frames, eof: false, error: true },
+                    Ok(None) => {
+                        return StepObs::DecodeAll {
+                            frames,
+                            eof: true,
+                            error: false,
+                        };
+                    }
+                    Err(_) => {
+                        return StepObs::DecodeAll {
+                            frames,
+                            eof: false,
+                            error: true,
+                        };
+                    }
                 }
             }
         }
@@ -483,15 +666,31 @@ fn observe_op(op: &Op) -> StepObs {
                 }
             }
             if write_error {
-                return StepObs::RoundTrip { frames: Vec::new(), eof: false, error: true };
+                return StepObs::RoundTrip {
+                    frames: Vec::new(),
+                    eof: false,
+                    error: true,
+                };
             }
             let mut reader = fragmented(bytes, *chunk);
             let mut decoded = Vec::new();
             loop {
                 match block_on_codec(protocol::read_frame(&mut reader)) {
                     Ok(Some(frame)) => decoded.push(from_protocol(frame)),
-                    Ok(None) => return StepObs::RoundTrip { frames: decoded, eof: true, error: false },
-                    Err(_) => return StepObs::RoundTrip { frames: decoded, eof: false, error: true },
+                    Ok(None) => {
+                        return StepObs::RoundTrip {
+                            frames: decoded,
+                            eof: true,
+                            error: false,
+                        };
+                    }
+                    Err(_) => {
+                        return StepObs::RoundTrip {
+                            frames: decoded,
+                            eof: false,
+                            error: true,
+                        };
+                    }
                 }
             }
         }
@@ -500,15 +699,29 @@ fn observe_op(op: &Op) -> StepObs {
 
 fn to_protocol(value: &Value) -> Frame {
     match value {
-        Value::Exec { target, program, args } => Frame::Exec {
-            target: target.clone(), program: program.clone(), args: args.clone(),
+        Value::Exec {
+            target,
+            program,
+            args,
+        } => Frame::Exec {
+            target: target.clone(),
+            program: program.clone(),
+            args: args.clone(),
         },
-        Value::Open { target } => Frame::Open { target: target.clone() },
+        Value::Open { target } => Frame::Open {
+            target: target.clone(),
+        },
         Value::OpenTerminal { target, rows, cols } => Frame::OpenTerminal {
             target: target.clone(),
-            size: swactor_process::TerminalSize { rows: *rows, cols: *cols },
+            size: swactor_process::TerminalSize {
+                rows: *rows,
+                cols: *cols,
+            },
         },
-        Value::Resize { rows, cols } => Frame::Resize(swactor_process::TerminalSize { rows: *rows, cols: *cols }),
+        Value::Resize { rows, cols } => Frame::Resize(swactor_process::TerminalSize {
+            rows: *rows,
+            cols: *cols,
+        }),
         Value::Describe => Frame::Describe,
         Value::Name(name) => Frame::Name(name.clone()),
         Value::Ready => Frame::Ready,
@@ -539,7 +752,10 @@ fn block_on_codec<F: Future>(future: F) -> F::Output {
 
 fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
     if observation.steps.len() != case.ops.len() {
-        return Err(Failure::new("switchboard.frame-fields", "observation count does not match the program"));
+        return Err(Failure::new(
+            "switchboard.frame-fields",
+            "observation count does not match the program",
+        ));
     }
     for (index, (op, observed)) in case.ops.iter().zip(&observation.steps).enumerate() {
         match (op, observed) {
@@ -548,7 +764,9 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                     if *error || bytes != &expected {
                         return Err(Failure::new(
                             "switchboard.frame-fields",
-                            format!("step {index}: encoded bytes differ from the independent wire model"),
+                            format!(
+                                "step {index}: encoded bytes differ from the independent wire model"
+                            ),
                         ));
                     }
                 }
@@ -561,29 +779,38 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                     }
                 }
             },
-            (Op::Decode { bytes, .. }, StepObs::Decode { frames, eof, error }) => match decode_model(bytes) {
-                Ok((Some(frame), _)) => {
-                    if *error || *eof || frames != &[frame] {
-                        return Err(Failure::new(
-                            "switchboard.frame-fields",
-                            format!("step {index}: decoded frame differs from the independent wire model"),
-                        ));
+            (Op::Decode { bytes, .. }, StepObs::Decode { frames, eof, error }) => {
+                match decode_model(bytes) {
+                    Ok((Some(frame), _)) => {
+                        if *error || *eof || frames != &[frame] {
+                            return Err(Failure::new(
+                                "switchboard.frame-fields",
+                                format!(
+                                    "step {index}: decoded frame differs from the independent wire model"
+                                ),
+                            ));
+                        }
+                    }
+                    Ok((None, _)) => {
+                        if *error || !*eof || !frames.is_empty() {
+                            return Err(Failure::new(
+                                "switchboard.frame-fields",
+                                format!("step {index}: unexpected empty read result"),
+                            ));
+                        }
+                    }
+                    Err(()) => {
+                        if !*error || !frames.is_empty() {
+                            return Err(Failure::new(
+                                "switchboard.frame-fields",
+                                format!(
+                                    "step {index}: malformed/truncated frame was not rejected boundedly"
+                                ),
+                            ));
+                        }
                     }
                 }
-                Ok((None, _)) => {
-                    if *error || !*eof || !frames.is_empty() {
-                        return Err(Failure::new("switchboard.frame-fields", format!("step {index}: unexpected empty read result")));
-                    }
-                }
-                Err(()) => {
-                    if !*error || !frames.is_empty() {
-                        return Err(Failure::new(
-                            "switchboard.frame-fields",
-                            format!("step {index}: malformed/truncated frame was not rejected boundedly"),
-                        ));
-                    }
-                }
-            },
+            }
             (Op::DecodeAll { bytes, .. }, StepObs::DecodeAll { frames, eof, error }) => {
                 let mut expected = Vec::new();
                 match decode_all_model(bytes, &mut expected) {
@@ -591,7 +818,9 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                         if *error || *eof != expected_eof || frames != &expected {
                             return Err(Failure::new(
                                 "switchboard.partial-read",
-                                format!("step {index}: fragmented multi-frame read differs from the wire model"),
+                                format!(
+                                    "step {index}: fragmented multi-frame read differs from the wire model"
+                                ),
                             ));
                         }
                     }
@@ -599,13 +828,22 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                         if !*error || *eof || frames != &expected {
                             return Err(Failure::new(
                                 "switchboard.partial-read",
-                                format!("step {index}: malformed tail did not preserve the decoded prefix and error"),
+                                format!(
+                                    "step {index}: malformed tail did not preserve the decoded prefix and error"
+                                ),
                             ));
                         }
                     }
                 }
             }
-            (Op::RoundTrip { frames, .. }, StepObs::RoundTrip { frames: observed, eof, error }) => {
+            (
+                Op::RoundTrip { frames, .. },
+                StepObs::RoundTrip {
+                    frames: observed,
+                    eof,
+                    error,
+                },
+            ) => {
                 let mut expected_bytes = Vec::new();
                 let mut encodable = true;
                 for frame in frames {
@@ -616,27 +854,40 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                 }
                 if !encodable {
                     if !*error {
-                        return Err(Failure::new("switchboard.frame-fields", format!("step {index}: unencodable round trip was accepted")));
+                        return Err(Failure::new(
+                            "switchboard.frame-fields",
+                            format!("step {index}: unencodable round trip was accepted"),
+                        ));
                     }
                     continue;
                 }
                 let mut expected = Vec::new();
-                let expected_eof = decode_all_model(&expected_bytes, &mut expected).unwrap_or(false);
+                let expected_eof =
+                    decode_all_model(&expected_bytes, &mut expected).unwrap_or(false);
                 if *error || *eof != expected_eof || observed != &expected {
                     return Err(Failure::new(
                         "switchboard.frame-fields",
-                        format!("step {index}: round trip did not preserve frame order and bytes; observed {observed:?}, expected {expected:?}, eof {eof}/{expected_eof}, error {error}"),
+                        format!(
+                            "step {index}: round trip did not preserve frame order and bytes; observed {observed:?}, expected {expected:?}, eof {eof}/{expected_eof}, error {error}"
+                        ),
                     ));
                 }
             }
-            _ => return Err(Failure::new("switchboard.frame-fields", format!("step {index}: observation kind mismatch"))),
+            _ => {
+                return Err(Failure::new(
+                    "switchboard.frame-fields",
+                    format!("step {index}: observation kind mismatch"),
+                ));
+            }
         }
     }
     Ok(())
 }
 
 fn has_damaged_tail(op: &Op) -> bool {
-    let Op::DecodeAll { bytes, .. } = op else { return false };
+    let Op::DecodeAll { bytes, .. } = op else {
+        return false;
+    };
     let mut prefix = Vec::new();
     decode_all_model(bytes, &mut prefix).is_err() && !prefix.is_empty()
 }
@@ -651,18 +902,30 @@ fn reduce_op(op: &Op) -> Vec<Op> {
         }
         Op::Decode { bytes, chunk } => {
             for bytes in reduce_bytes(bytes) {
-                reduced.push(Op::Decode { bytes, chunk: (*chunk).min(1) });
+                reduced.push(Op::Decode {
+                    bytes,
+                    chunk: (*chunk).min(1),
+                });
             }
             if bytes.len() > 1 && *chunk > 1 {
-                reduced.push(Op::Decode { bytes: bytes.clone(), chunk: 1 });
+                reduced.push(Op::Decode {
+                    bytes: bytes.clone(),
+                    chunk: 1,
+                });
             }
         }
         Op::DecodeAll { bytes, chunk } => {
             for bytes in reduce_bytes(bytes) {
-                reduced.push(Op::DecodeAll { bytes, chunk: (*chunk).min(1) });
+                reduced.push(Op::DecodeAll {
+                    bytes,
+                    chunk: (*chunk).min(1),
+                });
             }
             if bytes.len() > 1 && *chunk >= bytes.len() {
-                reduced.push(Op::DecodeAll { bytes: bytes.clone(), chunk: bytes.len() - 1 });
+                reduced.push(Op::DecodeAll {
+                    bytes: bytes.clone(),
+                    chunk: bytes.len() - 1,
+                });
             }
         }
         Op::RoundTrip { frames, chunk } => {
@@ -670,18 +933,27 @@ fn reduce_op(op: &Op) -> Vec<Op> {
                 for index in 0..frames.len() {
                     let mut frames = frames.clone();
                     frames.remove(index);
-                    reduced.push(Op::RoundTrip { frames, chunk: *chunk });
+                    reduced.push(Op::RoundTrip {
+                        frames,
+                        chunk: *chunk,
+                    });
                 }
             }
             for (index, frame) in frames.iter().enumerate() {
                 for value in reduce_value(frame) {
                     let mut frames = frames.clone();
                     frames[index] = value;
-                    reduced.push(Op::RoundTrip { frames, chunk: *chunk });
+                    reduced.push(Op::RoundTrip {
+                        frames,
+                        chunk: *chunk,
+                    });
                 }
             }
             if *chunk > 1 {
-                reduced.push(Op::RoundTrip { frames: frames.clone(), chunk: 1 });
+                reduced.push(Op::RoundTrip {
+                    frames: frames.clone(),
+                    chunk: 1,
+                });
             }
         }
     }
@@ -703,7 +975,9 @@ fn reduce_bytes(bytes: &[u8]) -> Vec<Vec<u8>> {
 
 fn truncate_text(text: &str, limit: usize) -> String {
     let mut end = limit.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) { end -= 1; }
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
     text[..end].to_owned()
 }
 
@@ -718,37 +992,63 @@ fn reduce_value(value: &Value) -> Vec<Value> {
         candidates
     };
     match value {
-        Value::Exec { target, program, args } => {
+        Value::Exec {
+            target,
+            program,
+            args,
+        } => {
             if !target.is_empty() {
                 reduced.push(Value::Exec {
-                    target: truncate_text(target, target.len() / 2), program: program.clone(), args: args.clone(),
+                    target: truncate_text(target, target.len() / 2),
+                    program: program.clone(),
+                    args: args.clone(),
                 });
             }
             if !program.is_empty() {
                 reduced.push(Value::Exec {
-                    target: target.clone(), program: truncate_text(program, program.len() / 2), args: args.clone(),
+                    target: target.clone(),
+                    program: truncate_text(program, program.len() / 2),
+                    args: args.clone(),
                 });
             }
             if !args.is_empty() {
-                reduced.push(Value::Exec { target: target.clone(), program: program.clone(), args: Vec::new() });
+                reduced.push(Value::Exec {
+                    target: target.clone(),
+                    program: program.clone(),
+                    args: Vec::new(),
+                });
             }
             // Bound reducer work even for thousands of empty arguments.
-            for index in (0..args.len()).take(4).chain(args.len().checked_sub(1)).collect::<std::collections::BTreeSet<_>>() {
+            for index in (0..args.len())
+                .take(4)
+                .chain(args.len().checked_sub(1))
+                .collect::<std::collections::BTreeSet<_>>()
+            {
                 let arg = &args[index];
                 let mut shorter = args.clone();
                 shorter.remove(index);
-                reduced.push(Value::Exec { target: target.clone(), program: program.clone(), args: shorter });
+                reduced.push(Value::Exec {
+                    target: target.clone(),
+                    program: program.clone(),
+                    args: shorter,
+                });
                 if !arg.is_empty() {
                     let mut shorter = args.clone();
                     shorter[index] = truncate_text(arg, arg.len() / 2);
-                    reduced.push(Value::Exec { target: target.clone(), program: program.clone(), args: shorter });
+                    reduced.push(Value::Exec {
+                        target: target.clone(),
+                        program: program.clone(),
+                        args: shorter,
+                    });
                 }
             }
         }
         Value::Open { target } | Value::Name(target) | Value::Error(target) => {
             if !target.is_empty() {
                 reduced.push(match value {
-                    Value::Open { .. } => Value::Open { target: truncate_text(target, target.len() / 2) },
+                    Value::Open { .. } => Value::Open {
+                        target: truncate_text(target, target.len() / 2),
+                    },
                     Value::Name(_) => Value::Name(truncate_text(target, target.len() / 2)),
                     _ => Value::Error(truncate_text(target, target.len() / 2)),
                 });
@@ -756,25 +1056,39 @@ fn reduce_value(value: &Value) -> Vec<Value> {
         }
         Value::ForgetName { name } => {
             if name.len() > 1 {
-                reduced.push(Value::ForgetName { name: truncate_text(name, name.len() / 2) });
+                reduced.push(Value::ForgetName {
+                    name: truncate_text(name, name.len() / 2),
+                });
             }
         }
         Value::OpenTerminal { target, rows, cols } => {
-            reduced.push(Value::OpenTerminal { target: target.clone(), rows: 1, cols: 1 });
+            reduced.push(Value::OpenTerminal {
+                target: target.clone(),
+                rows: 1,
+                cols: 1,
+            });
             let _ = (rows, cols);
         }
         Value::Resize { .. } => reduced.push(Value::Resize { rows: 1, cols: 1 }),
         Value::Stdin(data) => {
-            for data in shrink_data(data) { reduced.push(Value::Stdin(data)); }
+            for data in shrink_data(data) {
+                reduced.push(Value::Stdin(data));
+            }
         }
         Value::Stdout(data) => {
-            for data in shrink_data(data) { reduced.push(Value::Stdout(data)); }
+            for data in shrink_data(data) {
+                reduced.push(Value::Stdout(data));
+            }
         }
         Value::Stderr(data) => {
-            for data in shrink_data(data) { reduced.push(Value::Stderr(data)); }
+            for data in shrink_data(data) {
+                reduced.push(Value::Stderr(data));
+            }
         }
         Value::Exit(code) => {
-            if *code != 0 { reduced.push(Value::Exit(0)); }
+            if *code != 0 {
+                reduced.push(Value::Exit(0));
+            }
         }
         Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping => {}
     }
@@ -806,7 +1120,9 @@ pub fn seeds() -> Vec<Case> {
     let mut partial = fragment;
     partial.extend_from_slice(&exit);
     let values = vec![
-        Value::Open { target: "computer".into() },
+        Value::Open {
+            target: "computer".into(),
+        },
         Value::Describe,
         Value::Name("node".into()),
         Value::Ready,
@@ -817,24 +1133,64 @@ pub fn seeds() -> Vec<Case> {
         Value::Error("é".into()),
         Value::StdinClosed,
         Value::Ping,
-        Value::OpenTerminal { target: "terminal".into(), rows: 24, cols: 80 },
-        Value::Resize { rows: 45, cols: 132 },
-        Value::ForgetName { name: "old-computer".into() },
-        Value::Exec { target: "node".into(), program: "/bin/echo".into(), args: vec!["".into(), "$HOME; * ' \"\n".into(), "雪é".into()] },
+        Value::OpenTerminal {
+            target: "terminal".into(),
+            rows: 24,
+            cols: 80,
+        },
+        Value::Resize {
+            rows: 45,
+            cols: 132,
+        },
+        Value::ForgetName {
+            name: "old-computer".into(),
+        },
+        Value::Exec {
+            target: "node".into(),
+            program: "/bin/echo".into(),
+            args: vec!["".into(), "$HOME; * ' \"\n".into(), "雪é".into()],
+        },
     ];
     let mut cases = vec![
         Case { ops: malformed },
-        Case { ops: vec![Op::DecodeAll { bytes: partial, chunk: 1 }] },
-        Case { ops: values.iter().cloned().map(Op::Encode).collect() },
-        Case { ops: vec![Op::RoundTrip { frames: values, chunk: 1 }] },
-        Case { ops: vec![Op::Decode { bytes: Vec::new(), chunk: 1 }] },
-        Case { ops: vec![
-            Op::Encode(Value::Stdin(vec![0; MAX_DATA + 1])),
-            Op::Encode(Value::Error("x".repeat(4097))),
-            Op::Encode(Value::Open { target: String::new() }),
-            Op::Encode(Value::OpenTerminal { target: "terminal".into(), rows: 0, cols: 80 }),
-            Op::Encode(Value::ForgetName { name: String::new() }),
-        ] },
+        Case {
+            ops: vec![Op::DecodeAll {
+                bytes: partial,
+                chunk: 1,
+            }],
+        },
+        Case {
+            ops: values.iter().cloned().map(Op::Encode).collect(),
+        },
+        Case {
+            ops: vec![Op::RoundTrip {
+                frames: values,
+                chunk: 1,
+            }],
+        },
+        Case {
+            ops: vec![Op::Decode {
+                bytes: Vec::new(),
+                chunk: 1,
+            }],
+        },
+        Case {
+            ops: vec![
+                Op::Encode(Value::Stdin(vec![0; MAX_DATA + 1])),
+                Op::Encode(Value::Error("x".repeat(4097))),
+                Op::Encode(Value::Open {
+                    target: String::new(),
+                }),
+                Op::Encode(Value::OpenTerminal {
+                    target: "terminal".into(),
+                    rows: 0,
+                    cols: 80,
+                }),
+                Op::Encode(Value::ForgetName {
+                    name: String::new(),
+                }),
+            ],
+        },
     ];
     cases.extend(exec_seeds());
     cases
@@ -846,7 +1202,10 @@ fn exec_value(variant: usize) -> Value {
     let mut args = Vec::new();
     match variant {
         0 => args = vec!["".into(), "$HOME; * ' \"\n".into(), "雪é".into()],
-        1 => { target = "雪".repeat(85); program = "/路径/程序".into(); }
+        1 => {
+            target = "雪".repeat(85);
+            program = "/路径/程序".into();
+        }
         2 => args.push("x".repeat(MODEL_MAX_DATA - 10)),
         3 => args.push("x".repeat(MODEL_MAX_DATA - 9)),
         4 => program.clear(),
@@ -855,10 +1214,17 @@ fn exec_value(variant: usize) -> Value {
         7 => target.clear(),
         8 => target = "n".repeat(257),
         9 => args = vec![String::new(); (MODEL_MAX_DATA - 8) / 2],
-        10 => { target = "n".repeat(256); args.push(String::new()); }
+        10 => {
+            target = "n".repeat(256);
+            args.push(String::new());
+        }
         _ => {}
     }
-    Value::Exec { target, program, args }
+    Value::Exec {
+        target,
+        program,
+        args,
+    }
 }
 
 // Literal baseline keeps malformed probes independent of encoder validation.
@@ -872,7 +1238,10 @@ fn exec_probe(variant: usize) -> Vec<u8> {
         4 => payload[10] = 0,
         5 => payload[7] = 0,
         6 => payload[7] = 2,
-        7 => { payload[6] = 0xff; payload[7] = 0xff; }
+        7 => {
+            payload[6] = 0xff;
+            payload[7] = 0xff;
+        }
         8 => payload.push(0),
         9 => payload[9] = 2,
         10 => payload[1] = 255,
@@ -908,7 +1277,10 @@ fn exec_seeds() -> Vec<Case> {
         let mut ops = vec![Op::Encode(value.clone())];
         if let Ok(bytes) = encode_model(&value) {
             ops.push(Op::Decode { bytes, chunk: 1 });
-            ops.push(Op::RoundTrip { frames: vec![value, Value::StdinClosed, Value::Exit(0)], chunk: 3 });
+            ops.push(Op::RoundTrip {
+                frames: vec![value, Value::StdinClosed, Value::Exit(0)],
+                chunk: 3,
+            });
         }
         cases.push(Case { ops });
     }
@@ -916,53 +1288,76 @@ fn exec_seeds() -> Vec<Case> {
         let bytes = exec_probe(variant);
         let mut prefixed = encode_model(&exec_value(11)).unwrap();
         prefixed.extend_from_slice(&bytes);
-        cases.push(Case { ops: vec![
-            Op::Decode { bytes, chunk: 1 },
-            Op::DecodeAll { bytes: prefixed, chunk: 2 },
-        ] });
+        cases.push(Case {
+            ops: vec![
+                Op::Decode { bytes, chunk: 1 },
+                Op::DecodeAll {
+                    bytes: prefixed,
+                    chunk: 2,
+                },
+            ],
+        });
     }
     let wire = exec_probe(17);
-    cases.push(Case { ops: (1..wire.len()).map(|end| Op::Decode {
-        bytes: wire[..end].to_vec(), chunk: 1,
-    }).collect() });
+    cases.push(Case {
+        ops: (1..wire.len())
+            .map(|end| Op::Decode {
+                bytes: wire[..end].to_vec(),
+                chunk: 1,
+            })
+            .collect(),
+    });
     cases
 }
 
 pub fn generate(seed: u64, count: usize) -> Vec<Case> {
     let mut random = Random(seed | 1);
-    (0..count).map(|_| {
-        let ops = (0..1 + random.below(5)).map(|_| match random.below(5) {
-            0 => Op::Encode(random_value(&mut random)),
-            1 => {
-                let bytes = random_wire(&mut random);
-                let chunk = 1 + random.below(bytes.len().max(1));
-                Op::Decode { bytes, chunk }
-            }
-            2 => {
-                let bytes = random_wire(&mut random);
-                let chunk = 1 + random.below(bytes.len().max(1));
-                Op::DecodeAll { bytes, chunk }
-            }
-            3 => {
-                let mut bytes = Vec::new();
-                for _ in 0..1 + random.below(3) {
-                    bytes.extend(encode_model(&random_value(&mut random)).unwrap_or_default());
-                }
-                let chunk = 1 + random.below(bytes.len().max(1));
-                Op::DecodeAll { bytes, chunk }
-            }
-            _ => {
-                let mut frames = Vec::new();
-                for _ in 0..1 + random.below(3) {
-                    let value = random_value(&mut random);
-                    if encode_model(&value).is_ok() { frames.push(value); }
-                }
-                if frames.is_empty() { frames.push(Value::Ready); }
-                Op::RoundTrip { frames, chunk: 1 + random.below(9) }
-            }
-        }).collect();
-        Case { ops }
-    }).collect()
+    (0..count)
+        .map(|_| {
+            let ops = (0..1 + random.below(5))
+                .map(|_| match random.below(5) {
+                    0 => Op::Encode(random_value(&mut random)),
+                    1 => {
+                        let bytes = random_wire(&mut random);
+                        let chunk = 1 + random.below(bytes.len().max(1));
+                        Op::Decode { bytes, chunk }
+                    }
+                    2 => {
+                        let bytes = random_wire(&mut random);
+                        let chunk = 1 + random.below(bytes.len().max(1));
+                        Op::DecodeAll { bytes, chunk }
+                    }
+                    3 => {
+                        let mut bytes = Vec::new();
+                        for _ in 0..1 + random.below(3) {
+                            bytes.extend(
+                                encode_model(&random_value(&mut random)).unwrap_or_default(),
+                            );
+                        }
+                        let chunk = 1 + random.below(bytes.len().max(1));
+                        Op::DecodeAll { bytes, chunk }
+                    }
+                    _ => {
+                        let mut frames = Vec::new();
+                        for _ in 0..1 + random.below(3) {
+                            let value = random_value(&mut random);
+                            if encode_model(&value).is_ok() {
+                                frames.push(value);
+                            }
+                        }
+                        if frames.is_empty() {
+                            frames.push(Value::Ready);
+                        }
+                        Op::RoundTrip {
+                            frames,
+                            chunk: 1 + random.below(9),
+                        }
+                    }
+                })
+                .collect();
+            Case { ops }
+        })
+        .collect()
 }
 
 fn random_wire(random: &mut Random) -> Vec<u8> {
@@ -972,7 +1367,9 @@ fn random_wire(random: &mut Random) -> Vec<u8> {
         1 => {
             let value = random_value(random);
             let mut bytes = encode_model(&value).unwrap_or_default();
-            if !bytes.is_empty() { bytes.truncate(bytes.len().saturating_sub(1 + random.below(3))); }
+            if !bytes.is_empty() {
+                bytes.truncate(bytes.len().saturating_sub(1 + random.below(3)));
+            }
             bytes
         }
         2 => {
@@ -982,25 +1379,50 @@ fn random_wire(random: &mut Random) -> Vec<u8> {
             bytes.extend(std::iter::repeat_n(0x41, random.below(8)));
             bytes
         }
-        _ => (0..random.below(12)).map(|_| random.below(256) as u8).collect(),
+        _ => (0..random.below(12))
+            .map(|_| random.below(256) as u8)
+            .collect(),
     }
 }
 
 fn random_value(random: &mut Random) -> Value {
     let text = |random: &mut Random, max: usize| {
         let len = random.below(max + 1);
-        (0..len).map(|_| (b'a' + random.below(26) as u8) as char).collect::<String>()
+        (0..len)
+            .map(|_| (b'a' + random.below(26) as u8) as char)
+            .collect::<String>()
     };
     match random.below(16) {
-        0 => Value::Open { target: text(random, 12) },
-        1 => Value::OpenTerminal { target: text(random, 8), rows: 1 + random.below(64) as u16, cols: 1 + random.below(64) as u16 },
-        2 => Value::Resize { rows: 1 + random.below(64) as u16, cols: 1 + random.below(64) as u16 },
+        0 => Value::Open {
+            target: text(random, 12),
+        },
+        1 => Value::OpenTerminal {
+            target: text(random, 8),
+            rows: 1 + random.below(64) as u16,
+            cols: 1 + random.below(64) as u16,
+        },
+        2 => Value::Resize {
+            rows: 1 + random.below(64) as u16,
+            cols: 1 + random.below(64) as u16,
+        },
         3 => Value::Describe,
         4 => Value::Name(text(random, 16)),
         5 => Value::Ready,
-        6 => Value::Stdin((0..random.below(24)).map(|_| random.below(256) as u8).collect()),
-        7 => Value::Stdout((0..random.below(24)).map(|_| random.below(256) as u8).collect()),
-        8 => Value::Stderr((0..random.below(24)).map(|_| random.below(256) as u8).collect()),
+        6 => Value::Stdin(
+            (0..random.below(24))
+                .map(|_| random.below(256) as u8)
+                .collect(),
+        ),
+        7 => Value::Stdout(
+            (0..random.below(24))
+                .map(|_| random.below(256) as u8)
+                .collect(),
+        ),
+        8 => Value::Stderr(
+            (0..random.below(24))
+                .map(|_| random.below(256) as u8)
+                .collect(),
+        ),
         9 => Value::Exit(random.next() as i32),
         10 => Value::Error(text(random, 24)),
         11 => Value::StdinClosed,
@@ -1008,7 +1430,9 @@ fn random_value(random: &mut Random) -> Value {
         13 | 14 => exec_value(random.below(12)),
         _ => {
             let len = 1 + random.below(12);
-            Value::ForgetName { name: "n".repeat(len) }
+            Value::ForgetName {
+                name: "n".repeat(len),
+            }
         }
     }
 }
@@ -1019,25 +1443,43 @@ mod tests {
 
     #[test]
     fn fuzz_ir_exec_literal_arguments_negative_oracle_and_replay() {
-        let case = Case { ops: vec![Op::RoundTrip {
-            frames: vec![exec_value(0)], chunk: 1,
-        }] };
+        let case = Case {
+            ops: vec![Op::RoundTrip {
+                frames: vec![exec_value(0)],
+                chunk: 1,
+            }],
+        };
         let serialized = serde_json::to_vec(&case).unwrap();
         let replay: Case = serde_json::from_slice(&serialized).unwrap();
         let mut observed = replay.run().unwrap();
-        let StepObs::RoundTrip { frames, .. } = &mut observed.steps[0] else { unreachable!() };
-        let Value::Exec { args, .. } = &mut frames[0] else { unreachable!() };
+        let StepObs::RoundTrip { frames, .. } = &mut observed.steps[0] else {
+            unreachable!()
+        };
+        let Value::Exec { args, .. } = &mut frames[0] else {
+            unreachable!()
+        };
         args.remove(0);
-        assert_eq!(check(&replay, &observed).unwrap_err().invariant, "switchboard.frame-fields");
+        assert_eq!(
+            check(&replay, &observed).unwrap_err().invariant,
+            "switchboard.frame-fields"
+        );
         assert!(!replay.reductions().is_empty());
-        assert_eq!(encode_model(&exec_value(2)).unwrap().len(), MODEL_MAX_DATA + 5);
+        assert_eq!(
+            encode_model(&exec_value(2)).unwrap().len(),
+            MODEL_MAX_DATA + 5
+        );
         assert!(encode_model(&exec_value(3)).is_err());
         for variant in 0..21 {
             if variant != 17 {
-                assert!(decode_model(&exec_probe(variant)).is_err(), "probe {variant}");
+                assert!(
+                    decode_model(&exec_probe(variant)).is_err(),
+                    "probe {variant}"
+                );
             }
         }
-        for seed in exec_seeds() { seed.validate().unwrap(); }
+        for seed in exec_seeds() {
+            seed.validate().unwrap();
+        }
     }
 
     #[test]
@@ -1061,85 +1503,140 @@ mod tests {
         if let StepObs::DecodeAll { frames, .. } = &mut corrupted.steps[0] {
             frames.insert(1, frames[0].clone());
         }
-        let failure = check(&case, &corrupted).expect_err("duplicated partial-read history must be rejected");
+        let failure =
+            check(&case, &corrupted).expect_err("duplicated partial-read history must be rejected");
         assert_eq!(failure.invariant, "switchboard.partial-read");
         // Reduction must retain the fragmented read boundary; deleting it must
         // not satisfy the predicate with a different (or absent) failure.
         let predicate = |candidate: &Case| {
             let observation = candidate.observe().ok()?;
             let mut corrupted = observation.clone();
-            let fragmented = candidate.ops.iter().any(|op| matches!(op,
-                Op::DecodeAll { bytes, chunk } if *chunk < bytes.len().max(2)
-            ));
-            if !fragmented { return None; }
+            let fragmented = candidate.ops.iter().any(|op| {
+                matches!(op,
+                    Op::DecodeAll { bytes, chunk } if *chunk < bytes.len().max(2)
+                )
+            });
+            if !fragmented {
+                return None;
+            }
             if let Some(StepObs::DecodeAll { frames, .. }) = corrupted.steps.first_mut() {
-                if frames.is_empty() { return None; }
+                if frames.is_empty() {
+                    return None;
+                }
                 frames.insert(1, frames[0].clone());
             }
             check(candidate, &corrupted).err()
         };
         let (minimal, _) = super::super::support::minimize_case(
-            &case, &failure, |candidate: &Case| candidate.reductions(), predicate,
+            &case,
+            &failure,
+            |candidate: &Case| candidate.reductions(),
+            predicate,
         );
-        assert_ne!(serde_json::to_value(&minimal).unwrap(), serde_json::to_value(&case).unwrap());
-        assert_eq!(predicate(&minimal).unwrap().invariant, "switchboard.partial-read");
+        assert_ne!(
+            serde_json::to_value(&minimal).unwrap(),
+            serde_json::to_value(&case).unwrap()
+        );
+        assert_eq!(
+            predicate(&minimal).unwrap().invariant,
+            "switchboard.partial-read"
+        );
         // A different required invariant must not accept the same reduction.
         let wrong = Failure::new("switchboard.status", "wrong failure");
         let (unchanged, _) = super::super::support::minimize_case(
-            &case, &wrong, |candidate: &Case| candidate.reductions(), predicate,
+            &case,
+            &wrong,
+            |candidate: &Case| candidate.reductions(),
+            predicate,
         );
-        assert_eq!(serde_json::to_value(&unchanged).unwrap(), serde_json::to_value(&case).unwrap());
+        assert_eq!(
+            serde_json::to_value(&unchanged).unwrap(),
+            serde_json::to_value(&case).unwrap()
+        );
         // Removing the fragmented read leaves no prerequisite for the failure.
-        let unfragmented = Case { ops: vec![Op::Decode {
-            bytes: encode_model(&Value::Exit(0)).unwrap(), chunk: 1,
-        }] };
+        let unfragmented = Case {
+            ops: vec![Op::Decode {
+                bytes: encode_model(&Value::Exit(0)).unwrap(),
+                chunk: 1,
+            }],
+        };
         assert!(predicate(&unfragmented).is_none());
-        eprintln!("frame oracle-negative: one fragmented read duplicated; reduced to {} operation(s)", minimal.ops.len());
+        eprintln!(
+            "frame oracle-negative: one fragmented read duplicated; reduced to {} operation(s)",
+            minimal.ops.len()
+        );
     }
 
     #[test]
     fn fuzz_ir_malformed_tail_preserves_prefix_and_reduction_prerequisites() {
         for tail in [vec![255, 0, 0, 0, 0], vec![5, 0, 0, 0, 4, b'x']] {
             let mut bytes = model_encode_all(&[
-                Value::Stdout(b"prefix".to_vec()), Value::Stderr(b"second".to_vec()),
-            ]).unwrap();
+                Value::Stdout(b"prefix".to_vec()),
+                Value::Stderr(b"second".to_vec()),
+            ])
+            .unwrap();
             bytes.extend(tail);
-            let case = Case { ops: vec![
-                Op::DecodeAll { bytes, chunk: 1 },
-                Op::DecodeAll { bytes: vec![255, 0, 0, 0, 0], chunk: 1 },
-            ] };
+            let case = Case {
+                ops: vec![
+                    Op::DecodeAll { bytes, chunk: 1 },
+                    Op::DecodeAll {
+                        bytes: vec![255, 0, 0, 0, 0],
+                        chunk: 1,
+                    },
+                ],
+            };
             let observation = case.run().unwrap();
             for mutation in 0..3 {
                 let mut corrupted = observation.clone();
-                let StepObs::DecodeAll { frames, error, eof } = &mut corrupted.steps[0] else { unreachable!() };
+                let StepObs::DecodeAll { frames, error, eof } = &mut corrupted.steps[0] else {
+                    unreachable!()
+                };
                 assert!(*error && !*eof);
                 match mutation {
-                    0 => { frames.remove(0); }
+                    0 => {
+                        frames.remove(0);
+                    }
                     1 => frames.insert(0, frames[0].clone()),
                     _ => frames[0] = Value::Ping,
                 }
-                assert_eq!(check(&case, &corrupted).unwrap_err().invariant, "switchboard.partial-read");
+                assert_eq!(
+                    check(&case, &corrupted).unwrap_err().invariant,
+                    "switchboard.partial-read"
+                );
             }
             let failure = Failure::new("switchboard.partial-read", "missing prefix");
             let predicate = |candidate: &Case| {
                 let mut observed = candidate.observe().ok()?;
                 for step in &mut observed.steps {
-                    if let StepObs::DecodeAll { frames, .. } = step {
-                        if !frames.is_empty() { frames.remove(0); }
+                    if let StepObs::DecodeAll { frames, .. } = step
+                        && !frames.is_empty()
+                    {
+                        frames.remove(0);
                     }
                 }
                 check(candidate, &observed).err()
             };
             let (minimal, attempts) = super::super::support::minimize_case(
-                &case, &failure, |candidate: &Case| candidate.reductions(), predicate,
+                &case,
+                &failure,
+                |candidate: &Case| candidate.reductions(),
+                predicate,
             );
             assert!(attempts > 0);
             assert!(minimal.ops.iter().any(has_damaged_tail));
             assert_eq!(predicate(&minimal).unwrap().invariant, failure.invariant);
-            assert!(minimal.reductions().iter().all(|candidate| candidate.ops.iter().any(has_damaged_tail)));
-            let prefix_only = Case { ops: vec![Op::DecodeAll {
-                bytes: encode_model(&Value::Ping).unwrap(), chunk: 1,
-            }] };
+            assert!(
+                minimal
+                    .reductions()
+                    .iter()
+                    .all(|candidate| candidate.ops.iter().any(has_damaged_tail))
+            );
+            let prefix_only = Case {
+                ops: vec![Op::DecodeAll {
+                    bytes: encode_model(&Value::Ping).unwrap(),
+                    chunk: 1,
+                }],
+            };
             assert!(!prefix_only.ops.iter().any(has_damaged_tail));
         }
     }

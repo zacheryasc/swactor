@@ -8,16 +8,15 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
-    GetExitCodeProcess, INFINITE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+    INFINITE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, WaitForSingleObject,
 };
 
 use super::TerminalSize;
@@ -36,8 +35,13 @@ impl TerminalSession {
         let (output_read, output_write) = pipe()?;
         let mut console = 0;
         let result = unsafe {
-            CreatePseudoConsole(coordinates(size), input_read.as_raw_handle(),
-                output_write.as_raw_handle(), 0, &mut console)
+            CreatePseudoConsole(
+                coordinates(size),
+                input_read.as_raw_handle(),
+                output_write.as_raw_handle(),
+                0,
+                &mut console,
+            )
         };
         check_hresult(result)?;
         // ConPTY retains its ends. Our duplicates must close or EOF and blocked
@@ -67,7 +71,11 @@ impl TerminalSession {
     }
 
     pub(crate) fn close(&mut self) {
-        let console = self.console.lock().unwrap_or_else(|error| error.into_inner()).take();
+        let console = self
+            .console
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         drop(self.input.take());
         // On setup failure no reader was admitted. Closing the read end makes
         // console output fail rather than blocking a synchronous console close.
@@ -94,8 +102,12 @@ pub(crate) struct TerminalWriter {
 impl TerminalWriter {
     pub(crate) fn resize(&mut self, size: TerminalSize) -> io::Result<()> {
         // Serialize resize with console invalidation, not with pipe I/O.
-        let console = self.console.lock().unwrap_or_else(|error| error.into_inner());
-        let console = console.ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "terminal is closed"))?;
+        let console = self
+            .console
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let console = console
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "terminal is closed"))?;
         check_hresult(unsafe { ResizePseudoConsole(console, coordinates(size)) })
     }
 }
@@ -122,12 +134,18 @@ fn pipe() -> io::Result<(File, File)> {
 }
 
 fn coordinates(size: TerminalSize) -> COORD {
-    COORD { X: size.cols as i16, Y: size.rows as i16 }
+    COORD {
+        X: size.cols as i16,
+        Y: size.rows as i16,
+    }
 }
 
 fn check_hresult(result: i32) -> io::Result<()> {
     if result < 0 {
-        Err(io::Error::other(format!("ConPTY failed: HRESULT 0x{:08x}", result as u32)))
+        Err(io::Error::other(format!(
+            "ConPTY failed: HRESULT 0x{:08x}",
+            result as u32
+        )))
     } else {
         Ok(())
     }
@@ -142,12 +160,20 @@ pub(crate) struct TerminalChild {
 }
 
 impl TerminalChild {
-    pub(crate) fn spawn(spec: &ProcessSpec, attributes: &ProcThreadAttributeList<'_>) -> io::Result<Self> {
+    pub(crate) fn spawn(
+        spec: &ProcessSpec,
+        attributes: &ProcThreadAttributeList<'_>,
+    ) -> io::Result<Self> {
         let program = resolve_program(spec)?;
         let program = wide_nul(program.as_os_str())?;
-        let mut command_line = Vec::with_capacity(spec.command.len() + spec.args.iter().map(|arg| arg.len() + 3).sum::<usize>() + 3);
+        let mut command_line = Vec::with_capacity(
+            spec.command.len() + spec.args.iter().map(|arg| arg.len() + 3).sum::<usize>() + 3,
+        );
         if spec.command.contains(['\0', '"']) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid terminal executable name"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid terminal executable name",
+            ));
         }
         command_line.push(b'"' as u16);
         command_line.extend(spec.command.encode_utf16());
@@ -158,7 +184,11 @@ impl TerminalChild {
         }
         command_line.push(0);
         let environment = environment_block(spec)?;
-        let directory = spec.working_dir.as_ref().map(|path| wide_nul(path.as_os_str())).transpose()?;
+        let directory = spec
+            .working_dir
+            .as_ref()
+            .map(|path| wide_nul(path.as_os_str()))
+            .transpose()?;
         let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         // Explicit NULL values, not NUL-device handles or inherited pipes.
@@ -167,20 +197,36 @@ impl TerminalChild {
         startup.lpAttributeList = attributes.as_ptr().cast_mut().cast();
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let created = unsafe {
-            CreateProcessW(program.as_ptr(), command_line.as_mut_ptr(), ptr::null(), ptr::null(), 0,
+            CreateProcessW(
+                program.as_ptr(),
+                command_line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
                 CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                environment.as_ref().map_or(ptr::null(), |block| block.as_ptr().cast()),
+                environment
+                    .as_ref()
+                    .map_or(ptr::null(), |block| block.as_ptr().cast()),
                 directory.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
-                &startup.StartupInfo, &mut info)
+                &startup.StartupInfo,
+                &mut info,
+            )
         };
-        if created == 0 { return Err(io::Error::last_os_error()); }
+        if created == 0 {
+            return Err(io::Error::last_os_error());
+        }
         // The job attribute takes effect before any child instruction runs.
         let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
         drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
-        Ok(Self { process, pid: info.dwProcessId })
+        Ok(Self {
+            process,
+            pid: info.dwProcessId,
+        })
     }
 
-    pub(crate) fn id(&self) -> u32 { self.pid }
+    pub(crate) fn id(&self) -> u32 {
+        self.pid
+    }
 
     pub(crate) fn handle(&self) -> std::os::windows::io::RawHandle {
         self.process.as_raw_handle()
@@ -191,7 +237,8 @@ impl TerminalChild {
     }
 
     pub(crate) fn wait(&self) -> io::Result<ExitStatus> {
-        self.wait_for(INFINITE)?.ok_or_else(|| io::Error::other("infinite process wait timed out"))
+        self.wait_for(INFINITE)?
+            .ok_or_else(|| io::Error::other("infinite process wait timed out"))
     }
 
     fn wait_for(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
@@ -205,7 +252,9 @@ impl TerminalChild {
             }
             WAIT_TIMEOUT => Ok(None),
             WAIT_FAILED => Err(io::Error::last_os_error()),
-            result => Err(io::Error::other(format!("unexpected terminal process wait: {result}"))),
+            result => Err(io::Error::other(format!(
+                "unexpected terminal process wait: {result}"
+            ))),
         }
     }
 }
@@ -213,7 +262,10 @@ impl TerminalChild {
 fn wide_nul(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
     let mut wide: Vec<_> = value.encode_wide().collect();
     if wide.contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "process string contains NUL"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "process string contains NUL",
+        ));
     }
     wide.push(0);
     Ok(wide)
@@ -221,7 +273,10 @@ fn wide_nul(value: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
 
 fn append_argument(command: &mut Vec<u16>, arg: &str) -> io::Result<()> {
     if arg.contains('\0') {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "process argument contains NUL"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "process argument contains NUL",
+        ));
     }
     let quote = arg.is_empty() || arg.contains([' ', '\t', '"']);
     if !quote {
@@ -234,7 +289,14 @@ fn append_argument(command: &mut Vec<u16>, arg: &str) -> io::Result<()> {
         if unit == b'\\' as u16 {
             slashes += 1;
         } else {
-            command.extend(std::iter::repeat_n(b'\\' as u16, if unit == b'"' as u16 { slashes * 2 + 1 } else { slashes }));
+            command.extend(std::iter::repeat_n(
+                b'\\' as u16,
+                if unit == b'"' as u16 {
+                    slashes * 2 + 1
+                } else {
+                    slashes
+                },
+            ));
             command.push(unit);
             slashes = 0;
         }
@@ -245,23 +307,38 @@ fn append_argument(command: &mut Vec<u16>, arg: &str) -> io::Result<()> {
 }
 
 fn environment_block(spec: &ProcessSpec) -> io::Result<Option<Vec<u16>>> {
-    if spec.env.is_empty() { return Ok(None); }
+    if spec.env.is_empty() {
+        return Ok(None);
+    }
     let mut entries: Vec<(Vec<u16>, Vec<u16>)> = std::env::vars_os()
-        .map(|(key, value)| (key.encode_wide().collect(), value.encode_wide().collect())).collect();
+        .map(|(key, value)| (key.encode_wide().collect(), value.encode_wide().collect()))
+        .collect();
     for (key, value) in &spec.env {
         if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid process environment entry"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid process environment entry",
+            ));
         }
         let key: Vec<u16> = key.encode_utf16().collect();
         let value: Vec<u16> = value.encode_utf16().collect();
-        if let Some(entry) = entries.iter_mut().find(|(name, _)| compare_names(name, &key) == CSTR_EQUAL) {
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|(name, _)| compare_names(name, &key) == CSTR_EQUAL)
+        {
             *entry = (key, value);
         } else {
             entries.push((key, value));
         }
     }
     entries.sort_unstable_by(|(left, _), (right, _)| compare_names(left, right).cmp(&CSTR_EQUAL));
-    let mut block = Vec::with_capacity(entries.iter().map(|(key, value)| key.len() + value.len() + 2).sum::<usize>() + 1);
+    let mut block = Vec::with_capacity(
+        entries
+            .iter()
+            .map(|(key, value)| key.len() + value.len() + 2)
+            .sum::<usize>()
+            + 1,
+    );
     for (key, value) in entries {
         block.extend(key);
         block.push(b'=' as u16);
@@ -273,39 +350,66 @@ fn environment_block(spec: &ProcessSpec) -> io::Result<Option<Vec<u16>>> {
 }
 
 fn compare_names(left: &[u16], right: &[u16]) -> i32 {
-    unsafe { CompareStringOrdinal(left.as_ptr(), left.len() as i32, right.as_ptr(), right.len() as i32, 1) }
+    unsafe {
+        CompareStringOrdinal(
+            left.as_ptr(),
+            left.len() as i32,
+            right.as_ptr(),
+            right.len() as i32,
+            1,
+        )
+    }
 }
 
 fn resolve_program(spec: &ProcessSpec) -> io::Result<PathBuf> {
     let path = Path::new(&spec.command);
-    if spec.command.is_empty() || spec.command.ends_with(['/', '\\']) || spec.command.contains('\0') {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "terminal executable has no valid filename"));
+    if spec.command.is_empty() || spec.command.ends_with(['/', '\\']) || spec.command.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "terminal executable has no valid filename",
+        ));
     }
     if path.components().count() != 1 || spec.command.contains(['/', '\\', ':']) {
         let absolute = std::path::absolute(path)?;
         if !spec.command.to_ascii_lowercase().ends_with(".exe") {
             let mut with_extension = absolute.as_os_str().to_os_string();
             with_extension.push(".exe");
-            if Path::new(&with_extension).is_file() { return Ok(with_extension.into()); }
+            if Path::new(&with_extension).is_file() {
+                return Ok(with_extension.into());
+            }
         }
         return Ok(absolute);
     }
     let mut filename = path.as_os_str().to_os_string();
-    if !spec.command.contains('.') { filename.push(".exe"); }
+    if !spec.command.contains('.') {
+        filename.push(".exe");
+    }
     let find = |directory: PathBuf| {
         let candidate = directory.join(&filename);
-        candidate.is_file().then(|| std::path::absolute(candidate)).transpose()
+        candidate
+            .is_file()
+            .then(|| std::path::absolute(candidate))
+            .transpose()
     };
     // Match Command's executable search order, notably omitting an implicit
     // current-directory search and honoring the child's PATH override first.
-    if let Some((_, paths)) = spec.env.iter().find(|(key, _)| key.eq_ignore_ascii_case("PATH")) {
+    if let Some((_, paths)) = spec
+        .env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+    {
         for directory in std::env::split_paths(paths).filter(|path| !path.as_os_str().is_empty()) {
-            if let Some(program) = find(directory)? { return Ok(program); }
+            if let Some(program) = find(directory)? {
+                return Ok(program);
+            }
         }
     }
     if let Ok(executable) = std::env::current_exe() {
         if let Some(directory) = executable.parent() {
-            if let Some(program) = find(directory.to_owned())? { return Ok(program); }
+            if let Some(program) = find(directory.to_owned())? {
+                return Ok(program);
+            }
         }
     }
     for get_directory in [GetSystemDirectoryW, GetWindowsDirectoryW] {
@@ -318,17 +422,26 @@ fn resolve_program(spec: &ProcessSpec) -> io::Result<PathBuf> {
         } else {
             let mut buffer = vec![0u16; length as usize + 1];
             let length = unsafe { get_directory(buffer.as_mut_ptr(), buffer.len() as u32) };
-            if length == 0 || length as usize >= buffer.len() { return Err(io::Error::last_os_error()); }
+            if length == 0 || length as usize >= buffer.len() {
+                return Err(io::Error::last_os_error());
+            }
             PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]))
         };
-        if let Some(program) = find(directory)? { return Ok(program); }
+        if let Some(program) = find(directory)? {
+            return Ok(program);
+        }
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()) {
-            if let Some(program) = find(directory)? { return Ok(program); }
+            if let Some(program) = find(directory)? {
+                return Ok(program);
+            }
         }
     }
-    Err(io::Error::new(io::ErrorKind::NotFound, "terminal executable not found"))
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "terminal executable not found",
+    ))
 }
 
 #[cfg(test)]
@@ -349,6 +462,11 @@ mod tests {
             append_argument(&mut command, argument).unwrap();
             assert_eq!(String::from_utf16(&command).unwrap(), expected);
         }
-        assert_eq!(append_argument(&mut Vec::new(), "bad\0arg").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            append_argument(&mut Vec::new(), "bad\0arg")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

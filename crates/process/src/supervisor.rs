@@ -15,14 +15,13 @@ use swactor_engine::{BlockingWorkSender, OwnedIoThread};
 #[cfg(unix)]
 use crate::resources::ProcessSpawnResources;
 use crate::stdin::{ProcessInput, ProcessInputWriter};
-use crate::types::{ExitStatus, ProcessSpec, Signal};
-use crate::terminal::TerminalSession;
 use crate::supervisor_common::{
     ThreadCommand, ThreadEvent, ThreadEventSink, join_output_readers, spawn_output_reader,
 };
 #[cfg(test)]
 use crate::supervisor_common::{ThreadEventReceiver, thread_event_channel};
-
+use crate::terminal::TerminalSession;
+use crate::types::{ExitStatus, ProcessSpec, Signal};
 
 #[derive(Clone)]
 struct WakeFd(Arc<WakeFdInner>);
@@ -330,20 +329,23 @@ struct ChildOwner {
 impl ChildOwner {
     fn kill_owned_tree(&mut self) -> Result<(), String> {
         self.shutdown_terminal_input();
-        let Some(child) = self.child.as_ref() else { return Ok(()); };
+        let Some(child) = self.child.as_ref() else {
+            return Ok(());
+        };
         let group_result = send_signal(child.id(), Signal::Kill);
         #[cfg(target_os = "linux")]
         if self.terminal_session {
-            crate::terminal::cancel_session(child.id()).map_err(|error| {
-                format!("cancel terminal session: {error}")
-            })?;
+            crate::terminal::cancel_session(child.id())
+                .map_err(|error| format!("cancel terminal session: {error}"))?;
         }
         // Only an absent group is harmless. In particular, an exited leader
         // does not make a permission failure killing its descendants harmless.
         if group_result.is_err() {
             let absent = unsafe { libc::kill(-(child.id() as libc::pid_t), 0) } < 0
                 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if !absent { group_result?; }
+            if !absent {
+                group_result?;
+            }
         }
         Ok(())
     }
@@ -404,7 +406,9 @@ fn supervisor_thread_main(
         child: None,
         input_writer: None,
         #[cfg(target_os = "linux")]
-        terminal_session: input.as_ref().is_some_and(|input| input.terminal_size.is_some()),
+        terminal_session: input
+            .as_ref()
+            .is_some_and(|input| input.terminal_size.is_some()),
         events: events.clone(),
     };
     let pid: Option<u32>;
@@ -426,9 +430,13 @@ fn supervisor_thread_main(
             terminal.configure_command(&mut cmd)?;
             Ok(Some(terminal.into_io()?))
         } else {
-            cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            cmd.stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
             cmd.process_group(0);
             Ok(None)
         }
@@ -438,7 +446,9 @@ fn supervisor_thread_main(
         Ok(None) => (None, None),
         Err(error) => {
             drop(input.take());
-            events.push(ThreadEvent::SpawnFailed { error: error.to_string() });
+            events.push(ThreadEvent::SpawnFailed {
+                error: error.to_string(),
+            });
             events.push(ThreadEvent::ThreadFinished);
             return;
         }
@@ -475,7 +485,12 @@ fn supervisor_thread_main(
             events.push(ThreadEvent::Started { pid: child_pid });
             let readers = (|| -> io::Result<()> {
                 if let Some(reader) = terminal_reader.take() {
-                    output_threads.push(spawn_output_reader(blocking, reader, events.clone(), false)?);
+                    output_threads.push(spawn_output_reader(
+                        blocking,
+                        reader,
+                        events.clone(),
+                        false,
+                    )?);
                 }
                 if let Some(stdout) = spawned_child.stdout.take() {
                     output_threads.push(spawn_output_reader(
@@ -512,8 +527,12 @@ fn supervisor_thread_main(
                 let writer = if let Some(terminal) = terminal_writer.take() {
                     input.spawn_terminal_writer(blocking, terminal)
                 } else {
-                    let stdin = child.as_mut().expect("spawned child is owned")
-                        .stdin.take().expect("supervisor configures piped stdin");
+                    let stdin = child
+                        .as_mut()
+                        .expect("spawned child is owned")
+                        .stdin
+                        .take()
+                        .expect("supervisor configures piped stdin");
                     input.spawn_writer(blocking, stdin)
                 };
                 match writer {
@@ -773,7 +792,6 @@ fn send_kill_or_observe_exit(pid: u32) -> CommandOutcome {
     }
 }
 
-
 fn finish_with_exit(
     events: &ThreadEventSink,
     state: &mut SupervisorState,
@@ -785,7 +803,9 @@ fn finish_with_exit(
     debug_assert!(matches!(*state, SupervisorState::Done));
     // Keep the unreaped leader's group/session identity pinned through cleanup.
     let tree_result = child.kill_owned_tree();
-    if tree_result.is_err() { events.cancel_output(); }
+    if tree_result.is_err() {
+        events.cancel_output();
+    }
     let reaped = if let Some(mut process) = child.take() {
         process
             .wait()
@@ -814,10 +834,10 @@ fn finish_with_error(
     debug_assert!(matches!(*state, SupervisorState::Done));
     events.cancel_output();
     let _ = child.kill_owned_tree();
-    if let Some(child) = child.as_mut() {
-        if child.kill().is_ok() || child.try_wait().ok().flatten().is_some() {
-            let _ = child.wait();
-        }
+    if let Some(child) = child.as_mut()
+        && (child.kill().is_ok() || child.try_wait().ok().flatten().is_some())
+    {
+        let _ = child.wait();
     }
     let _ = child.take();
     let _ = child.finish_input();
@@ -1075,7 +1095,6 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
     }
-
 
     #[test]
     fn supervisor_reports_started_exited_and_finished() {

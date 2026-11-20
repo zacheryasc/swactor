@@ -16,32 +16,36 @@ macro_rules! engine_test {
 
 #[cfg(test)]
 mod test_support {
-    pub fn run(tasks: swactor_engine::TaskSpawner, test: impl Future<Output = ()> + Send + 'static) {
+    pub fn run(
+        tasks: swactor_engine::TaskSpawner,
+        test: impl Future<Output = ()> + Send + 'static,
+    ) {
         let (done, receive) = std::sync::mpsc::channel();
         tasks.spawn(async move {
             test.await;
             let _ = done.send(());
         });
-        receive.recv_timeout(std::time::Duration::from_secs(20))
+        receive
+            .recv_timeout(std::time::Duration::from_secs(20))
             .expect("shell/IPC test task failed or stalled");
     }
 }
 
 mod bootstrap;
-#[cfg(not(test))]
-mod cluster;
 mod cli_terminal;
 #[cfg(not(test))]
-mod telemetry;
-mod telemetry_access;
+mod cluster;
 mod generation;
 mod lifecycle;
 #[cfg(any(not(test), unix))]
 mod local_control;
+mod names;
 mod protocol;
 mod remote_shell;
 mod shell_cli;
-mod names;
+#[cfg(not(test))]
+mod telemetry;
+mod telemetry_access;
 
 #[cfg(test)]
 mod fuzz_ir;
@@ -52,9 +56,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(not(test))]
-use dashboard::{DashboardConfig, DashboardHandle};
-#[cfg(not(test))]
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(not(test))]
+use dashboard::{DashboardConfig, DashboardHandle};
 #[cfg(not(test))]
 use distribution::peer_auth::PeerAllowList;
 #[cfg(not(test))]
@@ -76,6 +80,8 @@ use swactor_engine::{ActorCompletion, Engine, TokioBackend, TokioConfig};
 use bootstrap::Bootstrap;
 #[cfg(not(test))]
 use lifecycle::{Effect, Lifecycle, NodeIn, PeerObservation};
+#[cfg(not(test))]
+use telemetry::TelemetryPeers;
 
 #[cfg(not(test))]
 mod build_info;
@@ -126,8 +132,11 @@ impl Options {
             relay: None,
             peers: Vec::new(),
             dashboard_port: None,
-            shell: if cfg!(windows) { "powershell.exe".to_owned() }
-                else { std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned()) },
+            shell: if cfg!(windows) {
+                "powershell.exe".to_owned()
+            } else {
+                std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned())
+            },
         };
         while let Some(arg) = args.next() {
             if arg == "--help" || arg == "-h" {
@@ -138,7 +147,9 @@ impl Options {
                 options.identity = true;
                 continue;
             }
-            let value = args.next().with_context(|| format!("missing value for {arg}"))?;
+            let value = args
+                .next()
+                .with_context(|| format!("missing value for {arg}"))?;
             match arg.as_str() {
                 "--state" => options.state = value.into(),
                 "--name" => options.name = value,
@@ -149,7 +160,9 @@ impl Options {
                         options.peers.push(peer);
                     }
                 }
-                "--dashboard-port" => options.dashboard_port = Some(value.parse().context("invalid dashboard port")?),
+                "--dashboard-port" => {
+                    options.dashboard_port = Some(value.parse().context("invalid dashboard port")?)
+                }
                 "--shell" => options.shell = value,
                 _ => bail!("unknown option {arg}; use --help"),
             }
@@ -161,8 +174,10 @@ impl Options {
 #[cfg(not(test))]
 fn default_state() -> Result<PathBuf> {
     #[cfg(windows)]
-    let root = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from).context("set LOCALAPPDATA or pass --state PATH")?;
+    let root = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .context("set LOCALAPPDATA or pass --state PATH")?;
     #[cfg(target_os = "macos")]
     let root = PathBuf::from(std::env::var_os("HOME").context("set HOME or pass --state PATH")?)
         .join("Library/Application Support");
@@ -194,11 +209,15 @@ fn load_identity(state: &std::path::Path) -> anyhow::Result<iroh::SecretKey> {
         use std::os::unix::fs::DirBuilderExt;
         directory.mode(0o700);
     }
-    directory.create(state).context("create identity directory")?;
+    directory
+        .create(state)
+        .context("create identity directory")?;
     let path = state.join("identity.key");
     match fs::read(&path) {
         Ok(bytes) => {
-            let seed: [u8; 32] = bytes.try_into().map_err(|_| anyhow::anyhow!("{} must contain exactly 32 bytes", path.display()))?;
+            let seed: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("{} must contain exactly 32 bytes", path.display()))?;
             Ok(iroh::SecretKey::from_bytes(&seed))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -210,7 +229,9 @@ fn load_identity(state: &std::path::Path) -> anyhow::Result<iroh::SecretKey> {
                 use std::os::unix::fs::OpenOptionsExt;
                 file.mode(0o600);
             }
-            file.open(&path).context("create identity key")?.write_all(&key.to_bytes())?;
+            file.open(&path)
+                .context("create identity key")?
+                .write_all(&key.to_bytes())?;
             Ok(key)
         }
         Err(error) => Err(error).with_context(|| format!("read identity {}", path.display())),
@@ -262,7 +283,8 @@ async fn drive_peers(
                 NodeIn::Changed
             }
         };
-        runtime.send_to(owner, message)
+        runtime
+            .send_to(owner, message)
             .map_err(|error| anyhow::anyhow!("deliver transport observation: {error:?}"))?;
     }
 }
@@ -276,7 +298,10 @@ struct ClientCompletion {
 #[cfg(not(test))]
 impl Drop for ClientCompletion {
     fn drop(&mut self) {
-        let result = self.result.take().unwrap_or_else(|| Err("shell client task stopped unexpectedly".to_owned()));
+        let result = self
+            .result
+            .take()
+            .unwrap_or_else(|| Err("shell client task stopped unexpectedly".to_owned()));
         let _ = self.done.complete(result);
     }
 }
@@ -291,7 +316,10 @@ struct TerminalObservation {
 #[cfg(not(test))]
 impl Drop for TerminalObservation {
     fn drop(&mut self) {
-        let result = self.result.take().unwrap_or_else(|| Err("node task stopped unexpectedly".to_owned()));
+        let result = self
+            .result
+            .take()
+            .unwrap_or_else(|| Err("node task stopped unexpectedly".to_owned()));
         let _ = self.runtime.send_to(self.owner, NodeIn::Stopped(result));
     }
 }
@@ -300,7 +328,8 @@ impl Drop for TerminalObservation {
 async fn stop_signal() -> Result<()> {
     #[cfg(unix)]
     {
-        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         tokio::select! {
             result = tokio::signal::ctrl_c() => result?,
@@ -325,9 +354,13 @@ fn main() -> Result<()> {
     if matches!(first.as_deref(), Some("connect" | "exec" | "forget-name")) {
         let forget_name = first.as_deref() == Some("forget-name");
         let execute = first.as_deref() == Some("exec");
-        let usage = if forget_name { "usage: switchboard forget-name <computer>" }
-            else if execute { "usage: switchboard exec <computer> -- <program> [args...]" }
-            else { "usage: switchboard connect <computer>" };
+        let usage = if forget_name {
+            "usage: switchboard forget-name <computer>"
+        } else if execute {
+            "usage: switchboard exec <computer> -- <program> [args...]"
+        } else {
+            "usage: switchboard connect <computer>"
+        };
         let target = args.next().context(usage)?;
         let exec = if execute {
             ensure!(args.next().as_deref() == Some("--"), "{usage}");
@@ -342,27 +375,38 @@ fn main() -> Result<()> {
         // All async execution still belongs to the engine substrate.
         let engine = Engine::new(
             swactor::runtime::RuntimeParts::new(Default::default()),
-            TokioBackend::new(TokioConfig { worker_threads: 1, ..Default::default() })?,
+            TokioBackend::new(TokioConfig {
+                worker_threads: 1,
+                ..Default::default()
+            })?,
         )?;
         let completion = ActorCompletion::new();
-        let observation = ClientCompletion { done: completion.clone(), result: None };
+        let observation = ClientCompletion {
+            done: completion.clone(),
+            result: None,
+        };
         let tasks = engine.task_spawner();
         let blocking = engine.handle().blocking_work_sender();
         tasks.spawn(async move {
             let mut observation = observation;
-            observation.result = Some(tokio::select! {
-                result = async {
-                    if forget_name { shell_cli::forget_name(target).await.map(|()| 0) }
-                    else { shell_cli::run(target, exec, &blocking).await }
-                } => result,
-                result = stop_signal() => result.map(|()| 130),
-            }.map_err(|error| format!("{error:#}")));
+            observation.result = Some(
+                tokio::select! {
+                    result = async {
+                        if forget_name { shell_cli::forget_name(target).await.map(|()| 0) }
+                        else { shell_cli::run(target, exec, &blocking).await }
+                    } => result,
+                    result = stop_signal() => result.map(|()| 130),
+                }
+                .map_err(|error| format!("{error:#}")),
+            );
         });
         let result = completion.wait().map_err(anyhow::Error::msg);
         drop(engine);
         std::process::exit(result?);
     }
-    let Some(mut options) = Options::parse(first.into_iter().chain(args))? else { return Ok(()); };
+    let Some(mut options) = Options::parse(first.into_iter().chain(args))? else {
+        return Ok(());
+    };
     let secret = identity(&options)?;
     if options.identity {
         println!("{}", secret.public());
@@ -373,12 +417,20 @@ fn main() -> Result<()> {
     let operator = bootstrap.operator_public_key;
     let is_operator = secret.public() == operator;
     let names = if is_operator {
-        Some(Arc::new(names::NameBindings::load(&options.state, operator)?))
-    } else { None };
+        Some(Arc::new(names::NameBindings::load(
+            &options.state,
+            operator,
+        )?))
+    } else {
+        None
+    };
     if !is_operator && !options.peers.contains(&operator) {
         options.peers.push(operator);
     }
-    ensure!(!options.peers.contains(&secret.public()), "a node cannot be its own peer");
+    ensure!(
+        !options.peers.contains(&secret.public()),
+        "a node cannot be its own peer"
+    );
     // Enrollment is public at the operator. Clients admit only the pinned
     // operator and explicitly configured peers, never arbitrary roster entries.
     let mut allow = PeerAllowList::open();
@@ -393,46 +445,90 @@ fn main() -> Result<()> {
     telemetry.install_stats_hook(&runtime);
     let engine = Engine::new(parts, TokioBackend::new(TokioConfig::default())?)?;
     let clock = engine.handle();
-    let mut driver = IrohDriver::with_engine(engine.task_spawner(), clock.clone(), IrohDriverConfig {
-        secret_key: Some(secret),
-        relay_mode: relay.clone().map_or(RelayMode::Default, |url| RelayMode::Custom(url.into())),
-        bind_port: None,
-        node: Default::default(),
-        peer_auth: Some(Arc::new(Mutex::new(allow))),
-        additional_alpns: vec![iroh_driver::TELEMETRY_ALPN.to_vec(), remote_shell::ALPN.to_vec()],
-    }).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let mut driver = IrohDriver::with_engine(
+        engine.task_spawner(),
+        clock.clone(),
+        IrohDriverConfig {
+            secret_key: Some(secret),
+            relay_mode: relay
+                .clone()
+                .map_or(RelayMode::Default, |url| RelayMode::Custom(url.into())),
+            bind_port: None,
+            node: Default::default(),
+            peer_auth: Some(Arc::new(Mutex::new(allow))),
+            additional_alpns: vec![
+                iroh_driver::TELEMETRY_ALPN.to_vec(),
+                remote_shell::ALPN.to_vec(),
+            ],
+        },
+    )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     driver.retain_telemetry_connections();
-    let membership = cluster::install(&mut driver, runtime.clone(), codec, router, options.name.clone())
-        .map_err(|error| anyhow::anyhow!("start distribution actors: {error:?}"))?;
+    let membership = cluster::install(
+        &mut driver,
+        runtime.clone(),
+        codec,
+        router,
+        options.name.clone(),
+    )
+    .map_err(|error| anyhow::anyhow!("start distribution actors: {error:?}"))?;
     let driver = Arc::new(driver);
-    let peers: Vec<_> = options.peers.iter().map(|peer| {
-        let address = EndpointAddr::new(*peer);
-        match &relay {
-            Some(url) => address.with_relay_url(url.clone()),
-            None => address,
-        }
-    }).collect();
+    let peers: Vec<_> = options
+        .peers
+        .iter()
+        .map(|peer| {
+            let address = EndpointAddr::new(*peer);
+            match &relay {
+                Some(url) => address.with_relay_url(url.clone()),
+                None => address,
+            }
+        })
+        .collect();
     let completion = ActorCompletion::new();
     let (effects, effect_requests) = tokio::sync::mpsc::unbounded_channel();
-    let owner = runtime.spawn(Lifecycle::new(
-        clock.clone(), runtime.create_sender(), effects, completion.clone(),
-    )).map_err(|error| anyhow::anyhow!("start node lifecycle: {error:?}"))?;
+    let owner = runtime
+        .spawn(Lifecycle::new(
+            clock.clone(),
+            runtime.create_sender(),
+            effects,
+            completion.clone(),
+        ))
+        .map_err(|error| anyhow::anyhow!("start node lifecycle: {error:?}"))?;
     let dashboard = DashboardHandle::new(DashboardConfig {
         bind: bootstrap.dashboard.bind.ip(),
-        port: options.dashboard_port.unwrap_or(bootstrap.dashboard.bind.port()),
+        port: options
+            .dashboard_port
+            .unwrap_or(bootstrap.dashboard.bind.port()),
         ..Default::default()
     });
     let shell_service = Arc::new(remote_shell::Service {
-        tasks: engine.task_spawner(), clock: clock.clone(), driver: driver.clone(),
+        tasks: engine.task_spawner(),
+        clock: clock.clone(),
+        driver: driver.clone(),
         relay: relay.clone(),
-        membership: membership.clone(), operator, name: options.name.clone(), shell: options.shell,
+        membership: membership.clone(),
+        operator,
+        name: options.name.clone(),
+        shell: options.shell,
         names,
     });
     let telemetry_wake = telemetry.spawn(
-        &engine.task_spawner(), &clock, driver.clone(), dashboard.clone(), membership, operator, relay,
+        &engine.task_spawner(),
+        &clock,
+        TelemetryPeers {
+            driver: driver.clone(),
+            dashboard: dashboard.clone(),
+            membership,
+            operator,
+            relay,
+        },
     );
     let server = dashboard.http_server();
-    let terminal = TerminalObservation { runtime: runtime.clone(), owner, result: None };
+    let terminal = TerminalObservation {
+        runtime: runtime.clone(),
+        owner,
+        result: None,
+    };
     engine.task_spawner().spawn(async move {
         let mut terminal = terminal;
         tokio::pin!(server);

@@ -128,10 +128,21 @@ impl ActorInterface for TransportMembershipActor {
 
     fn handle(&mut self, ctx: &Ctx<'_>, message: SwimIn) {
         match message {
-            SwimIn::TransportConnected { peer, local, generation } => {
+            SwimIn::TransportConnected {
+                peer,
+                local,
+                generation,
+            } => {
                 let node_id = peer.node_id;
-                if self.leaving || node_id == self.self_id
-                    || !self.observe(ctx, node_id, MemberState::Alive, generation, "transport_connected")
+                if self.leaving
+                    || node_id == self.self_id
+                    || !self.observe(
+                        ctx,
+                        node_id,
+                        MemberState::Alive,
+                        generation,
+                        "transport_connected",
+                    )
                 {
                     return;
                 }

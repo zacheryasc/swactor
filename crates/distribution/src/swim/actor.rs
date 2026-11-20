@@ -182,7 +182,11 @@ pub struct MembershipVersions(BTreeMap<NodeId, (u64, MemberState)>);
 impl MembershipVersions {
     pub fn accept(&mut self, change: &MembershipChanged) -> bool {
         let version = (change.incarnation, change.state);
-        if self.0.get(&change.node_id).is_some_and(|current| *current >= version) {
+        if self
+            .0
+            .get(&change.node_id)
+            .is_some_and(|current| *current >= version)
+        {
             return false;
         }
         self.0.insert(change.node_id, version);

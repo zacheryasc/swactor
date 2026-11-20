@@ -25,9 +25,9 @@ pub use endpoint_advertisement::{
     EndpointAddrMask, MVP_IROH_ENDPOINT_ADDR_MASK_ENV, advertised_endpoint,
 };
 pub use iroh_driver::{
-    ActorBridgeConfig, ActorRegistrar, ConnType, ConnectionObserver, ConnectionWatch,
-    IrohDriver, IrohDriverConfig, JoinPhase, JoinStatus, PeerConnector,
-    TelemetryPublishHandle, conn_type_of, discover_lan_ips,
+    ActorBridgeConfig, ActorRegistrar, ConnType, ConnectionObserver, ConnectionWatch, IrohDriver,
+    IrohDriverConfig, JoinPhase, JoinStatus, PeerConnector, TelemetryPublishHandle, conn_type_of,
+    discover_lan_ips,
 };
 #[cfg(feature = "data-plane")]
 pub use iroh_driver::{EdgeConnector, IrohEdgePort};

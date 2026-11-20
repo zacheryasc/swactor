@@ -17,3 +17,12 @@ filter = 'package(switchboard) & test(=production_fleet_and_seeded_chaos)'
 # fresh-case tail. Let bounded cleanup run before the test runner's final safety
 # deadline; broad suite timeouts stay unchanged.
 slow-timeout = { period = "960s", terminate-after = 1 }
+
+[profile.sanity]
+inherits = "default"
+
+[[profile.sanity.overrides]]
+filter = 'package(switchboard) & test(=production_fleet_and_seeded_chaos)'
+# The sanity gate caps the campaign at 300s in the tool; the watchdog only
+# catches a fixture that hangs outside that deadline after cleanup headroom.
+slow-timeout = { period = "365s", terminate-after = 1 }

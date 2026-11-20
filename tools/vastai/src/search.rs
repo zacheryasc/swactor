@@ -37,10 +37,12 @@ pub async fn find_offer(
     criteria: &OfferBrowseCriteria,
     offer_id: u64,
 ) -> Result<Option<Offer>, String> {
-    Ok(query_offers(client, base_url, api_key, criteria, Some(offer_id))
-        .await?
-        .into_iter()
-        .find(|offer| offer.id == offer_id))
+    Ok(
+        query_offers(client, base_url, api_key, criteria, Some(offer_id))
+            .await?
+            .into_iter()
+            .find(|offer| offer.id == offer_id),
+    )
 }
 
 async fn query_offers(

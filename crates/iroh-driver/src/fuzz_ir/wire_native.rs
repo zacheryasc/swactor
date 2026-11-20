@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::support;
 use super::Failure;
+use super::support;
 
 const MAX_OPS: usize = 8;
 const MAX_CHANNELS: usize = 2;
@@ -197,7 +197,11 @@ impl Case {
         if !self.ops.is_empty() || self.collector.is_some() {
             coverage.push("driver.telemetry-frame".to_owned());
         }
-        if self.collector.as_ref().is_some_and(|collector| collector.cancel) {
+        if self
+            .collector
+            .as_ref()
+            .is_some_and(|collector| collector.cancel)
+        {
             coverage.push("driver.collector-cancel".to_owned());
         }
         coverage.sort();
@@ -310,12 +314,12 @@ impl Case {
                         ));
                     }
                 }
-                (NativeOp::Events { fault: None }, OpObservation::Events {
-                    ok,
-                    header,
-                    events,
-                    ..
-                }) => {
+                (
+                    NativeOp::Events { fault: None },
+                    OpObservation::Events {
+                        ok, header, events, ..
+                    },
+                ) => {
                     if !ok
                         || header.as_ref() != Some(&expected_header)
                         || events != &expected_events
@@ -401,41 +405,49 @@ impl Case {
         for index in 0..self.ops.len() {
             let mut ops = self.ops.clone();
             ops.remove(index);
-            cases.push(Case {
-                seed: self.seed,
-                ..self.clone()
-            }
-            .replace_ops(ops));
+            cases.push(
+                Case {
+                    seed: self.seed,
+                    ..self.clone()
+                }
+                .replace_ops(ops),
+            );
         }
         for (index, event) in self.events.iter().enumerate() {
             if !event.payload.is_empty() {
                 let mut events = self.events.clone();
                 events[index].payload = Vec::new();
-                cases.push(Case {
-                    seed: self.seed,
-                    ..self.clone()
-                }
-                .replace_events(events));
+                cases.push(
+                    Case {
+                        seed: self.seed,
+                        ..self.clone()
+                    }
+                    .replace_events(events),
+                );
             }
             if event.position != 0 {
                 let mut events = self.events.clone();
                 events[index].position = 0;
-                cases.push(Case {
-                    seed: self.seed,
-                    ..self.clone()
-                }
-                .replace_events(events));
+                cases.push(
+                    Case {
+                        seed: self.seed,
+                        ..self.clone()
+                    }
+                    .replace_events(events),
+                );
             }
         }
         if self.token.len != 0 {
-            cases.push(Case {
-                seed: self.seed,
-                ..self.clone()
-            }
-            .replace_token(TokenSpec {
-                len: 0,
-                fill: self.token.fill,
-            }));
+            cases.push(
+                Case {
+                    seed: self.seed,
+                    ..self.clone()
+                }
+                .replace_token(TokenSpec {
+                    len: 0,
+                    fill: self.token.fill,
+                }),
+            );
         }
         if self.collector.is_some() {
             let mut case = self.clone();
@@ -548,12 +560,11 @@ impl Case {
         let token = self.token_bytes();
         out.extend_from_slice(&(token.len() as u16).to_le_bytes());
         out.extend_from_slice(&token);
-        let stream = postcard::to_allocvec(&self.stream_descriptor())
-            .expect("encode stream descriptor");
+        let stream =
+            postcard::to_allocvec(&self.stream_descriptor()).expect("encode stream descriptor");
         put_varint(&mut out, stream.len() as u64);
         out.extend_from_slice(&stream);
-        let channels = postcard::to_allocvec(&self.channel_descriptors())
-            .expect("encode channels");
+        let channels = postcard::to_allocvec(&self.channel_descriptors()).expect("encode channels");
         put_varint(&mut out, channels.len() as u64);
         out.extend_from_slice(&channels);
         out
@@ -594,9 +605,8 @@ impl Case {
                 out.extend_from_slice(&request);
             }
         }
-        match fault {
-            Some(PullFault::TruncatedHeader) => out.truncate(3),
-            _ => {}
+        if let Some(PullFault::TruncatedHeader) = fault {
+            out.truncate(3);
         }
         out
     }
@@ -788,7 +798,7 @@ async fn run_op(
                 &telemetry::SubscriptionRequest::all(),
             )
             .await;
-            let _ = conn.close(0u32.into(), b"overlength complete");
+            conn.close(0u32.into(), b"overlength complete");
             match result {
                 Ok(()) => Ok(OpObservation::Pull {
                     ok: true,
@@ -886,9 +896,13 @@ async fn run_collector(
         while let Some(incoming) = server_endpoint.accept().await {
             let Ok(conn) = incoming.await else { continue };
             server_attempts.fetch_add(1, Ordering::SeqCst);
-            let Ok(mut recv) = conn.accept_uni().await else { continue };
+            let Ok(mut recv) = conn.accept_uni().await else {
+                continue;
+            };
             let _ = crate::telemetry_transport::read_pull_request(&mut recv).await;
-            let Ok(mut send) = conn.open_uni().await else { continue };
+            let Ok(mut send) = conn.open_uni().await else {
+                continue;
+            };
             let mut bytes = header_bytes.clone();
             bytes.extend_from_slice(&event_bytes);
             let _ = send.write_all(&bytes).await;
@@ -1104,10 +1118,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
             },
             channels: Vec::new(),
             events: Vec::new(),
-            ops: vec![
-                NativeOp::Pull { fault: None },
-                NativeOp::PullOverlength,
-            ],
+            ops: vec![NativeOp::Pull { fault: None }, NativeOp::PullOverlength],
             collector: None,
         },
         Case {
@@ -1307,10 +1318,9 @@ mod tests {
     #[test]
     fn corrupted_native_wire_history_is_rejected_and_minimized() {
         crate::fuzz_ir::support::install_factory(|| {
-            let parts = swactor::runtime::RuntimeParts::new(
-                swactor::runtime::RuntimeConfig::default(),
-            )
-            .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
+            let parts =
+                swactor::runtime::RuntimeParts::new(swactor::runtime::RuntimeConfig::default())
+                    .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
             let runtime = parts.runtime().clone();
             let engine = swactor_engine::Engine::new(
                 parts,
@@ -1368,7 +1378,8 @@ mod tests {
         let failure = corrupt(&case).expect_err("corrupted event payload passed");
         eprintln!("native wire oracle failure: {failure:?}");
         assert_eq!(failure.invariant, "driver.telemetry-frame");
-        let saved = crate::fuzz_ir::SavedCase::new(9, crate::fuzz_ir::Program::WireNative(case.clone()));
+        let saved =
+            crate::fuzz_ir::SavedCase::new(9, crate::fuzz_ir::Program::WireNative(case.clone()));
         let reduced = crate::fuzz_ir::minimize(&saved, &failure, |candidate| {
             let crate::fuzz_ir::Program::WireNative(case) = &candidate.program else {
                 panic!("shrink changed language")
@@ -1385,12 +1396,20 @@ mod tests {
             "driver.telemetry-frame"
         );
         let mut without_events = case.clone();
-        without_events.ops.retain(|op| matches!(op, NativeOp::Header { .. }));
+        without_events
+            .ops
+            .retain(|op| matches!(op, NativeOp::Header { .. }));
         assert!(corrupt(&without_events).is_ok());
         // A candidate that loses its header producer is a different failure.
         let mut without_header = case.clone();
-        without_header.ops.retain(|op| matches!(op, NativeOp::Events { .. }));
-        let wrong = case.check(&without_header.run().expect("header-less stream still reads"));
+        without_header
+            .ops
+            .retain(|op| matches!(op, NativeOp::Events { .. }));
+        let wrong = case.check(
+            &without_header
+                .run()
+                .expect("header-less stream still reads"),
+        );
         assert!(wrong.is_err());
     }
 }

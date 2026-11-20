@@ -545,7 +545,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
             for _ in 0..limit {
                 let op = match random.pick(8) {
                     0 | 1 => {
-                        let name = Name((random.byte() % 2) as u8);
+                        let name = Name(random.byte() % 2);
                         let existing = builder.model.channel(name).map(|channel| channel.content);
                         let content = match random.pick(4) {
                             0 => ContentSpec::Bytes,
@@ -566,8 +566,8 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                             Op::Register { name, content }
                         }
                     }
-                    2 | 3 | 4 => {
-                        let name = Name((random.byte() % 2) as u8);
+                    2..=4 => {
+                        let name = Name(random.byte() % 2);
                         Op::Submit {
                             name,
                             payload: PayloadSpec(random.byte() % PAYLOAD_COUNT),

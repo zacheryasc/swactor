@@ -11,7 +11,7 @@ use protocol_telemetry::{
 use serde::{Deserialize, Serialize};
 use swactor::actor::{ActorAddress, ActorInterface, Ctx};
 use swactor::runtime::Runtime;
-use swactor_transport::{CodecRegistry, JsonCodec, NetworkMessage};
+use swactor_transport::{CodecRegistry, NetworkMessage};
 
 use crate::blob_transfer::{
     BlobTransferCompletion, BlobTransferEvent, BlobTransferId, BlobTransferOffer,
@@ -519,9 +519,9 @@ impl ActorInterface for FileBlobSourceActor {
 
 pub fn register_blob_source_codecs(registry: &mut CodecRegistry) {
     registry
-        .register::<BlobSourceIn, _>(JsonCodec::default())
+        .register_json::<BlobSourceIn>()
         .expect("unique codec registration");
     registry
-        .register::<BlobSourceResources, _>(JsonCodec::default())
+        .register_json::<BlobSourceResources>()
         .expect("unique codec registration");
 }

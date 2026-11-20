@@ -414,10 +414,9 @@ impl ContextualProcessActor {
                             },
                         )
                         .is_ok()
+                        && acknowledged.wait()
                     {
-                        if acknowledged.wait() {
-                            let _ = attachment.acknowledge();
-                        }
+                        let _ = attachment.acknowledge();
                     }
                 }
                 Err(BootstrapChannelError::ChannelClosed) => {

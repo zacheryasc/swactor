@@ -6,17 +6,17 @@
 
 use std::marker::PhantomData;
 
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use swactor::Error;
 
-use crate::codec::Codec;
+use crate::codec::{Codec, CodecRegistrationError, CodecRegistry, NetworkMessage};
 
 /// JSON codec for message type `M`.
 ///
 /// Implements [`Codec<M>`] via `serde_json`. Construct with
 /// [`JsonCodec::default`] / `JsonCodec::<M>::default()`.
-pub struct JsonCodec<M>(PhantomData<M>);
+pub struct JsonCodec<M>(PhantomData<fn() -> M>);
 
 impl<M> Default for JsonCodec<M> {
     fn default() -> Self {
@@ -26,7 +26,7 @@ impl<M> Default for JsonCodec<M> {
 
 impl<M> Codec<M> for JsonCodec<M>
 where
-    M: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    M: Serialize + DeserializeOwned + 'static,
 {
     fn encode(&self, msg: &M) -> Result<Vec<u8>, Error> {
         serde_json::to_vec(msg).map_err(|e| Error::from(format!("encode: {e}")))
@@ -34,5 +34,17 @@ where
 
     fn decode(&self, bytes: &[u8]) -> Result<M, Error> {
         serde_json::from_slice(bytes).map_err(|e| Error::from(format!("decode: {e}")))
+    }
+}
+
+impl CodecRegistry {
+    /// Register `M` with the standard [`JsonCodec`].
+    ///
+    /// Shorthand for `register::<M, _>(JsonCodec::default())`.
+    pub fn register_json<M>(&mut self) -> Result<(), CodecRegistrationError>
+    where
+        M: NetworkMessage + Serialize + DeserializeOwned,
+    {
+        self.register::<M, _>(JsonCodec::default())
     }
 }

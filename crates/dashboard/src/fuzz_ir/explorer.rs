@@ -72,6 +72,11 @@ struct FrameModel {
     content: ContentSpec,
 }
 
+struct StreamSpec {
+    node: NodeSpec,
+    life: LifeSpec,
+}
+
 impl FrameModel {
     fn decoded(&self) -> Option<Value> {
         match self.content {
@@ -124,14 +129,14 @@ impl Model {
 
     fn ingest(
         &mut self,
-        node: NodeSpec,
-        life: LifeSpec,
+        stream: StreamSpec,
         channel: ChanSpec,
         position: u64,
         payload: PayloadSpec,
         content: ContentSpec,
         now: u64,
     ) {
+        let StreamSpec { node, life } = stream;
         let node_name = node.name();
         let newest = self
             .streams
@@ -392,8 +397,10 @@ impl Case {
                     Step::Ingest,
                 ) => {
                     model.ingest(
-                        *node,
-                        *life,
+                        StreamSpec {
+                            node: *node,
+                            life: *life,
+                        },
                         *channel,
                         *position,
                         *payload,
@@ -645,7 +652,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                             // Large/Huge payloads stay in the stable bound case;
                             // random snapshots must not multiply corpus size.
                             let payload = match random.pick(7) {
-                                0 | 1 | 2 => PayloadSpec::Json(random.byte() % 16),
+                                0..=2 => PayloadSpec::Json(random.byte() % 16),
                                 3 => PayloadSpec::InvalidJson,
                                 4 => PayloadSpec::Text,
                                 5 => PayloadSpec::Binary,

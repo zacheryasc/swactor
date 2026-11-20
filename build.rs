@@ -19,8 +19,11 @@ fn main() {
     let path = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"))
         .join("fuzz_build_metadata.rs");
     let mut output = File::create(path).expect("create compile-time fuzz metadata");
-    writeln!(output, "const BUILD_METADATA: BuildMetadata = BuildMetadata {{")
-        .expect("write fuzz metadata");
+    writeln!(
+        output,
+        "const BUILD_METADATA: BuildMetadata = BuildMetadata {{"
+    )
+    .expect("write fuzz metadata");
     writeln!(output, "    rustc_verbose: {version:?},").expect("write compiler identity");
     for (field, variable) in [
         ("target", "TARGET"),

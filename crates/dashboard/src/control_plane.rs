@@ -235,7 +235,11 @@ impl ControlPlaneView {
         let joined = if event.stream.origin.as_deref() == Some(ORIGIN_ORCHESTRATOR) {
             None
         } else {
-            let key = format!("{}#{}", event.stream.node, run_id.unwrap_or(event.stream.life));
+            let key = format!(
+                "{}#{}",
+                event.stream.node,
+                run_id.unwrap_or(event.stream.life)
+            );
             state.provisioning.remove(&key)
         };
         {
@@ -1053,9 +1057,7 @@ mod tests {
 
         // Lifecycle events must still reach the joined stream after its
         // independently allocated telemetry generation replaces the pending card.
-        for (position, kind, expected_live) in
-            [(3, "NodeLive", true), (4, "NodeStopped", false)]
-        {
+        for (position, kind, expected_live) in [(3, "NodeLive", true), (4, "NodeStopped", false)] {
             ingest_json(
                 &view,
                 &orchestrator,
@@ -1077,7 +1079,10 @@ mod tests {
                 .expect("managed worker card");
             assert_eq!(card["stream"]["life"], 43);
             assert_eq!(card["live"], expected_live);
-            assert_eq!(card["output"]["phase"], if expected_live { "running" } else { "stopped" });
+            assert_eq!(
+                card["output"]["phase"],
+                if expected_live { "running" } else { "stopped" }
+            );
         }
     }
 

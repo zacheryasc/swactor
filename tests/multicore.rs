@@ -298,7 +298,11 @@ fn cross_worker_delivery_preserves_each_message() {
 
     let mut got = recorded.lock();
     got.sort_unstable();
-    assert_eq!(got.as_slice(), &[1, 2, 3], "accepted message values are preserved without requiring arrival order");
+    assert_eq!(
+        got.as_slice(),
+        &[1, 2, 3],
+        "accepted message values are preserved without requiring arrival order"
+    );
 }
 
 #[test]

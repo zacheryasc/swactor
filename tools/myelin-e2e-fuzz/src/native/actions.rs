@@ -4,6 +4,12 @@ use super::streams::{
 };
 use super::*;
 
+pub(super) struct ExecuteLimits<'a, 'b> {
+    pub budget: Budget<'a>,
+    pub frame_limit: usize,
+    pub emit: &'b Emitter<'b>,
+}
+
 pub(super) async fn execute(
     data: &DataPlane,
     action: &Action,
@@ -11,10 +17,13 @@ pub(super) async fn execute(
     evidence: &mut Evidence,
     route: Option<&RouteAction>,
     routes: &mut PreparedRoutes,
-    budget: Budget<'_>,
-    frame_limit: usize,
-    emit: &Emitter<'_>,
+    limits: ExecuteLimits<'_, '_>,
 ) -> Result<()> {
+    let ExecuteLimits {
+        budget,
+        frame_limit,
+        emit,
+    } = limits;
     let value = path(action.operation.path())?;
     let step = record.step;
     match &action.operation {
@@ -97,8 +106,10 @@ pub(super) async fn execute(
             write_frames(
                 &mut writer,
                 chunks,
-                payload.as_deref(),
-                frame_limit,
+                super::streams::StreamFrameOptions {
+                    relayed: payload.as_deref(),
+                    frame_limit,
+                },
                 gate,
                 record,
                 evidence,
@@ -142,8 +153,10 @@ pub(super) async fn execute(
                 write_frames(
                     &mut writer,
                     chunks,
-                    None,
-                    frame_limit,
+                    super::streams::StreamFrameOptions {
+                        relayed: None,
+                        frame_limit,
+                    },
                     None,
                     record,
                     &mut written,

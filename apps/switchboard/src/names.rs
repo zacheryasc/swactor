@@ -1,9 +1,9 @@
 //! Operator-local aliases. Discovery supplies a first-use candidate, never a replacement.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,16 +32,27 @@ impl NameBindings {
         let document: Document = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).context("read operator name bindings")?,
             Err(error) if error.kind() == ErrorKind::NotFound => Document {
-                version: 1, operator, names: BTreeMap::new(),
+                version: 1,
+                operator,
+                names: BTreeMap::new(),
             },
             Err(error) => return Err(error).context("read operator name bindings"),
         };
-        ensure!(document.version == 1, "unsupported operator name bindings version");
-        ensure!(document.operator == operator, "name bindings belong to a different operator");
+        ensure!(
+            document.version == 1,
+            "unsupported operator name bindings version"
+        );
+        ensure!(
+            document.operator == operator,
+            "name bindings belong to a different operator"
+        );
         for name in document.names.keys() {
             validate_name(name)?;
         }
-        Ok(Self { path, document: Mutex::new(document) })
+        Ok(Self {
+            path,
+            document: Mutex::new(document),
+        })
     }
 
     pub fn lookup(&self, name: &str) -> Option<PublicKey> {
@@ -53,8 +64,10 @@ impl NameBindings {
         validate_name(&name)?;
         let mut document = self.document.lock();
         if let Some(existing) = document.names.get(&name) {
-            ensure!(*existing == peer,
-                "{name:?} is already bound to {existing}; use its public ID or explicitly forget the name");
+            ensure!(
+                *existing == peer,
+                "{name:?} is already bound to {existing}; use its public ID or explicitly forget the name"
+            );
             return Ok(*existing);
         }
         document.names.insert(name.clone(), peer);
@@ -71,7 +84,9 @@ impl NameBindings {
     /// Forgetting an alias does not revoke a node or affect existing sessions.
     pub fn forget(&self, name: &str) -> Result<()> {
         let mut document = self.document.lock();
-        let Some(previous) = document.names.remove(name) else { return Ok(()); };
+        let Some(previous) = document.names.remove(name) else {
+            return Ok(());
+        };
         if let Err(error) = self.commit(&document) {
             document.names.insert(name.to_owned(), previous);
             return Err(error);
@@ -83,9 +98,9 @@ impl NameBindings {
         static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
         let (pending, mut file) = loop {
             let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
-            let path = self.path.with_file_name(format!(
-                ".names-{}-{sequence}.next", std::process::id(),
-            ));
+            let path = self
+                .path
+                .with_file_name(format!(".names-{}-{sequence}.next", std::process::id(),));
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -100,7 +115,8 @@ impl NameBindings {
             }
         };
         serde_json::to_writer(&mut file, document).context("encode operator name bindings")?;
-        file.write_all(b"\n").context("write operator name bindings")?;
+        file.write_all(b"\n")
+            .context("write operator name bindings")?;
         file.sync_all().context("persist operator name bindings")?;
         drop(file);
         fs::rename(&pending.0, &self.path).context("commit operator name bindings")?;
@@ -110,7 +126,8 @@ impl NameBindings {
     fn sync_directory(&self) -> Result<()> {
         #[cfg(unix)]
         File::open(self.path.parent().expect("name binding file has a parent"))?
-            .sync_all().context("sync operator state directory")?;
+            .sync_all()
+            .context("sync operator state directory")?;
         Ok(())
     }
 }
@@ -122,7 +139,9 @@ fn validate_name(name: &str) -> Result<()> {
 
 struct Pending(PathBuf);
 impl Drop for Pending {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 #[cfg(test)]
@@ -134,14 +153,17 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "switchboard-names-{}", SecretKey::generate().public(),
+                "switchboard-names-{}",
+                SecretKey::generate().public(),
             ));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
     }
     impl Drop for Fixture {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -151,16 +173,34 @@ mod tests {
         let original = SecretKey::generate().public();
         let substitute = SecretKey::generate().public();
         let names = NameBindings::load(&state.0, operator).unwrap();
-        assert_eq!(names.remember("desktop".to_owned(), original).unwrap(), original);
+        assert_eq!(
+            names.remember("desktop".to_owned(), original).unwrap(),
+            original
+        );
         drop(names);
         let names = NameBindings::load(&state.0, operator).unwrap();
         assert_eq!(names.lookup("desktop"), Some(original));
         assert!(names.remember("desktop".to_owned(), substitute).is_err());
-        assert_eq!(NameBindings::load(&state.0, operator).unwrap().lookup("desktop"), Some(original));
+        assert_eq!(
+            NameBindings::load(&state.0, operator)
+                .unwrap()
+                .lookup("desktop"),
+            Some(original)
+        );
         names.forget("desktop").unwrap();
-        assert_eq!(NameBindings::load(&state.0, operator).unwrap().lookup("desktop"), None);
+        assert_eq!(
+            NameBindings::load(&state.0, operator)
+                .unwrap()
+                .lookup("desktop"),
+            None
+        );
         names.remember("desktop".to_owned(), substitute).unwrap();
-        assert_eq!(NameBindings::load(&state.0, operator).unwrap().lookup("desktop"), Some(substitute));
+        assert_eq!(
+            NameBindings::load(&state.0, operator)
+                .unwrap()
+                .lookup("desktop"),
+            Some(substitute)
+        );
     }
 
     #[test]
@@ -168,7 +208,9 @@ mod tests {
         let state = Fixture::new();
         let operator = SecretKey::generate().public();
         let names = NameBindings::load(&state.0, operator).unwrap();
-        names.remember("desktop".to_owned(), SecretKey::generate().public()).unwrap();
+        names
+            .remember("desktop".to_owned(), SecretKey::generate().public())
+            .unwrap();
         assert!(NameBindings::load(&state.0, SecretKey::generate().public()).is_err());
         fs::write(state.0.join("names.json"), b"{broken").unwrap();
         assert!(NameBindings::load(&state.0, operator).is_err());
@@ -181,7 +223,11 @@ mod tests {
         let operator = SecretKey::generate().public();
         let names = NameBindings::load(&state.0, operator).unwrap();
         fs::create_dir(state.0.join("names.json")).unwrap();
-        assert!(names.remember("desktop".to_owned(), SecretKey::generate().public()).is_err());
+        assert!(
+            names
+                .remember("desktop".to_owned(), SecretKey::generate().public())
+                .is_err()
+        );
         assert_eq!(names.lookup("desktop"), None);
         assert_eq!(fs::read_dir(&state.0).unwrap().count(), 1);
     }

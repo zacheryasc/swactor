@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use swactor::{
+    Error,
     actor::{ActorAddress, ActorInterface},
     runtime::{Ctx, Runtime, RuntimeConfig, RuntimeParts, SingleThreadRuntime},
-    Error,
 };
 use swactor_transport::{
     Codec, CodecRegistry, CodecRemoteSink, InMemoryTransport, NetworkMessage, TransportRouter,

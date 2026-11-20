@@ -11,7 +11,7 @@ use iroh_base::EndpointAddr;
 use serde::{Deserialize, Serialize as DeriveSerialize};
 use swactor::actor::ActorInterface;
 use swactor::runtime::Ctx;
-use swactor_transport::{CodecRegistry, JsonCodec, NetworkMessage};
+use swactor_transport::{CodecRegistry, NetworkMessage};
 
 use crate::{SubscriptionRequest, TelemetryEndpoint, TelemetrySubscription};
 
@@ -77,6 +77,6 @@ impl ActorInterface for TelemetryPublisherActor {
 /// Register JSON encoding for remote telemetry publisher messages.
 pub fn register_telemetry_publisher_codec(registry: &mut CodecRegistry) {
     registry
-        .register::<TelemetryPublisherMsg, _>(JsonCodec::<TelemetryPublisherMsg>::default())
+        .register_json::<TelemetryPublisherMsg>()
         .expect("unique codec registration");
 }

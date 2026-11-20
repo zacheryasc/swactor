@@ -11,8 +11,8 @@ use crate::message::{ProcessActorCommand, ProcessCommand};
 #[cfg(unix)]
 use crate::resources::ProcessSpawnResources;
 use crate::stdin::{ProcessInput, ProcessStdin, process_input_channel, terminal_input_channel};
-use crate::types::ProcessSpec;
 use crate::terminal::{TerminalInput, TerminalSize};
+use crate::types::ProcessSpec;
 
 /// Spawn a process actor using the OS subprocess supervisor.
 pub fn spawn_local_process(
@@ -68,7 +68,8 @@ pub fn spawn_local_terminal(
     size: TerminalSize,
     output: ProcessOutputConfig,
 ) -> Result<(ActorAddress, TerminalInput), Error> {
-    size.validate().map_err(|error| Error::from(error.to_string()))?;
+    size.validate()
+        .map_err(|error| Error::from(error.to_string()))?;
     let (terminal, input) = terminal_input_channel(size);
     let addr = spawn_process(
         blocking,

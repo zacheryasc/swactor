@@ -169,7 +169,7 @@ pub struct DetailObs {
 pub enum Step {
     Ingest,
     Snapshot { snapshot: SnapshotObs },
-    Detail { detail: Option<DetailObs> },
+    Detail { detail: Box<Option<DetailObs>> },
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -293,10 +293,10 @@ impl StreamModel {
             self.generation = Some(generation);
         }
         if let Some(sequence) = value.get("sequence").and_then(Value::as_u64) {
-            if let Some(previous) = self.sequence {
-                if sequence <= previous {
-                    return false;
-                }
+            if let Some(previous) = self.sequence
+                && sequence <= previous
+            {
+                return false;
             }
             self.sequence = Some(sequence);
         }
@@ -474,7 +474,7 @@ impl Model {
                 .then_with(|| left.node.cmp(&right.node))
                 .then_with(|| left.life.cmp(&right.life))
         });
-        stale.sort_by(|left, right| right.last_seen_ms_ago.cmp(&left.last_seen_ms_ago));
+        stale.sort_by_key(|right| std::cmp::Reverse(right.last_seen_ms_ago));
         stale.truncate(STALE_POOL_CAP);
         SnapshotObs {
             provisioning: 0,
@@ -960,7 +960,7 @@ impl Case {
                     );
                     let value = view.detail_at(&query, instant(start, *at_ms));
                     Step::Detail {
-                        detail: parse_detail(value.as_ref()),
+                        detail: Box::new(parse_detail(value.as_ref())),
                     }
                 }
             };
@@ -1032,7 +1032,7 @@ impl Case {
                     Step::Detail { detail },
                 ) => {
                     let expected = model.detail(*node, *life, *actor);
-                    if *detail != expected {
+                    if detail.as_ref() != &expected {
                         return Err(Failure::new(
                             "dashboard.detail",
                             format!(

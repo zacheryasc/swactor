@@ -2264,7 +2264,7 @@ fn returning_ring_hops(route: &DataRoute) -> Option<usize> {
         .map(|edge| edge.source)
         .collect::<BTreeSet<_>>()
         .len();
-    if route.edges.len() < 2 * hops || route.edges.len() % hops != 0 {
+    if route.edges.len() < 2 * hops || !route.edges.len().is_multiple_of(hops) {
         return None;
     }
     let origin = route.edges[0].source;
@@ -3412,7 +3412,8 @@ mod tests {
         valid.observe_case(&case, &observation).unwrap();
         valid.assert_observed_closed().unwrap();
 
-        let corruptions: &[(&str, fn(&mut CaseObservation))] = &[
+        type Corruption = (&'static str, fn(&mut CaseObservation));
+        let corruptions: &[Corruption] = &[
             ("mislocated execution", |seen| {
                 seen.executions[0].logical_node_id = 3
             }),
@@ -4322,14 +4323,14 @@ mod tests {
             record.step = 1;
             record.path = second_path.clone();
             record.incarnation = Some(21);
-            match &mut record.barrier {
-                Some(
-                    BarrierObservation::StreamOpened { incarnation }
-                    | BarrierObservation::StreamFirstFrame { incarnation }
-                    | BarrierObservation::StreamFrame { incarnation, .. }
-                    | BarrierObservation::StreamEof { incarnation },
-                ) => *incarnation = 21,
-                _ => {}
+            if let Some(
+                BarrierObservation::StreamOpened { incarnation }
+                | BarrierObservation::StreamFirstFrame { incarnation }
+                | BarrierObservation::StreamFrame { incarnation, .. }
+                | BarrierObservation::StreamEof { incarnation },
+            ) = &mut record.barrier
+            {
+                *incarnation = 21;
             }
         }
         observation.executions[0].results.extend(second_records);

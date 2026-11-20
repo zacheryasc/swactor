@@ -54,11 +54,16 @@ impl ProcessStdin {
     }
 
     pub(crate) async fn resize(&mut self, size: TerminalSize) -> io::Result<()> {
-        let sender = self.sender.as_ref()
+        let sender = self
+            .sender
+            .as_ref()
             .filter(|sender| !sender.is_closed() && !self.closed.load(Ordering::Acquire))
             .ok_or_else(closed_error)?;
         let (acknowledge, acknowledgment) = oneshot::channel();
-        sender.send(InputRequest::Resize(size, acknowledge)).await.map_err(|_| closed_error())?;
+        sender
+            .send(InputRequest::Resize(size, acknowledge))
+            .await
+            .map_err(|_| closed_error())?;
         acknowledgment.await.unwrap_or_else(|_| Err(closed_error()))
     }
 
@@ -118,7 +123,11 @@ pub(crate) fn process_input_channel() -> (ProcessStdin, ProcessInput) {
             sender: Some(sender),
             closed,
         },
-        ProcessInput { requests, control, terminal_size: None },
+        ProcessInput {
+            requests,
+            control,
+            terminal_size: None,
+        },
     )
 }
 
@@ -141,16 +150,24 @@ impl InputTarget {
                 use std::os::fd::AsRawFd;
                 let mut remaining = bytes;
                 while !remaining.is_empty() {
-                    if control.closed.load(Ordering::Acquire) { return Err(closed_error()); }
+                    if control.closed.load(Ordering::Acquire) {
+                        return Err(closed_error());
+                    }
                     match pipe.write(remaining) {
                         Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                         Ok(count) => remaining = &remaining[count..],
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            let mut fd = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                            let mut fd = libc::pollfd {
+                                fd: pipe.as_raw_fd(),
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            };
                             if unsafe { libc::poll(&mut fd, 1, 25) } < 0 {
                                 let error = io::Error::last_os_error();
-                                if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+                                if error.kind() != io::ErrorKind::Interrupted {
+                                    return Err(error);
+                                }
                             }
                         }
                         Err(error) => return Err(error),
@@ -170,7 +187,10 @@ impl InputTarget {
     fn resize(&mut self, size: TerminalSize) -> io::Result<()> {
         match self {
             Self::Terminal(terminal) => terminal.resize(size),
-            Self::Pipe(_) => Err(io::Error::new(io::ErrorKind::Unsupported, "stdin is not a terminal")),
+            Self::Pipe(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "stdin is not a terminal",
+            )),
         }
     }
 }
@@ -186,7 +206,8 @@ impl ProcessInput {
             use std::os::fd::AsRawFd;
             let fd = stdin.as_raw_fd();
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
                 return Err(io::Error::last_os_error());
             }
         }

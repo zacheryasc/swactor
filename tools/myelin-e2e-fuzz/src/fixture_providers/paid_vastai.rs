@@ -86,10 +86,10 @@ impl PaidVastAiLeaseClient {
         )?;
         let create = Self::create_request_for_offer(request, offer_id);
         let info = self.client.create_instance(&create).map_err(|error| {
-            if error.is_definitive_rejection() {
-                if let Err(record_error) = admission.record_create_rejection(spec.node_id) {
-                    return format!("{error}; record definitive create rejection: {record_error}");
-                }
+            if error.is_definitive_rejection()
+                && let Err(record_error) = admission.record_create_rejection(spec.node_id)
+            {
+                return format!("{error}; record definitive create rejection: {record_error}");
             }
             error.to_string()
         })?;
@@ -522,10 +522,10 @@ impl ProvisionPlugin for PaidProvisioningPlugin {
 
     fn complete_bootstrap(&mut self, handle: &PluginNodeHandle) -> Result<(), String> {
         self.inner.complete_bootstrap(handle)?;
-        if let Some(node) = self.nodes.get_mut(&handle.id) {
-            if node.bootstrap != BootstrapState::Cancelled {
-                node.bootstrap = BootstrapState::Completed;
-            }
+        if let Some(node) = self.nodes.get_mut(&handle.id)
+            && node.bootstrap != BootstrapState::Cancelled
+        {
+            node.bootstrap = BootstrapState::Completed;
         }
         Ok(())
     }

@@ -1471,10 +1471,9 @@ impl VastAiLeaseClient for ToolsVastAiLeaseClient {
     fn contract_by_label(&mut self, label: &str) -> Result<Option<u64>, String> {
         if let Some(journal) = &self.ownership
             && let Some(record) = journal.lock().load(label)?
+            && (record.destroyed || record.contract_id.is_some())
         {
-            if record.destroyed || record.contract_id.is_some() {
-                return Ok(record.contract_id);
-            }
+            return Ok(record.contract_id);
         }
         let instances = self.client.list_by_label(label)?;
         match instances.as_slice() {
@@ -3030,8 +3029,14 @@ finally:
                 ("MYELIN_AGENT_ONLY".to_owned(), "1".to_owned()),
                 ("MYELIN_RUN_ID".to_owned(), "5".to_owned()),
                 ("MYELIN_LOGICAL_NODE_ID".to_owned(), "7".to_owned()),
-                ("MYELIN_ARTIFACT_DIGEST".to_owned(), identity.artifact_digest),
-                ("MYELIN_DEPLOYMENT_GENERATION".to_owned(), identity.deployment_generation),
+                (
+                    "MYELIN_ARTIFACT_DIGEST".to_owned(),
+                    identity.artifact_digest,
+                ),
+                (
+                    "MYELIN_DEPLOYMENT_GENERATION".to_owned(),
+                    identity.deployment_generation,
+                ),
             ],
             args: Vec::new(),
             offer_criteria_json: None,
@@ -3090,9 +3095,11 @@ finally:
                 // A reserved slot may already have been accepted remotely.
                 journal.reserve_creation(label).unwrap();
             }
-            let mut client =
-                ToolsVastAiLeaseClient::new(VastClient::with_base_url("http://127.0.0.1:1", "unused"))
-                    .unwrap();
+            let mut client = ToolsVastAiLeaseClient::new(VastClient::with_base_url(
+                "http://127.0.0.1:1",
+                "unused",
+            ))
+            .unwrap();
             client.ownership = Some(Arc::new(Mutex::new(journal)));
             let spec = NodeProvisionSpec {
                 deployment: None,

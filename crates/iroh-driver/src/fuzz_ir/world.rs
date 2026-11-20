@@ -6,9 +6,9 @@
 //! connection path, and observations come from the real receiving actors,
 //! connection cache, and private handler seams the crate's reconnect tests use.
 
+use crossbeam_channel::{Receiver, Sender, after};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use crossbeam_channel::{Receiver, Sender, after};
 use std::time::{Duration, Instant};
 
 use distribution::messages::actor_codec_registry;
@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use swactor::actor::{ActorAddress, ActorInterface};
 use swactor::runtime::{Ctx, Runtime};
 use swactor_engine::Engine;
-use swactor_transport::{JsonCodec, NetworkMessage};
+use swactor_transport::NetworkMessage;
 
-use super::support;
 use super::Failure;
+use super::support;
 
 pub const MAX_PRINCIPALS: usize = 3;
 
@@ -57,9 +57,7 @@ impl PrincipalSpec {
 
 pub fn validate_principals(principals: &[PrincipalSpec]) -> Result<(), String> {
     if principals.is_empty() || principals.len() > MAX_PRINCIPALS {
-        return Err(format!(
-            "fixture requires 1..={MAX_PRINCIPALS} principals"
-        ));
+        return Err(format!("fixture requires 1..={MAX_PRINCIPALS} principals"));
     }
     let mut keys = HashSet::new();
     for (index, principal) in principals.iter().enumerate() {
@@ -86,20 +84,10 @@ pub fn validate_principals(principals: &[PrincipalSpec]) -> Result<(), String> {
 
 #[derive(Clone, Debug, Serialize)]
 pub enum SwimObservation {
-    JoinRequest {
-        from: [u8; 32],
-    },
-    Connected {
-        peer: [u8; 32],
-        generation: u64,
-    },
-    Disconnected {
-        peer: [u8; 32],
-        generation: u64,
-    },
-    SendFailed {
-        to: [u8; 32],
-    },
+    JoinRequest { from: [u8; 32] },
+    Connected { peer: [u8; 32], generation: u64 },
+    Disconnected { peer: [u8; 32], generation: u64 },
+    SendFailed { to: [u8; 32] },
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -131,16 +119,18 @@ impl ActorInterface for SwimProbe {
     fn handle(&mut self, _ctx: &Ctx<'_>, message: SwimIn) {
         let observation = match &message {
             SwimIn::JoinRequest(join) => Some(SwimObservation::JoinRequest { from: join.from.0 }),
-            SwimIn::TransportConnected { peer, generation, .. } => {
-                Some(SwimObservation::Connected {
-                    peer: peer.node_id.0,
+            SwimIn::TransportConnected {
+                peer, generation, ..
+            } => Some(SwimObservation::Connected {
+                peer: peer.node_id.0,
+                generation: *generation,
+            }),
+            SwimIn::TransportDisconnected { peer, generation } => {
+                Some(SwimObservation::Disconnected {
+                    peer: peer.0,
                     generation: *generation,
                 })
             }
-            SwimIn::TransportDisconnected { peer, generation } => Some(SwimObservation::Disconnected {
-                peer: peer.0,
-                generation: *generation,
-            }),
             SwimIn::SendFailed { to } => Some(SwimObservation::SendFailed { to: to.0 }),
             _ => None,
         };
@@ -183,7 +173,7 @@ impl Node {
 
         let mut codec = actor_codec_registry();
         codec
-            .register::<Application, _>(JsonCodec::default())
+            .register_json::<Application>()
             .map_err(|error| Failure::setup(format!("register test application codec: {error}")))?;
         let codec = Arc::new(codec);
         let (app_tx, app_rx) = crossbeam_channel::unbounded();
@@ -301,7 +291,6 @@ impl Node {
             }
         }
     }
-
 }
 
 impl Drop for Node {
@@ -346,10 +335,7 @@ impl World {
     fn apply_auth(&mut self) -> Result<(), Failure> {
         let specs = self.principals.clone();
         for (index, spec) in specs.iter().enumerate() {
-            let mut auth = self
-                .node(index)
-                .auth
-                .lock();
+            let mut auth = self.node(index).auth.lock();
             *auth = PeerAllowList::open();
             if spec.open {
                 continue;
@@ -357,7 +343,10 @@ impl World {
             if spec.allow.is_empty() {
                 // Adding one unrelated peer switches the list to restrictive
                 // mode with no allowed fixture principal.
-                auth.add_peer(distribution::types::NodeId([0xFE; 32]), "deny-all".to_owned());
+                auth.add_peer(
+                    distribution::types::NodeId([0xFE; 32]),
+                    "deny-all".to_owned(),
+                );
                 continue;
             }
             for allowed in &spec.allow {
@@ -446,12 +435,7 @@ impl World {
         }
     }
 
-    pub fn wait_generation(
-        &self,
-        from: usize,
-        peer: usize,
-        timeout: Duration,
-    ) -> Option<u64> {
+    pub fn wait_generation(&self, from: usize, peer: usize, timeout: Duration) -> Option<u64> {
         let observer = self.node(from).driver.connection_observer();
         let peer_id = self.node_id(peer);
         let mut generation = None;
@@ -469,12 +453,7 @@ impl World {
         )
     }
 
-    pub fn wait_no_generation(
-        &self,
-        from: usize,
-        peer: usize,
-        timeout: Duration,
-    ) -> bool {
+    pub fn wait_no_generation(&self, from: usize, peer: usize, timeout: Duration) -> bool {
         let peer_id = self.principal_id(peer);
         support::wait_until(timeout, || {
             crate::iroh_driver::fuzz_seam::current_generation(&self.node(from).driver, &peer_id)
@@ -511,24 +490,18 @@ impl World {
     }
 
     pub fn join(&self, from: usize, to: usize) {
-        self.node(from)
-            .driver
-            .join(&[self.endpoint_addr(to)]);
+        self.node(from).driver.join(&[self.endpoint_addr(to)]);
     }
 
     pub fn connect(&self, from: usize, to: usize) {
-        self.node(from)
-            .driver
-            .connect_peer(self.endpoint_addr(to));
+        self.node(from).driver.connect_peer(self.endpoint_addr(to));
     }
 
     pub fn send_outbox(&self, from: usize, to: usize, token: u64) {
         // An application that addresses a peer by its actor mailbox has a
         // routable peer address. Dial actor-only first; the outbox frame then
         // rides the ordinary bounded retry path instead of a key-only dial.
-        self.node(from)
-            .driver
-            .connect_peer(self.endpoint_addr(to));
+        self.node(from).driver.connect_peer(self.endpoint_addr(to));
         // Establish the actor-only connection before enqueueing; the fixture
         // does not model an application that drops a frame during dial.
         let _ = support::wait_until(Duration::from_secs(2), || {

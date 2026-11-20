@@ -88,6 +88,20 @@ pub fn integration(binary: &str) {
         .unwrap_or(12);
     let plan = generate::plan(seed, steps, Profile::Regression, Lane::Linux)
         .expect("admit bounded regression plan");
+    let mut plan = plan;
+    if let Ok(value) = std::env::var("SWITCHBOARD_FLEET_SECONDS") {
+        let seconds = value.parse::<u64>().expect("integer campaign deadline");
+        assert!(
+            seconds > plan.limits.cleanup_seconds,
+            "SWITCHBOARD_FLEET_SECONDS must exceed the cleanup allowance"
+        );
+        plan.limits.campaign_seconds = seconds;
+        plan.limits.case_seconds = plan
+            .limits
+            .case_seconds
+            .min(seconds - plan.limits.cleanup_seconds);
+        generate::validate(&plan).expect("admit bounded campaign deadline");
+    }
     let artifact = std::env::temp_dir().join(format!(
         "switchboard-e2e-{}-{}",
         std::process::id(),

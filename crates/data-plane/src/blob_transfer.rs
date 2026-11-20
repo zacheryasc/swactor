@@ -7,7 +7,7 @@ use crate::blob::{BlobLease, BlobMetadata};
 use crate::protocol::DataPlaneError;
 use serde::{Deserialize, Serialize};
 use swactor::actor::ActorAddress;
-use swactor_transport::{CodecRegistry, JsonCodec, NetworkMessage};
+use swactor_transport::{CodecRegistry, NetworkMessage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BlobTransferId(pub u64);
@@ -102,6 +102,6 @@ impl std::error::Error for BlobTransferFailure {}
 
 pub fn register_blob_transfer_codecs(registry: &mut CodecRegistry) {
     registry
-        .register::<BlobTransferEvent, _>(JsonCodec::default())
+        .register_json::<BlobTransferEvent>()
         .expect("unique codec registration");
 }

@@ -1923,17 +1923,16 @@ fn initial_fixture_revision(
             if !case.read_only_fixture_paths.contains(&result.path) || result.outcome != "ok" {
                 continue;
             }
-            if let Some(revision) = result.revision {
-                if revision == 0
+            if let Some(revision) = result.revision
+                && (revision == 0
                     || revisions
                         .insert(&result.path, revision)
-                        .is_some_and(|known| known != revision)
-                {
-                    return violation(
-                        "namespace_linearizability",
-                        format!("immutable fixture {} changed revision", result.path),
-                    );
-                }
+                        .is_some_and(|known| known != revision))
+            {
+                return violation(
+                    "namespace_linearizability",
+                    format!("immutable fixture {} changed revision", result.path),
+                );
             }
         }
     }
@@ -2266,13 +2265,13 @@ fn verify_namespace_histories(
             .find(|program| program.id == execution.process)
             .expect("execution identity checked before namespace verification");
         for result in &execution.results {
-            if result.outcome == "ok" {
-                if let Some(revision) = result.revision {
-                    revision_hints
-                        .entry(namespace_path(program, &result.path))
-                        .and_modify(|known| *known = (*known).min(revision))
-                        .or_insert(revision);
-                }
+            if result.outcome == "ok"
+                && let Some(revision) = result.revision
+            {
+                revision_hints
+                    .entry(namespace_path(program, &result.path))
+                    .and_modify(|known| *known = (*known).min(revision))
+                    .or_insert(revision);
             }
         }
     }
@@ -2668,8 +2667,9 @@ fn verify_namespace_histories(
                 }) {
                     // Attempt-owned paths are cleaned before execution. Fixture
                     // names alone do not prove their initial kind or contents.
-                    if !case.read_only_fixture_paths.contains(path)
-                        && !(path.starts_with("/cases/") || path.starts_with("/runs/"))
+                    if !(case.read_only_fixture_paths.contains(path)
+                        || path.starts_with("/cases/")
+                        || path.starts_with("/runs/"))
                     {
                         return violation(
                             "namespace_model_evidence",
@@ -2873,7 +2873,7 @@ fn verify_namespace_histories(
             let observed_value = action
                 .result
                 .and_then(|result| result.revision.or(result.incarnation))
-                .or_else(|| match action.operation {
+                .or(match action.operation {
                     NamespaceOperation::MutationOrigin { revision, .. } => Some(revision),
                     _ => None,
                 })
@@ -3029,7 +3029,7 @@ fn verify_namespace_histories(
             let key = action
                 .result
                 .and_then(|result| result.revision.or(result.incarnation))
-                .or_else(|| match action.operation {
+                .or(match action.operation {
                     NamespaceOperation::StreamOpen { incarnation, .. } => incarnation,
                     _ => None,
                 })
@@ -3066,7 +3066,7 @@ fn verify_namespace_histories(
                 dead_end_role = Some((progress, role));
             }
         }
-        successors.sort_by(|left, right| left.0.cmp(&right.0));
+        successors.sort_by_key(|entry| entry.0);
         for (_, next_state) in successors.into_iter().rev() {
             if visited.contains(&next_state) || !queued.insert(next_state.clone()) {
                 continue;
@@ -3213,7 +3213,9 @@ fn namespace_history_failure(
     failure()
 }
 
-fn stream_parameters(operation: &ActionOp) -> Option<(bool, bool, Option<&[Vec<u8>]>)> {
+type StreamParameters<'a> = (bool, bool, Option<&'a [Vec<u8>]>);
+
+fn stream_parameters(operation: &ActionOp) -> Option<StreamParameters<'_>> {
     match operation {
         ActionOp::StreamWrite {
             chunks, replace, ..
@@ -3702,7 +3704,7 @@ fn namespace_action_key(
     action
         .result
         .and_then(|result| result.revision.or(result.incarnation))
-        .or_else(|| match action.operation {
+        .or(match action.operation {
             NamespaceOperation::StreamOpen { incarnation, .. } => incarnation,
             _ => None,
         })
@@ -4314,13 +4316,9 @@ fn namespace_transition<'a>(
                     let revision = next.to_mut().commit_revision(result.revision)?;
                     next.to_mut().streams.remove(path);
                     next.to_mut().active_streams.remove(path);
-                    next.to_mut().entries.insert(
-                        path.clone(),
-                        NamespaceBinding {
-                            bytes: *bytes,
-                            revision,
-                        },
-                    );
+                    next.to_mut()
+                        .entries
+                        .insert(path.clone(), NamespaceBinding { bytes, revision });
                 }
             } else if *exclusive && state.publication_lookups.contains(&process) {
                 if state.entries.contains_key(path)
@@ -4594,12 +4592,8 @@ fn namespace_transition<'a>(
             incarnation,
             roundtrip,
         } => {
-            let Some(&revision) = state.open_streams.get(&owner) else {
-                return None;
-            };
-            let Some(session) = state.sessions.get(&revision) else {
-                return None;
-            };
+            let &revision = state.open_streams.get(&owner)?;
+            let session = state.sessions.get(&revision)?;
             if session.path != *path {
                 return None;
             }
@@ -4814,6 +4808,190 @@ pub(crate) fn process_failure_is_expected(case: &BehaviorCase, process: &Process
             process: target, ..
         } => target == &process.id,
     }
+}
+
+fn verify_namespace_constructively(
+    initial: &NamespaceHistory<'_>,
+    programs: &[Vec<NamespaceAction<'_>>],
+    dependencies: &[Vec<usize>],
+    revision_hints: &BTreeMap<String, u64>,
+    budget: Option<&Budget>,
+    retained: Option<&BTreeMap<String, (u64, u64)>>,
+) -> Result<(), OracleViolation> {
+    let mut state = initial.clone();
+    while !namespace_history_complete(&state, programs) {
+        check_budget(budget, "namespace constructive replay")?;
+        // An exact revision anywhere behind a process-local or dependency
+        // fence is a lower bound for every commit that can run now. Crossing
+        // it would permanently make that observed authority order impossible.
+        // Looking only at the current action misses a publish hidden behind a
+        // read or stream completion in the same process.
+        let pending_commit_key = programs
+            .iter()
+            .enumerate()
+            .flat_map(|(process, program)| program[state.positions[process]..].iter())
+            .filter_map(|action| namespace_commit_key(action, revision_hints))
+            .min();
+        let commit_floor = pending_commit_key;
+        let next_unobserved_key = commit_floor.and_then(|floor| {
+            let (last_known, trailing) = state.revisions.iter().rposition(Option::is_some).map_or(
+                (state.initial_revision, state.revisions.len()),
+                |index| {
+                    (
+                        state.revisions[index].expect("position selected a known revision"),
+                        state.revisions.len() - index - 1,
+                    )
+                },
+            );
+            last_known
+                .checked_add(u64::try_from(trailing).ok()?.checked_add(1)?)
+                .filter(|next| *next < floor)
+        });
+        // Try observed namespace revisions/incarnations first, never collector
+        // receipt order. An unsuccessful construction falls back to all states.
+        let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+        for process in 0..programs.len() {
+            let Some(action) = ready_action(&state, programs, dependencies, process) else {
+                continue;
+            };
+            let key = namespace_constructive_candidate_key(
+                action,
+                &programs[process][state.positions[process]..],
+                revision_hints,
+                next_unobserved_key,
+            );
+            candidates.push((key, process, state.positions[process]));
+        }
+        if candidates.is_empty() {
+            if let Some(next) = state.active_streams.keys().find_map(|path| {
+                namespace_first_frame(&state, path).or_else(|| namespace_quiescence(&state, path))
+            }) {
+                state = next;
+                continue;
+            }
+            return violation(
+                "namespace_linearizability",
+                "no namespace history satisfies action results, process order, dependencies and revisions",
+            );
+        }
+        candidates.sort_unstable();
+        let mut progressed = false;
+        for &(key, process, _) in &candidates {
+            let action = &programs[process][state.positions[process]];
+            let Some(next) = namespace_transition(&state, process, action)
+                .or_else(|| namespace_interrupted_open(&state, process, action))
+            else {
+                continue;
+            };
+            let appended_key = next
+                .revisions
+                .get(state.revisions.len())
+                .and_then(|revision| *revision)
+                .or_else(|| namespace_commit_key(action, revision_hints));
+            if next.revisions.len() > state.revisions.len()
+                && appended_key
+                    .zip(commit_floor)
+                    .is_some_and(|(appended, floor)| floor < appended)
+            {
+                continue;
+            }
+            // Appending a revision slot advances the shared authority
+            // counter past every slot committed after it, so a commit must
+            // never overtake a candidate ordered earlier by its evidence
+            // that only an asynchronous event holds back. Two-party
+            // rendezvous blocks (an attach whose counterpart has not
+            // joined) consume no revision slot and are legitimately
+            // overtaken; teardown starvation is not, because it strands
+            // the pinned commit behind the probe that waits for it.
+            state = if next.revisions.len() > state.revisions.len()
+                && let Some(yielded) = namespace_async_yield(&state, &candidates, programs, key)
+            {
+                yielded
+            } else {
+                next
+            };
+            progressed = true;
+            break;
+        }
+        // When every ready operation is waiting on an asynchronous stream
+        // event, advance the event that makes the earliest evidence-ordered
+        // operation legal. Arbitrarily advancing the first active path can
+        // strand a valid history and force an exponential frontier search.
+        if !progressed
+            && let Some(next) = namespace_async_yield(&state, &candidates, programs, u64::MAX)
+        {
+            state = next;
+            progressed = true;
+        }
+        if !progressed
+            && let Some(next) = state.active_streams.keys().find_map(|path| {
+                namespace_first_frame(&state, path).or_else(|| namespace_quiescence(&state, path))
+            })
+        {
+            state = next;
+            progressed = true;
+        }
+        if !progressed {
+            return violation(
+                "namespace_linearizability",
+                "no namespace history satisfies action results, process order, dependencies and revisions",
+            );
+        }
+    }
+    if namespace_retained_matches(&state, retained) {
+        Ok(())
+    } else {
+        violation(
+            "namespace_linearizability",
+            "final retained blob snapshot has no matching history",
+        )
+    }
+}
+
+// Asynchronous namespace events (endpoint teardown, first-frame delivery)
+// consume no revision slot, so deferring one can never help another
+// candidate — but it can permanently strand one: a probe that waits for
+// teardown holds its process back while unrelated candidates append ever
+// higher revision slots, until the commit behind the probe (typically an
+// unlink pinned to its observed revision) can no longer fit the counter.
+// Before a candidate appends a revision slot, yield instead to any
+// available event that demonstrably unblocks a candidate whose observed
+// evidence orders it before that commit.
+fn namespace_async_yield<'a>(
+    state: &NamespaceHistory<'a>,
+    candidates: &[(u64, usize, usize)],
+    programs: &[Vec<NamespaceAction<'a>>],
+    commit_key: u64,
+) -> Option<NamespaceHistory<'a>> {
+    for &(key, process, _) in candidates {
+        if key >= commit_key {
+            break;
+        }
+        let action = &programs[process][state.positions[process]];
+        if namespace_transition(state, process, action)
+            .or_else(|| namespace_interrupted_open(state, process, action))
+            .is_some()
+        {
+            continue;
+        }
+        for path in state.active_streams.keys() {
+            for event in [
+                namespace_quiescence(state, path),
+                namespace_first_frame(state, path),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if namespace_transition(&event, process, action)
+                    .or_else(|| namespace_interrupted_open(&event, process, action))
+                    .is_some()
+                {
+                    return Some(event);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -6042,14 +6220,14 @@ mod namespace_tests {
             .filter(|record| record.step == step)
         {
             record.incarnation = Some(identity);
-            match &mut record.barrier {
-                Some(
-                    BarrierObservation::StreamOpened { incarnation }
-                    | BarrierObservation::StreamFrame { incarnation, .. }
-                    | BarrierObservation::StreamFirstFrame { incarnation }
-                    | BarrierObservation::StreamEof { incarnation },
-                ) => *incarnation = identity,
-                _ => {}
+            if let Some(
+                BarrierObservation::StreamOpened { incarnation }
+                | BarrierObservation::StreamFirstFrame { incarnation }
+                | BarrierObservation::StreamFrame { incarnation, .. }
+                | BarrierObservation::StreamEof { incarnation },
+            ) = &mut record.barrier
+            {
+                *incarnation = identity;
             }
         }
     }
@@ -7666,188 +7844,4 @@ mod namespace_tests {
         observed.executions[0].results[1] = quiescent;
         BehaviorOracle::verify(&case, &observed).unwrap();
     }
-}
-
-fn verify_namespace_constructively(
-    initial: &NamespaceHistory<'_>,
-    programs: &[Vec<NamespaceAction<'_>>],
-    dependencies: &[Vec<usize>],
-    revision_hints: &BTreeMap<String, u64>,
-    budget: Option<&Budget>,
-    retained: Option<&BTreeMap<String, (u64, u64)>>,
-) -> Result<(), OracleViolation> {
-    let mut state = initial.clone();
-    while !namespace_history_complete(&state, programs) {
-        check_budget(budget, "namespace constructive replay")?;
-        // An exact revision anywhere behind a process-local or dependency
-        // fence is a lower bound for every commit that can run now. Crossing
-        // it would permanently make that observed authority order impossible.
-        // Looking only at the current action misses a publish hidden behind a
-        // read or stream completion in the same process.
-        let pending_commit_key = programs
-            .iter()
-            .enumerate()
-            .flat_map(|(process, program)| program[state.positions[process]..].iter())
-            .filter_map(|action| namespace_commit_key(action, revision_hints))
-            .min();
-        let commit_floor = pending_commit_key;
-        let next_unobserved_key = commit_floor.and_then(|floor| {
-            let (last_known, trailing) = state.revisions.iter().rposition(Option::is_some).map_or(
-                (state.initial_revision, state.revisions.len()),
-                |index| {
-                    (
-                        state.revisions[index].expect("position selected a known revision"),
-                        state.revisions.len() - index - 1,
-                    )
-                },
-            );
-            last_known
-                .checked_add(u64::try_from(trailing).ok()?.checked_add(1)?)
-                .filter(|next| *next < floor)
-        });
-        // Try observed namespace revisions/incarnations first, never collector
-        // receipt order. An unsuccessful construction falls back to all states.
-        let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
-        for process in 0..programs.len() {
-            let Some(action) = ready_action(&state, programs, dependencies, process) else {
-                continue;
-            };
-            let key = namespace_constructive_candidate_key(
-                action,
-                &programs[process][state.positions[process]..],
-                revision_hints,
-                next_unobserved_key,
-            );
-            candidates.push((key, process, state.positions[process]));
-        }
-        if candidates.is_empty() {
-            if let Some(next) = state.active_streams.keys().find_map(|path| {
-                namespace_first_frame(&state, path).or_else(|| namespace_quiescence(&state, path))
-            }) {
-                state = next;
-                continue;
-            }
-            return violation(
-                "namespace_linearizability",
-                "no namespace history satisfies action results, process order, dependencies and revisions",
-            );
-        }
-        candidates.sort_unstable();
-        let mut progressed = false;
-        for &(key, process, _) in &candidates {
-            let action = &programs[process][state.positions[process]];
-            let Some(next) = namespace_transition(&state, process, action)
-                .or_else(|| namespace_interrupted_open(&state, process, action))
-            else {
-                continue;
-            };
-            let appended_key = next
-                .revisions
-                .get(state.revisions.len())
-                .and_then(|revision| *revision)
-                .or_else(|| namespace_commit_key(action, revision_hints));
-            if next.revisions.len() > state.revisions.len()
-                && appended_key
-                    .zip(commit_floor)
-                    .is_some_and(|(appended, floor)| floor < appended)
-            {
-                continue;
-            }
-            // Appending a revision slot advances the shared authority
-            // counter past every slot committed after it, so a commit must
-            // never overtake a candidate ordered earlier by its evidence
-            // that only an asynchronous event holds back. Two-party
-            // rendezvous blocks (an attach whose counterpart has not
-            // joined) consume no revision slot and are legitimately
-            // overtaken; teardown starvation is not, because it strands
-            // the pinned commit behind the probe that waits for it.
-            state = if next.revisions.len() > state.revisions.len()
-                && let Some(yielded) = namespace_async_yield(&state, &candidates, programs, key)
-            {
-                yielded
-            } else {
-                next
-            };
-            progressed = true;
-            break;
-        }
-        // When every ready operation is waiting on an asynchronous stream
-        // event, advance the event that makes the earliest evidence-ordered
-        // operation legal. Arbitrarily advancing the first active path can
-        // strand a valid history and force an exponential frontier search.
-        if !progressed
-            && let Some(next) = namespace_async_yield(&state, &candidates, programs, u64::MAX)
-        {
-            state = next;
-            progressed = true;
-        }
-        if !progressed
-            && let Some(next) = state.active_streams.keys().find_map(|path| {
-                namespace_first_frame(&state, path).or_else(|| namespace_quiescence(&state, path))
-            })
-        {
-            state = next;
-            progressed = true;
-        }
-        if !progressed {
-            return violation(
-                "namespace_linearizability",
-                "no namespace history satisfies action results, process order, dependencies and revisions",
-            );
-        }
-    }
-    if namespace_retained_matches(&state, retained) {
-        Ok(())
-    } else {
-        violation(
-            "namespace_linearizability",
-            "final retained blob snapshot has no matching history",
-        )
-    }
-}
-
-// Asynchronous namespace events (endpoint teardown, first-frame delivery)
-// consume no revision slot, so deferring one can never help another
-// candidate — but it can permanently strand one: a probe that waits for
-// teardown holds its process back while unrelated candidates append ever
-// higher revision slots, until the commit behind the probe (typically an
-// unlink pinned to its observed revision) can no longer fit the counter.
-// Before a candidate appends a revision slot, yield instead to any
-// available event that demonstrably unblocks a candidate whose observed
-// evidence orders it before that commit.
-fn namespace_async_yield<'a>(
-    state: &NamespaceHistory<'a>,
-    candidates: &[(u64, usize, usize)],
-    programs: &[Vec<NamespaceAction<'a>>],
-    commit_key: u64,
-) -> Option<NamespaceHistory<'a>> {
-    for &(key, process, _) in candidates {
-        if key >= commit_key {
-            break;
-        }
-        let action = &programs[process][state.positions[process]];
-        if namespace_transition(state, process, action)
-            .or_else(|| namespace_interrupted_open(state, process, action))
-            .is_some()
-        {
-            continue;
-        }
-        for path in state.active_streams.keys() {
-            for event in [
-                namespace_quiescence(state, path),
-                namespace_first_frame(state, path),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if namespace_transition(&event, process, action)
-                    .or_else(|| namespace_interrupted_open(&event, process, action))
-                    .is_some()
-                {
-                    return Some(event);
-                }
-            }
-        }
-    }
-    None
 }

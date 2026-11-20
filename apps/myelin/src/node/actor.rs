@@ -13,8 +13,6 @@ use crate::run_plan;
 use crate::staging as stage;
 
 use crate::orchestration::actor::OrchestratorMsg;
-// TODO: We shall use am ore efficient codec
-use swactor_transport::JsonCodec;
 
 /// Error text for contextual commands on a node whose controller is absent
 /// (for example, a non-agent node); the event kind stays command-specific.
@@ -958,11 +956,12 @@ impl From<&stage::StageLifecycleEvent> for StageLifecycleWire {
     }
 }
 
+// TODO: We shall use a more efficient codec than JSON on this path.
 pub(crate) fn register_codecs(registry: &mut CodecRegistry) {
     registry
-        .register::<NodeAgentMsg, _>(JsonCodec::<NodeAgentMsg>::default())
+        .register_json::<NodeAgentMsg>()
         .expect("unique codec registration");
     registry
-        .register::<NodeAgentReport, _>(JsonCodec::<NodeAgentReport>::default())
+        .register_json::<NodeAgentReport>()
         .expect("unique codec registration");
 }

@@ -27,12 +27,13 @@ pub mod providers {
         BootstrapEnvSource, DEPLOYED_WORKER_BIN_PATH, SshArtifactBootstrapLauncher,
         SshBootstrapHandle, SshBootstrapLauncher, SshCommandBootstrapLauncher, SshEndpoint,
     };
-    pub use crate::orchestration::provider_adapters::vastai::{
-        CleanupObserver, OwnershipRecorder, ProvisionRequest, SnapshotObserver, ToolsVastAiLeaseClient, VastAiLeaseClient,
-        VastAiProviderMonitor, VastAiProvisioningConfig, VastAiProvisioningPlugin, VastAiTaskPort,
-    };
     pub use crate::orchestration::provider_adapters::vastai::webhooks::{
         VastAiWebhookConfig, VastAiWebhookSubscription, VastAiWebhooks,
+    };
+    pub use crate::orchestration::provider_adapters::vastai::{
+        CleanupObserver, OwnershipRecorder, ProvisionRequest, SnapshotObserver,
+        ToolsVastAiLeaseClient, VastAiLeaseClient, VastAiProviderMonitor, VastAiProvisioningConfig,
+        VastAiProvisioningPlugin, VastAiTaskPort,
     };
     pub use crate::provisioning::{
         LocalDockerPlugin, LocalProcessPlugin, docker_container_is_absent,

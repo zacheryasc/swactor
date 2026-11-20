@@ -1,0 +1,25 @@
+#!/bin/sh
+# Refuse to push a commit without a clean, green `cargo xtask ci` stamp.
+# Installed by: cargo xtask ci --install-hook
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+    case "$local_sha" in
+        0000000000000000000000000000000000000000|"") continue ;;
+    esac
+    if ! cargo xtask ci --verify "$local_sha"; then
+        status=1
+    fi
+done
+
+if [ "$status" -ne 0 ]; then
+    echo
+    echo "pre-push: no valid ci stamp for the pushed commit(s)." >&2
+    echo "pre-push: run 'cargo xtask ci' on a clean, committed tree." >&2
+    echo "pre-push: stamps live in target/ci/<commit>.json." >&2
+fi
+exit "$status"

@@ -297,8 +297,7 @@ impl Case {
                     let bytes = encoded.get(target).expect("validated envelope");
                     let result = decode_delivery(&truncate(bytes, *cut as usize));
                     Step::Reject {
-                        error: result
-                            .map_or_else(|error| error_obs(error), |_| ErrorObs::UnknownTag),
+                        error: result.map_or_else(error_obs, |_| ErrorObs::UnknownTag),
                     }
                 }
                 Op::Append { target, byte } => {
@@ -306,8 +305,7 @@ impl Case {
                     bytes.push(*byte);
                     let result = decode_delivery(&bytes);
                     Step::Reject {
-                        error: result
-                            .map_or_else(|error| error_obs(error), |_| ErrorObs::UnknownTag),
+                        error: result.map_or_else(error_obs, |_| ErrorObs::UnknownTag),
                     }
                 }
                 Op::BadNodeLength { target } => {
@@ -315,8 +313,7 @@ impl Case {
                     patch(&mut bytes, 0, u32::MAX);
                     let result = decode_delivery(&bytes);
                     Step::Reject {
-                        error: result
-                            .map_or_else(|error| error_obs(error), |_| ErrorObs::UnknownTag),
+                        error: result.map_or_else(error_obs, |_| ErrorObs::UnknownTag),
                     }
                 }
                 Op::BadPayloadLength { target } => {
@@ -325,8 +322,7 @@ impl Case {
                     patch(&mut bytes, offset, u32::MAX);
                     let result = decode_delivery(&bytes);
                     Step::Reject {
-                        error: result
-                            .map_or_else(|error| error_obs(error), |_| ErrorObs::UnknownTag),
+                        error: result.map_or_else(error_obs, |_| ErrorObs::UnknownTag),
                     }
                 }
                 Op::InvalidNodeUtf8 { target } => {
@@ -334,8 +330,7 @@ impl Case {
                     bytes[4] = 0xff;
                     let result = decode_delivery(&bytes);
                     Step::Reject {
-                        error: result
-                            .map_or_else(|error| error_obs(error), |_| ErrorObs::UnknownTag),
+                        error: result.map_or_else(error_obs, |_| ErrorObs::UnknownTag),
                     }
                 }
                 Op::Record { value } => {
@@ -698,11 +693,11 @@ mod tests {
         let mut observation = case.execute()?;
         let mut corrupted = false;
         for step in &mut observation.steps {
-            if let Step::Decode { result } = step {
-                if let Ok(decoded) = result {
-                    decoded.payload.push(0xee);
-                    corrupted = true;
-                }
+            if let Step::Decode { result } = step
+                && let Ok(decoded) = result
+            {
+                decoded.payload.push(0xee);
+                corrupted = true;
             }
             if corrupted {
                 break;

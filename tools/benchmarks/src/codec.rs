@@ -267,7 +267,7 @@ fn register_value(registry: &mut CodecRegistry, value: &CodecValue) {
             .register::<BytesMessage, _>(BytesCodec)
             .expect("fresh bytes benchmark registration"),
         CodecValue::Structured(_) => registry
-            .register::<StructuredMessage, _>(JsonCodec::<StructuredMessage>::default())
+            .register_json::<StructuredMessage>()
             .expect("fresh JSON benchmark registration"),
     }
 }

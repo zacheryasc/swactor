@@ -135,15 +135,11 @@ pub struct DistributionNodeSnapshot {
     pub join_statuses: Vec<JoinStatusInfo>,
 }
 
-fn node_id_hex(id: &NodeId) -> String {
-    id.0.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
 impl DistributionNodeSnapshot {
     /// An empty shape for `node_id`, with every protocol field zeroed/empty.
     pub fn empty(node_id: NodeId) -> Self {
         Self {
-            node_id: node_id_hex(&node_id),
+            node_id: swactor_transport::hex_encode(&node_id.0),
             listen_addr: None,
             members: Vec::new(),
             alive_count: 0,

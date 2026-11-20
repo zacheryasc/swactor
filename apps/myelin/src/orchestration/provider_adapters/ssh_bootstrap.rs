@@ -890,18 +890,18 @@ impl SshBootstrapLauncher for SshArtifactBootstrapLauncher {
         let bridge = BootstrapTelemetryBridge::new(spec, sink, producer);
         let actor = self
             .runtime
-            .spawn(ArtifactBootstrapActor::new(
+            .spawn(ArtifactBootstrapActor::new(ArtifactBootstrapConfig {
                 bridge,
                 endpoint,
-                self.ssh_identity.clone(),
-                Arc::clone(bytes),
+                ssh_identity: self.ssh_identity.clone(),
+                bundle: Arc::clone(bytes),
                 identity,
-                descriptor.executable_digest.clone(),
-                bundle_digest.clone(),
-                self.live_env.clone(),
+                executable_digest: descriptor.executable_digest.clone(),
+                bundle_digest: bundle_digest.clone(),
+                live_env: self.live_env.clone(),
                 sender,
-                self.engine.clone(),
-            ))
+                engine: self.engine.clone(),
+            }))
             .map_err(|e| format!("spawn artifact SSH bootstrap actor: {e}"))?;
         Ok(SshBootstrapHandle {
             actor,
@@ -960,19 +960,33 @@ struct ArtifactBootstrapActor {
     disable_attempt_spawn: bool,
 }
 
+struct ArtifactBootstrapConfig {
+    bridge: BootstrapTelemetryBridge,
+    endpoint: SshEndpoint,
+    ssh_identity: PathBuf,
+    bundle: Arc<[u8]>,
+    identity: DeploymentIdentity,
+    executable_digest: String,
+    bundle_digest: String,
+    live_env: BootstrapEnvSource,
+    sender: ExternalSender,
+    engine: EngineHandle,
+}
+
 impl ArtifactBootstrapActor {
-    fn new(
-        bridge: BootstrapTelemetryBridge,
-        endpoint: SshEndpoint,
-        ssh_identity: PathBuf,
-        bundle: Arc<[u8]>,
-        identity: DeploymentIdentity,
-        executable_digest: String,
-        bundle_digest: String,
-        live_env: BootstrapEnvSource,
-        sender: ExternalSender,
-        engine: EngineHandle,
-    ) -> Self {
+    fn new(config: ArtifactBootstrapConfig) -> Self {
+        let ArtifactBootstrapConfig {
+            bridge,
+            endpoint,
+            ssh_identity,
+            bundle,
+            identity,
+            executable_digest,
+            bundle_digest,
+            live_env,
+            sender,
+            engine,
+        } = config;
         Self {
             bridge,
             endpoint,
@@ -1089,12 +1103,14 @@ impl ArtifactBootstrapActor {
         let attempt = artifact_bootstrap_attempt_command(
             self.bridge.spec(),
             &self.live_env,
-            &self.endpoint,
-            &self.ssh_identity,
-            &self.identity,
-            &self.executable_digest,
-            &self.bundle_digest,
-            transfer,
+            ArtifactAttempt {
+                endpoint: &self.endpoint,
+                ssh_identity: &self.ssh_identity,
+                identity: &self.identity,
+                executable_digest: &self.executable_digest,
+                bundle_digest: &self.bundle_digest,
+                transfer,
+            },
         );
         let relay = self
             .reader_relay
@@ -1420,16 +1436,28 @@ impl ActorInterface for ArtifactBootstrapActor {
     }
 }
 
+struct ArtifactAttempt<'a> {
+    endpoint: &'a SshEndpoint,
+    ssh_identity: &'a Path,
+    identity: &'a DeploymentIdentity,
+    executable_digest: &'a str,
+    bundle_digest: &'a str,
+    transfer: bool,
+}
+
 fn artifact_bootstrap_attempt_command(
     spec: &NodeProvisionSpec,
     live_env: &BootstrapEnvSource,
-    endpoint: &SshEndpoint,
-    ssh_identity: &Path,
-    identity: &DeploymentIdentity,
-    executable_digest: &str,
-    bundle_digest: &str,
-    transfer: bool,
+    attempt: ArtifactAttempt<'_>,
 ) -> Result<Command, String> {
+    let ArtifactAttempt {
+        endpoint,
+        ssh_identity,
+        identity,
+        executable_digest,
+        bundle_digest,
+        transfer,
+    } = attempt;
     let remote_command = artifact_remote_command(
         spec,
         live_env,
@@ -2326,7 +2354,7 @@ fn read_bundle_descriptor(bundle: &Path) -> Result<DeploymentDescriptor, String>
 
 fn decode_bundle_descriptor(bytes: &[u8], source: &str) -> Result<DeploymentDescriptor, String> {
     let descriptor_bytes = read_tar_member_bytes(bytes, source, "deployment.json")?;
-    let descriptor = serde_json::from_slice::<DeploymentDescriptor>(&descriptor_bytes)
+    let descriptor = serde_json::from_slice::<DeploymentDescriptor>(descriptor_bytes)
         .map_err(|error| format!("decode deployment descriptor: {error}"))?;
     let identity = descriptor.deployment_identity();
     validate_deployment_generation(&identity)?;
@@ -2349,7 +2377,7 @@ fn decode_bundle_descriptor(bytes: &[u8], source: &str) -> Result<DeploymentDesc
         }
     }
     let payload = read_tar_member_bytes(bytes, source, "payload.tar")?;
-    let actual_artifact = sha256_digest(&payload);
+    let actual_artifact = sha256_digest(payload);
     if actual_artifact != artifact_hex {
         return Err(format!(
             "deployment bundle digest mismatch: descriptor declares sha256:{artifact_hex} but payload hashes to sha256:{actual_artifact}"
@@ -2360,7 +2388,7 @@ fn decode_bundle_descriptor(bytes: &[u8], source: &str) -> Result<DeploymentDesc
         .read_to_end(&mut decoded_payload)
         .map_err(|error| format!("decompress payload.tar: {error}"))?;
     let executable = read_tar_member_bytes(&decoded_payload, "payload.tar", "bin/myelin-worker")?;
-    let actual_executable = sha256_digest(&executable);
+    let actual_executable = sha256_digest(executable);
     if actual_executable != executable_hex {
         return Err(format!(
             "deployment executable digest mismatch: descriptor declares sha256:{executable_hex} but worker hashes to sha256:{actual_executable}"
@@ -2846,22 +2874,22 @@ rejected('verify')
             PluginSink::new(recording.clone()),
             None,
         );
-        let mut actor = ArtifactBootstrapActor::new(
+        let mut actor = ArtifactBootstrapActor::new(ArtifactBootstrapConfig {
             bridge,
-            SshEndpoint {
+            endpoint: SshEndpoint {
                 host: "scripted.invalid".to_owned(),
                 port: 22,
                 user: "root".to_owned(),
             },
-            PathBuf::new(),
-            Arc::<[u8]>::from([]),
-            identity(),
-            executable_digest(),
-            format!("sha256:{}", sha256_digest(&[])),
-            Arc::new(|| Ok(Vec::new())),
-            runtime.create_sender(),
-            engine.handle(),
-        );
+            ssh_identity: PathBuf::new(),
+            bundle: Arc::<[u8]>::from([]),
+            identity: identity(),
+            executable_digest: executable_digest(),
+            bundle_digest: format!("sha256:{}", sha256_digest(&[])),
+            live_env: Arc::new(|| Ok(Vec::new())),
+            sender: runtime.create_sender(),
+            engine: engine.handle(),
+        });
         actor.disable_attempt_spawn = true;
         let actor = runtime.spawn(actor).unwrap();
         crate::tests::fuzz_support::drive_steps(&backend, 8);

@@ -628,7 +628,7 @@ impl ClusterHarness {
             .case
             .processes
             .iter()
-            .map(|process| (&owned_case.case).execution_request_id(process))
+            .map(|process| owned_case.case.execution_request_id(process))
             .collect::<Vec<_>>();
         let errors = self.stop_owned_processes(&requests, self.operation_budget());
         if !errors.is_empty() {
@@ -788,10 +788,10 @@ impl ClusterHarness {
         let result = baseline.and_then(|()| {
             self.execute_case(&attempt, prepared.preconditions_verified, &cleanup_budget)
         });
-        if let Err(error) = &result {
-            if error.contains("fixture quarantine:") {
-                self.quarantine(error.clone());
-            }
+        if let Err(error) = &result
+            && error.contains("fixture quarantine:")
+        {
+            self.quarantine(error.clone());
         }
         self.execution_budget.cancel();
         self.execution_budget = parent;
@@ -912,7 +912,7 @@ impl ClusterHarness {
             timings.insert("source_preparation_ns", stage.elapsed().as_nanos());
             let stage = Instant::now();
             let errors = self.schedule_case(
-                &case,
+                case,
                 &programs,
                 &mut trackers,
                 &mut event_log,
@@ -965,7 +965,7 @@ impl ClusterHarness {
         if errors.is_empty() {
             let stage = Instant::now();
             if let Err(error) =
-                BehaviorOracle::verify_with_budget(&case, &observation, self.operation_budget())
+                BehaviorOracle::verify_with_budget(case, &observation, self.operation_budget())
             {
                 errors.push(error.to_string());
                 if !matches!(
@@ -1641,12 +1641,7 @@ impl ClusterHarness {
         budget.check("collect contextual event cursors")?;
         let cursors = trackers
             .iter()
-            .filter(|state| {
-                state.dispatched
-                    && !state.spawn_pending
-                    && !state.acked
-                    && !(state.terminal && state.gap.is_some())
-            })
+            .filter(|state| state.awaits_cursor())
             .map(|state| ContextualEventCursor {
                 request_id: state.request_id.clone(),
                 after_sequence: state.cursor,
@@ -1789,12 +1784,7 @@ impl ClusterHarness {
                 None => errors.push(format!("event batch reported unowned missing request {request}")),
             }
         }
-        for state in trackers.iter().filter(|state| {
-            state.dispatched
-                && !state.spawn_pending
-                && !state.acked
-                && !(state.terminal && state.gap.is_some())
-        }) {
+        for state in trackers.iter().filter(|state| state.awaits_cursor()) {
             if !answered.contains(state.request_id.as_str()) {
                 errors.push(format!(
                     "event batch omitted requested cursor {}",
@@ -2306,12 +2296,19 @@ impl ExecutionTracker {
         }
     }
 
+    fn awaits_cursor(&self) -> bool {
+        !(!self.dispatched
+            || self.spawn_pending
+            || self.acked
+            || (self.terminal && self.gap.is_some()))
+    }
+
     fn ack_ready(&self) -> bool {
-        self.terminal
-            && !self.acked
-            && self.gap.is_none()
+        (self.stop_requested || !self.stop_due)
             && !self.stop_pending
-            && !(self.stop_due && !self.stop_requested)
+            && self.gap.is_none()
+            && !self.acked
+            && self.terminal
     }
 
     fn control_completed(&mut self, done: ControlCompletion) -> Result<(), String> {
@@ -2537,15 +2534,15 @@ impl ExecutionTracker {
         // Once the cursor proves acceptance, a withheld POST response no
         // longer owns progress. Cancel only that transport child, preserving
         // both the execution collector and every sibling's budget.
-        if self.cursor != 0 {
-            if let Some(budget) = &self.spawn_budget {
-                budget.cancel();
-            }
+        if self.cursor != 0
+            && let Some(budget) = &self.spawn_budget
+        {
+            budget.cancel();
         }
-        if self.lifecycle.iter().any(|event| event == "stop_accepted") {
-            if let Some(budget) = &self.stop_budget {
-                budget.cancel();
-            }
+        if self.lifecycle.iter().any(|event| event == "stop_accepted")
+            && let Some(budget) = &self.stop_budget
+        {
+            budget.cancel();
         }
         if let Some(error) = &self.gap {
             Err(error.clone())
@@ -2754,14 +2751,13 @@ fn verify_cleanup_paths(paths: &[String], stdout: &str) -> Result<(), String> {
         {
             return Err(format!("cleanup did not prove path absence: {record}"));
         }
-        if let Some(quiescence) = record.get("quiescence").filter(|value| !value.is_null()) {
-            if quiescence.get("active").and_then(Value::as_bool) != Some(false)
-                || quiescence.get("revision").and_then(Value::as_u64).is_none()
-            {
-                return Err(format!(
-                    "cleanup stream lacks exact inactive revision: {record}"
-                ));
-            }
+        if let Some(quiescence) = record.get("quiescence").filter(|value| !value.is_null())
+            && (quiescence.get("active").and_then(Value::as_bool) != Some(false)
+                || quiescence.get("revision").and_then(Value::as_u64).is_none())
+        {
+            return Err(format!(
+                "cleanup stream lacks exact inactive revision: {record}"
+            ));
         }
     }
     let missing = expected
@@ -3341,7 +3337,7 @@ mod tests {
             swactor_process::child_wait(&mut orchestrator).unwrap();
             panic!("pin collector peer process");
         }
-        let harness = ClusterHarness {
+        ClusterHarness {
             workload_backend: WorkloadBackend::Native,
             config: super::super::ClusterHarnessConfig {
                 workspace: artifacts.to_owned(),
@@ -3400,8 +3396,7 @@ mod tests {
             quarantine_reason: Mutex::new(None),
             // No provider resources exist; Drop still kills and reaps the child.
             torn_down: true,
-        };
-        harness
+        }
     }
 
     #[test]
@@ -3479,7 +3474,7 @@ mod tests {
         let requests = case
             .processes
             .iter()
-            .map(|process| (process.id.clone(), (&case).execution_request_id(process)))
+            .map(|process| (process.id.clone(), case.execution_request_id(process)))
             .collect::<BTreeMap<_, _>>();
         let attempt = Arc::new(CaseAttempt::prepare(1, root.path(), case).unwrap());
         let parts = swactor::runtime::RuntimeParts::new(swactor::config::RuntimeConfig::default());

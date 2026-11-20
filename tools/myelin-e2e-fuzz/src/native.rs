@@ -516,9 +516,11 @@ pub async fn run_native_program(
                     &mut evidence,
                     plan[step].as_ref(),
                     &mut routes,
-                    budget,
-                    program.case.stream_frame_limit(),
-                    emit,
+                    actions::ExecuteLimits {
+                        budget,
+                        frame_limit: program.case.stream_frame_limit(),
+                        emit,
+                    },
                 )
                 .await
             })

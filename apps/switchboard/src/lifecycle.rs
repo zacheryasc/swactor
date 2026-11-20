@@ -52,8 +52,14 @@ impl Lifecycle {
         completion: ActorCompletion<Result<(), String>>,
     ) -> Self {
         Self {
-            clock, sender, effects, completion, timer: None, telemetry_timer: None,
-            observing: false, stopped: false,
+            clock,
+            sender,
+            effects,
+            completion,
+            timer: None,
+            telemetry_timer: None,
+            observing: false,
+            stopped: false,
         }
     }
 
@@ -66,7 +72,10 @@ impl Lifecycle {
     fn emit_telemetry(&mut self, ctx: &Ctx<'_>) {
         let _ = self.effects.send(Effect::Telemetry);
         self.telemetry_timer = Some(self.clock.send_after(
-            Duration::from_secs(1), self.sender.clone(), ctx.self_addr(), NodeIn::Telemetry,
+            Duration::from_secs(1),
+            self.sender.clone(),
+            ctx.self_addr(),
+            NodeIn::Telemetry,
         ));
     }
 
@@ -102,7 +111,7 @@ impl ActorInterface for Lifecycle {
         }
         match message {
             NodeIn::Changed if self.timer.is_none() => self.observe(),
-            NodeIn::Changed => {},
+            NodeIn::Changed => {}
             NodeIn::Retry => {
                 self.timer.take();
                 self.observe();
@@ -126,7 +135,10 @@ impl ActorInterface for Lifecycle {
                 // peer is absent. Healthy clusters own no periodic retry timer.
                 if absent {
                     self.timer = Some(self.clock.send_after(
-                        Duration::from_secs(1), self.sender.clone(), ctx.self_addr(), NodeIn::Retry,
+                        Duration::from_secs(1),
+                        self.sender.clone(),
+                        ctx.self_addr(),
+                        NodeIn::Retry,
                     ));
                 }
             }
@@ -142,6 +154,8 @@ impl ActorInterface for Lifecycle {
 
     fn on_stop(&mut self, _ctx: &Ctx<'_>) {
         self.cancel_timers();
-        let _ = self.completion.complete(Err("node lifecycle stopped".to_owned()));
+        let _ = self
+            .completion
+            .complete(Err("node lifecycle stopped".to_owned()));
     }
 }

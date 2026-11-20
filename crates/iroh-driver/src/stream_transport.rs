@@ -327,7 +327,7 @@ impl IrohStreamTransport {
                 // pending_sinks. Hand back quiescence, never revive its task.
                 drop(state);
                 drop(recv);
-                drop(pending.endpoint);
+                let _ = pending.endpoint;
                 pending.notifier.notify(StreamTransportEvent::Quiesced);
                 return;
             }
@@ -563,7 +563,7 @@ impl StreamTransport for IrohStreamTransport {
             return;
         }
         if let Some(pending) = pending {
-            drop(pending.endpoint);
+            let _ = pending.endpoint;
             pending.notifier.notify(StreamTransportEvent::Quiesced);
         }
         for control in controls {
@@ -646,7 +646,7 @@ async fn run_source(
         result = operation => result,
     };
     // Quiesced transfers ownership of the ring back to the arena allocator.
-    drop(source);
+    let _ = source;
     if let Err(reason) = result {
         notifier.notify(StreamTransportEvent::Fault(reason));
     }
@@ -745,7 +745,7 @@ async fn run_sink(
         result = operation => result,
     };
     drop(recv);
-    drop(sink);
+    let _ = sink;
     if let Err(reason) = result {
         notifier.notify(StreamTransportEvent::Fault(reason));
     }

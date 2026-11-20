@@ -32,7 +32,10 @@ const MAX_CASE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SHRINK_ATTEMPTS: usize = 128;
 
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct Failure {
+pub(crate) struct Failure(Box<FailureFields>);
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct FailureFields {
     pub(crate) crate_name: &'static str,
     pub(crate) language: String,
     pub(crate) platform: &'static str,
@@ -45,6 +48,20 @@ pub(crate) struct Failure {
     pub(crate) operation: Option<String>,
 }
 
+impl std::ops::Deref for Failure {
+    type Target = FailureFields;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Failure {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl Failure {
     pub(crate) fn product(
         crate_name: &'static str,
@@ -53,7 +70,7 @@ impl Failure {
         detail: &str,
         evidence: String,
     ) -> Self {
-        Self {
+        Self(Box::new(FailureFields {
             crate_name,
             language: "portable".to_owned(),
             platform,
@@ -63,7 +80,7 @@ impl Failure {
             operation_class: "core_operation".to_owned(),
             detail: format!("{detail}; evidence: {evidence}"),
             operation: None,
-        }
+        }))
     }
 
     pub(crate) fn harness(
@@ -72,7 +89,7 @@ impl Failure {
         invariant: &str,
         detail: String,
     ) -> Self {
-        Self {
+        Self(Box::new(FailureFields {
             crate_name,
             language: "portable".to_owned(),
             platform,
@@ -82,11 +99,11 @@ impl Failure {
             operation_class: "harness".to_owned(),
             detail,
             operation: None,
-        }
+        }))
     }
 
     pub(crate) fn invalid(detail: String) -> Self {
-        Self {
+        Self(Box::new(FailureFields {
             crate_name: "swactor",
             language: "portable".to_owned(),
             platform: "portable",
@@ -96,11 +113,11 @@ impl Failure {
             operation_class: "validation".to_owned(),
             detail,
             operation: None,
-        }
+        }))
     }
 
     pub(crate) fn panic(detail: String) -> Self {
-        Self {
+        Self(Box::new(FailureFields {
             crate_name: "swactor",
             language: "portable".to_owned(),
             platform: "portable",
@@ -110,7 +127,7 @@ impl Failure {
             operation_class: "core_operation".to_owned(),
             detail,
             operation: None,
-        }
+        }))
     }
 
     pub(crate) fn with_operation(mut self, operation: String) -> Self {
@@ -289,11 +306,11 @@ fn minimize(
             if candidate.validate().is_err() {
                 continue;
             }
-            if let Err(next) = execute(&candidate) {
-                if failure.same_signature(&next) {
-                    best = candidate;
-                    continue 'search;
-                }
+            if let Err(next) = execute(&candidate)
+                && failure.same_signature(&next)
+            {
+                best = candidate;
+                continue 'search;
             }
         }
         break;
@@ -591,16 +608,12 @@ fn canonical_observation(observation: &Observation) -> Vec<String> {
                 notes.sort();
                 format!("{}:drained:{notes:?}", step.id)
             }
-            Outcome::NameRemoved { address } | Outcome::NameFound { address } => format!(
-                "{}:name:{:?}",
-                step.id,
-                address.as_ref().map(|address| symbol(address))
-            ),
-            Outcome::ParentState { child } => format!(
-                "{}:parent:{:?}",
-                step.id,
-                child.as_ref().map(|child| symbol(child))
-            ),
+            Outcome::NameRemoved { address } | Outcome::NameFound { address } => {
+                format!("{}:name:{:?}", step.id, address.as_ref().map(symbol))
+            }
+            Outcome::ParentState { child } => {
+                format!("{}:parent:{:?}", step.id, child.as_ref().map(symbol))
+            }
             Outcome::AskNote { note } => format!(
                 "{}:asknote:{:?}",
                 step.id,

@@ -126,15 +126,35 @@ pub struct Transition {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
-    Join { seeds: Vec<Peer> },
-    Gossip { from: Peer, peers: Vec<Peer>, leaving: bool },
-    JoinResponse { members: Vec<Member> },
-    Connected { peer: Peer, generation: u64 },
-    Disconnected { peer: Peer, generation: u64 },
-    SendFailed { peer: Peer },
+    Join {
+        seeds: Vec<Peer>,
+    },
+    Gossip {
+        from: Peer,
+        peers: Vec<Peer>,
+        leaving: bool,
+    },
+    JoinResponse {
+        members: Vec<Member>,
+    },
+    Connected {
+        peer: Peer,
+        generation: u64,
+    },
+    Disconnected {
+        peer: Peer,
+        generation: u64,
+    },
+    SendFailed {
+        peer: Peer,
+    },
     Leave,
-    JoinRequest { from: Peer },
-    Step { count: u8 },
+    JoinRequest {
+        from: Peer,
+    },
+    Step {
+        count: u8,
+    },
     Observe,
 }
 
@@ -297,7 +317,13 @@ impl Model {
                 if self.leaving || *peer >= PEERS as Peer {
                     return Err("connected outside the live admission fixture".into());
                 }
-                if self.observe(*peer, State::Alive, *generation, "transport_connected", &mut effects) {
+                if self.observe(
+                    *peer,
+                    State::Alive,
+                    *generation,
+                    "transport_connected",
+                    &mut effects,
+                ) {
                     self.local = true;
                     self.pending.remove(peer);
                     self.connected.insert(*peer);
@@ -308,7 +334,13 @@ impl Model {
                 if *peer >= PEERS as Peer {
                     return Err("disconnect outside the live admission fixture".into());
                 }
-                if self.observe(*peer, State::Dead, *generation, "transport_closed", &mut effects) {
+                if self.observe(
+                    *peer,
+                    State::Dead,
+                    *generation,
+                    "transport_closed",
+                    &mut effects,
+                ) {
                     self.pending.remove(peer);
                     self.connected.remove(peer);
                     self.gossip(&mut effects);
@@ -370,10 +402,7 @@ impl Case {
                     "distribution.admission",
                     format!(
                         "instruction {instruction} {op:?}: expected wire {:?} transitions {:?}; observed wire {:?} transitions {:?}",
-                        expected.wire,
-                        expected.transitions,
-                        actual.wire,
-                        actual.transitions
+                        expected.wire, expected.transitions, actual.wire, actual.transitions
                     ),
                 ));
             }
@@ -400,7 +429,10 @@ impl Case {
         let mut model = Model::new();
         for (index, op) in self.ops.iter().enumerate() {
             let expected = model.apply(op).map_err(|error| {
-                Failure::new("admission.invalid_case", format!("instruction {index}: {error}"))
+                Failure::new(
+                    "admission.invalid_case",
+                    format!("instruction {index}: {error}"),
+                )
             })?;
             let actual = &observation.effects[index];
             if actual.instruction != index
@@ -411,10 +443,7 @@ impl Case {
                     "distribution.admission",
                     format!(
                         "instruction {index} {op:?}: expected wire {:?} transitions {:?}; recorded wire {:?} transitions {:?}",
-                        expected.wire,
-                        expected.transitions,
-                        actual.wire,
-                        actual.transitions
+                        expected.wire, expected.transitions, actual.wire, actual.transitions
                     ),
                 ));
             }
@@ -492,7 +521,14 @@ fn validate_op(op: &Op) -> Result<(), String> {
                 check_member(value)?;
             }
         }
-        Op::Connected { peer: p, generation } | Op::Disconnected { peer: p, generation } => {
+        Op::Connected {
+            peer: p,
+            generation,
+        }
+        | Op::Disconnected {
+            peer: p,
+            generation,
+        } => {
             check_peer(*p)?;
             if !(1..=64).contains(generation) {
                 return Err("connection generation outside bound".into());
@@ -696,19 +732,21 @@ impl Sut {
                     })
                     .collect(),
             }))?,
-            Op::Connected { peer: p, generation } => {
-                self.send(SwimIn::TransportConnected {
-                    peer: peer(*p),
-                    local: local_peer(),
-                    generation: *generation,
-                })?
-            }
-            Op::Disconnected { peer: p, generation } => {
-                self.send(SwimIn::TransportDisconnected {
-                    peer: peer_id(*p),
-                    generation: *generation,
-                })?
-            }
+            Op::Connected {
+                peer: p,
+                generation,
+            } => self.send(SwimIn::TransportConnected {
+                peer: peer(*p),
+                local: local_peer(),
+                generation: *generation,
+            })?,
+            Op::Disconnected {
+                peer: p,
+                generation,
+            } => self.send(SwimIn::TransportDisconnected {
+                peer: peer_id(*p),
+                generation: *generation,
+            })?,
             Op::SendFailed { peer: p } => self.send(SwimIn::SendFailed { to: peer_id(*p) })?,
             Op::Leave => self.send(SwimIn::Leave)?,
             Op::JoinRequest { from } => self.send(SwimIn::JoinRequest(JoinRequest {
@@ -758,12 +796,13 @@ impl Random {
 }
 
 fn seeds(seed: u64) -> Vec<Case> {
-    let mut cases = Vec::new();
     // Discovery emits one join request and never an admission transition.
-    cases.push(Case {
+    let mut cases = vec![Case {
         ops: vec![
             Op::JoinRequest { from: 1 },
-            Op::Join { seeds: vec![0, 0, 1] },
+            Op::Join {
+                seeds: vec![0, 0, 1],
+            },
             Op::Join { seeds: vec![0] },
             Op::SendFailed { peer: 0 },
             Op::Join { seeds: vec![0] },
@@ -783,7 +822,7 @@ fn seeds(seed: u64) -> Vec<Case> {
             },
             Op::Observe,
         ],
-    });
+    }];
     // A pending admission suppresses duplicate rosters until a send failure.
     cases.push(Case {
         ops: vec![
@@ -941,7 +980,11 @@ fn generated(seed: u64, random: &mut Random) -> Case {
             2 => Op::JoinResponse {
                 members: vec![Member {
                     peer,
-                    state: if random.next() & 3 == 0 { State::Dead } else { State::Alive },
+                    state: if random.next() & 3 == 0 {
+                        State::Dead
+                    } else {
+                        State::Alive
+                    },
                     incarnation: 1 + random.next() % 8,
                 }],
             },

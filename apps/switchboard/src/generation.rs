@@ -12,11 +12,16 @@ use anyhow::{Context, Result};
 pub fn advance(state: &Path) -> Result<u64> {
     let path = state.join("telemetry-generation");
     let previous = match fs::read_to_string(&path) {
-        Ok(value) => value.trim().parse::<u64>().context("invalid telemetry generation")?,
+        Ok(value) => value
+            .trim()
+            .parse::<u64>()
+            .context("invalid telemetry generation")?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(error) => return Err(error).context("read telemetry generation"),
     };
-    let generation = previous.checked_add(1).context("telemetry generation exhausted")?;
+    let generation = previous
+        .checked_add(1)
+        .context("telemetry generation exhausted")?;
     let pending = state.join("telemetry-generation.next");
     let mut file = File::create(&pending).context("create telemetry generation")?;
     writeln!(file, "{generation}").context("write telemetry generation")?;
@@ -24,6 +29,8 @@ pub fn advance(state: &Path) -> Result<u64> {
     drop(file);
     fs::rename(pending, path).context("commit telemetry generation")?;
     #[cfg(unix)]
-    File::open(state)?.sync_all().context("sync telemetry directory")?;
+    File::open(state)?
+        .sync_all()
+        .context("sync telemetry directory")?;
     Ok(generation)
 }

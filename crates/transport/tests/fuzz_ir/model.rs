@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::Failure;
 
 use super::case::{
-    remote_address, Case, DuplicateKind, FixtureType, Language, MessageId, Observation, Outcome,
-    SendFailure, SignatureSource, Target, Value, WireSummary,
+    Case, DuplicateKind, FixtureType, Language, MessageId, Observation, Outcome, SendFailure,
+    SignatureSource, Target, Value, WireSummary, remote_address,
 };
 
 pub(crate) const REQUIRED_INVARIANTS: &[&str] = &[
@@ -57,6 +57,7 @@ struct RegistryModel {
     decoders: BTreeMap<String, FixtureType>,
 }
 
+#[derive(Default)]
 struct RoutingModel {
     transports: BTreeSet<u8>,
     receivers: BTreeSet<u8>,
@@ -68,25 +69,20 @@ struct RoutingModel {
     local_bypass_transport: Option<u8>,
 }
 
-impl Default for RoutingModel {
-    fn default() -> Self {
-        Self {
-            transports: BTreeSet::new(),
-            receivers: BTreeSet::new(),
-            routes: BTreeMap::new(),
-            local_actors: BTreeSet::new(),
-            local_pending: BTreeMap::new(),
-            local_processed: BTreeMap::new(),
-            queues: BTreeMap::new(),
-            local_bypass_transport: None,
-        }
-    }
-}
-
 #[derive(Default)]
 struct CryptoModel {
     node_ids: BTreeMap<u8, [u8; 32]>,
     signed: BTreeSet<(u8, MessageId)>,
+}
+
+struct ReplayState<'a> {
+    registry: &'a mut RegistryModel,
+    routing: &'a mut RoutingModel,
+    crypto: &'a mut CryptoModel,
+    composed: &'a mut bool,
+    pending_registration_atomic: &'a mut bool,
+    pending_error_isolation: &'a mut bool,
+    coverage: &'a mut Coverage,
 }
 
 pub(crate) fn replay(case: &Case, observation: &Observation) -> Result<Coverage, Failure> {
@@ -105,6 +101,16 @@ pub(crate) fn replay(case: &Case, observation: &Observation) -> Result<Coverage,
     let mut pending_error_isolation = false;
     let mut composed = false;
 
+    let mut state = ReplayState {
+        registry: &mut registry,
+        routing: &mut routing,
+        crypto: &mut crypto,
+        composed: &mut composed,
+        pending_registration_atomic: &mut pending_registration_atomic,
+        pending_error_isolation: &mut pending_error_isolation,
+        coverage: &mut coverage,
+    };
+
     for (instruction, step) in case.instructions.iter().zip(&observation.steps) {
         if instruction.id != step.id {
             return Err(harness_failure(format!(
@@ -117,13 +123,7 @@ pub(crate) fn replay(case: &Case, observation: &Observation) -> Result<Coverage,
             instruction,
             &step.outcome,
             observation,
-            &mut registry,
-            &mut routing,
-            &mut crypto,
-            &mut composed,
-            &mut pending_registration_atomic,
-            &mut pending_error_isolation,
-            &mut coverage,
+            &mut state,
         )
         .map_err(|failure| failure.with_operation(format!("instruction {}", instruction.id)))?;
     }
@@ -141,14 +141,15 @@ fn check_step(
     instruction: &super::case::Instruction,
     actual: &Outcome,
     observation: &Observation,
-    registry: &mut RegistryModel,
-    routing: &mut RoutingModel,
-    crypto: &mut CryptoModel,
-    composed: &mut bool,
-    pending_registration_atomic: &mut bool,
-    pending_error_isolation: &mut bool,
-    coverage: &mut Coverage,
+    state: &mut ReplayState<'_>,
 ) -> Result<(), Failure> {
+    let registry = &mut *state.registry;
+    let routing = &mut *state.routing;
+    let crypto = &mut *state.crypto;
+    let composed = &mut *state.composed;
+    let pending_registration_atomic = &mut *state.pending_registration_atomic;
+    let pending_error_isolation = &mut *state.pending_error_isolation;
+    let coverage = &mut *state.coverage;
     use super::case::Op::*;
 
     match &instruction.op {
@@ -525,23 +526,23 @@ fn check_step(
             let expected_known = (*key == 0).then_some(RFC8032_NODE_ID);
             match actual {
                 Outcome::KeyDerived { node_id } => {
-                    if let Some(expected) = expected_known {
-                        if node_id != &expected {
-                            return Err(mismatch(
-                                "transport.signature-binding",
-                                "RFC 8032 known-answer identity did not match",
-                                format!("expected {expected:?}, observed {node_id:?}"),
-                            ));
-                        }
+                    if let Some(expected) = expected_known
+                        && node_id != &expected
+                    {
+                        return Err(mismatch(
+                            "transport.signature-binding",
+                            "RFC 8032 known-answer identity did not match",
+                            format!("expected {expected:?}, observed {node_id:?}"),
+                        ));
                     }
-                    if let Some(previous) = crypto.node_ids.get(key) {
-                        if previous != node_id {
-                            return Err(mismatch(
-                                "transport.signature-binding",
-                                "deriving the same fixture seed produced a different identity",
-                                format!("key={key} previous={previous:?} observed={node_id:?}"),
-                            ));
-                        }
+                    if let Some(previous) = crypto.node_ids.get(key)
+                        && previous != node_id
+                    {
+                        return Err(mismatch(
+                            "transport.signature-binding",
+                            "deriving the same fixture seed produced a different identity",
+                            format!("key={key} previous={previous:?} observed={node_id:?}"),
+                        ));
                     }
                     crypto.node_ids.insert(*key, *node_id);
                 }

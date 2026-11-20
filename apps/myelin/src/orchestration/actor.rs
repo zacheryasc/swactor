@@ -17,7 +17,6 @@ use crate::node_actor::NodeAgentMsg;
 use crate::orchestration::manual_control::{ManualActorControl, ManualControlMsg};
 use crate::run_fsm as core;
 
-use swactor_transport::JsonCodec;
 #[derive(Clone)]
 pub(crate) struct ContextualArtifactCleanup {
     directory: ActorAddress,
@@ -484,9 +483,16 @@ impl OrchestratorActor {
             if let Some(retained) = self.contextual_executions.get(&live.request_id) {
                 if retained.logical_node_id != logical_node_id
                     || retained.terminal
-                    || retained.process.as_ref().is_some_and(|process| process != &live.process)
-                    || retained.identity.is_some_and(|identity| identity != live.identity)
-                    || retained.last_delivery.is_some_and(|(owner, _)| owner != delivery_owner)
+                    || retained
+                        .process
+                        .as_ref()
+                        .is_some_and(|process| process != &live.process)
+                    || retained
+                        .identity
+                        .is_some_and(|identity| identity != live.identity)
+                    || retained
+                        .last_delivery
+                        .is_some_and(|(owner, _)| owner != delivery_owner)
                 {
                     return Err(format!(
                         "live contextual identity conflicts with retained request {:?}",
@@ -1499,10 +1505,10 @@ impl From<&core::LifecycleEvent> for LifecycleEventWire {
 
 pub(crate) fn register_codecs(registry: &mut CodecRegistry) {
     registry
-        .register::<OrchestratorMsg, _>(JsonCodec::<OrchestratorMsg>::default())
+        .register_json::<OrchestratorMsg>()
         .expect("unique codec registration");
     registry
-        .register::<OrchestratorReport, _>(JsonCodec::<OrchestratorReport>::default())
+        .register_json::<OrchestratorReport>()
         .expect("unique codec registration");
 }
 
@@ -1625,7 +1631,11 @@ mod event_observation_tests {
         );
         let mut replaced = live.clone();
         replaced.identity.generation += 1;
-        assert!(actor.recover_live_executions(3, &[replaced], owner).is_err());
+        assert!(
+            actor
+                .recover_live_executions(3, &[replaced], owner)
+                .is_err()
+        );
         assert!(
             actor
                 .recover_live_executions(4, std::slice::from_ref(&live), owner)

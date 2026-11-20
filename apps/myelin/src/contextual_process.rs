@@ -1307,18 +1307,16 @@ impl ContextualProcessController {
             || ContextualProcessOutputConfig::disabled(relay),
             |producer| ContextualProcessOutputConfig::telemetry_mirror(relay, producer.clone()),
         );
-        let output = output.with_lifecycle_observer(
-            Arc::new(move |output| {
-                let _ = sender.send_to(
-                    owner,
-                    ContextualProcessControllerIn::Observed {
-                        request_id: observed_request.clone(),
-                        operation,
-                        output,
-                    },
-                );
-            }),
-        );
+        let output = output.with_lifecycle_observer(Arc::new(move |output| {
+            let _ = sender.send_to(
+                owner,
+                ContextualProcessControllerIn::Observed {
+                    request_id: observed_request.clone(),
+                    operation,
+                    output,
+                },
+            );
+        }));
         match self.spawner.spawn(ctx, &self.sender, spec, output) {
             Ok(spawned) => {
                 self.process_by_request

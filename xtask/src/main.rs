@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use swactor::config::RuntimeConfig;
 use swactor::runtime::RuntimeParts;
 use swactor_engine::{Engine, TokioBackend, TokioConfig};
-use xtask::{check_telemetry_isolation, demo, print_usage, run_lint, run_tests};
+use xtask::{check_telemetry_isolation, demo, print_usage, run_ci, run_lint, run_tests};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -17,7 +17,15 @@ fn main() -> ExitCode {
             }
         }
         Some("lint") if args.next().is_none() => run_lint(),
-        Some("test") if args.next().is_none() => run_tests(),
+        Some("test") => match (args.next(), args.next()) {
+            (None, None) => run_tests(false),
+            (Some(flag), None) if flag == "--heavy" => run_tests(true),
+            _ => {
+                eprintln!("usage: cargo xtask test [--heavy]");
+                ExitCode::from(2)
+            }
+        },
+        Some("ci") => run_ci(&args.collect::<Vec<_>>()),
         Some("demo") => {
             let parts = RuntimeParts::new(RuntimeConfig::default());
             let runtime = parts.runtime().clone();

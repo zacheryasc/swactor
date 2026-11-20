@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::Failure;
 use super::support;
 use super::world::{self, PrincipalSpec, World};
-use super::Failure;
 
 const MAX_STEPS: usize = 24;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -40,17 +40,48 @@ pub struct Step {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
-    Message { from: u8, to: u8, token: u16 },
-    TaggedGossip { from: u8, to: u8, token: u16 },
-    Withhold { from: u8, to: u8, token: u16 },
-    DialFailed { node: u8, peer: u8 },
-    InstallBridge { node: u8 },
-    ExpectDelivery { to: u8, token: u16 },
-    ExpectNoDelivery { to: u8 },
+    Message {
+        from: u8,
+        to: u8,
+        token: u16,
+    },
+    TaggedGossip {
+        from: u8,
+        to: u8,
+        token: u16,
+    },
+    Withhold {
+        from: u8,
+        to: u8,
+        token: u16,
+    },
+    DialFailed {
+        node: u8,
+        peer: u8,
+    },
+    InstallBridge {
+        node: u8,
+    },
+    ExpectDelivery {
+        to: u8,
+        token: u16,
+    },
+    ExpectNoDelivery {
+        to: u8,
+    },
     ExpectNoExtraDeliveries,
-    ExpectActorOnly { node: u8 },
-    RouteOfferCarrier { owner: u8, other: u8, actor: u8, generation: u16 },
-    Shutdown { node: u8 },
+    ExpectActorOnly {
+        node: u8,
+    },
+    RouteOfferCarrier {
+        owner: u8,
+        other: u8,
+        actor: u8,
+        generation: u16,
+    },
+    Shutdown {
+        node: u8,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,7 +125,10 @@ impl Case {
             }
             let principal = |index: u8| -> Result<(), String> {
                 if index as usize >= self.principals.len() {
-                    return Err(format!("step {} references missing principal {index}", step.id));
+                    return Err(format!(
+                        "step {} references missing principal {index}",
+                        step.id
+                    ));
                 }
                 if stopped.contains(&index) {
                     return Err(format!("step {} uses stopped principal {index}", step.id));
@@ -177,7 +211,8 @@ impl Case {
         for step in self.steps.iter().filter(|step| reached(step.id)) {
             match &step.op {
                 Op::Message { from, to, token } | Op::TaggedGossip { from, to, token } => {
-                    if exhausted.contains(from) && installed.contains(from)
+                    if exhausted.contains(from)
+                        && installed.contains(from)
                         && allows(&self.principals[*from as usize], *to as usize)
                         && allows(&self.principals[*to as usize], *from as usize)
                     {
@@ -413,7 +448,11 @@ impl Case {
                     })?;
                     if observed.succeeded != expected {
                         return Err(Failure::model(
-                            if expected { "driver.failed-admission" } else { "driver.peer-auth" },
+                            if expected {
+                                "driver.failed-admission"
+                            } else {
+                                "driver.peer-auth"
+                            },
                             "delivery-outcome",
                             format!(
                                 "step {}: delivery of {token} expected={expected} observed={}",
@@ -452,7 +491,9 @@ impl Case {
                     generation,
                 } => {
                     let checks = verify_route_offer_carrier(*owner, *other, *actor, *generation);
-                    if observation.carrier_checks.get(carrier_index..carrier_index + 2)
+                    if observation
+                        .carrier_checks
+                        .get(carrier_index..carrier_index + 2)
                         != Some(checks.as_slice())
                     {
                         return Err(Failure::model(
@@ -484,7 +525,7 @@ impl Case {
                 }
             }
         }
-        for (to, token) in &observation.deliveries {
+        if let Some((to, token)) = observation.deliveries.first() {
             if withheld_tokens.contains(&(*to, *token)) {
                 return Err(Failure::model(
                     "driver.fresh-after-exhaustion",
@@ -570,11 +611,10 @@ fn verify_route_offer_carrier(owner: u8, other: u8, actor: u8, generation: u16) 
         swactor::actor::ActorAddress([actor; 32]),
         u64::from(generation),
     );
-    let offer: Box<dyn Any + Send> =
-        Box::new(DirectoryIn::RouteOffer(DirectoryRouteOffer {
-            claim: claim.clone(),
-            attempt: u64::from(generation),
-        }));
+    let offer: Box<dyn Any + Send> = Box::new(DirectoryIn::RouteOffer(DirectoryRouteOffer {
+        claim: claim.clone(),
+        attempt: u64::from(generation),
+    }));
     let ack: Box<dyn Any + Send> = Box::new(DirectoryIn::RouteAck(DirectoryRouteAck {
         from: owner_keypair.node_id(),
         actor: claim.actor_addr,
@@ -582,13 +622,11 @@ fn verify_route_offer_carrier(owner: u8, other: u8, actor: u8, generation: u16) 
         attempt: u64::from(generation),
     }));
     [
-        crate::iroh_driver::fuzz_seam::directory_sender_verified(
-            &offer,
-            owner_keypair.node_id(),
-        ) && crate::iroh_driver::fuzz_seam::directory_sender_verified(
-            &ack,
-            owner_keypair.node_id(),
-        ),
+        crate::iroh_driver::fuzz_seam::directory_sender_verified(&offer, owner_keypair.node_id())
+            && crate::iroh_driver::fuzz_seam::directory_sender_verified(
+                &ack,
+                owner_keypair.node_id(),
+            ),
         crate::iroh_driver::fuzz_seam::directory_sender_verified(&offer, other_id)
             || crate::iroh_driver::fuzz_seam::directory_sender_verified(&ack, other_id),
     ]
@@ -808,10 +846,9 @@ mod tests {
     #[test]
     fn corrupted_carrier_identity_history_is_rejected_and_minimized() {
         crate::fuzz_ir::support::install_factory(|| {
-            let parts = swactor::runtime::RuntimeParts::new(
-                swactor::runtime::RuntimeConfig::default(),
-            )
-            .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
+            let parts =
+                swactor::runtime::RuntimeParts::new(swactor::runtime::RuntimeConfig::default())
+                    .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
             let runtime = parts.runtime().clone();
             let engine = swactor_engine::Engine::new(
                 parts,
@@ -834,7 +871,8 @@ mod tests {
         };
         let failure = corrupt(&case).expect_err("wrong carrier accepted");
         assert_eq!(failure.invariant, "driver.carrier-binding");
-        let saved = crate::fuzz_ir::SavedCase::new(4, crate::fuzz_ir::Program::Carrier(case.clone()));
+        let saved =
+            crate::fuzz_ir::SavedCase::new(4, crate::fuzz_ir::Program::Carrier(case.clone()));
         let reduced = crate::fuzz_ir::minimize(&saved, &failure, |candidate| {
             let crate::fuzz_ir::Program::Carrier(case) = &candidate.program else {
                 panic!("shrink changed language")

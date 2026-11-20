@@ -193,9 +193,7 @@ impl Case {
                                 return Err(Failure::model(
                                     "driver.advertisement",
                                     "full-mask-preserves",
-                                    format!(
-                                        "op {index}: full mask changed endpoint: {observed:?}"
-                                    ),
+                                    format!("op {index}: full mask changed endpoint: {observed:?}"),
                                 ));
                             }
                         }
@@ -211,7 +209,7 @@ impl Case {
                                     ));
                                 }
                             } else if observed.rejection.is_some()
-                                || observed.direct_addrs.len() != 0
+                                || !observed.direct_addrs.is_empty()
                                 || observed.relay_urls != expected_relays
                             {
                                 return Err(Failure::model(
@@ -235,7 +233,9 @@ impl Case {
                                 return Err(Failure::model(
                                     "driver.advertisement",
                                     "mask-parse",
-                                    format!("op {index}: {text:?} parsed unexpectedly: {observed:?}"),
+                                    format!(
+                                        "op {index}: {text:?} parsed unexpectedly: {observed:?}"
+                                    ),
                                 ));
                             }
                         }
@@ -326,9 +326,7 @@ fn mask_name(mask: MaskSpec) -> &'static str {
 }
 
 fn endpoint(key: u8, relays: u8, direct: u8) -> iroh::EndpointAddr {
-    let mut endpoint = iroh::EndpointAddr::new(
-        iroh::SecretKey::from_bytes(&[key; 32]).public(),
-    );
+    let mut endpoint = iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[key; 32]).public());
     for index in 0..relays.min(MAX_RELAYS as u8) {
         let url = format!("http://relay-{}-{index}.example.com", key % 7)
             .parse::<iroh::RelayUrl>()
@@ -458,10 +456,9 @@ mod tests {
     #[test]
     fn corrupted_relay_mask_history_is_rejected_and_minimized() {
         crate::fuzz_ir::support::install_factory(|| {
-            let parts = swactor::runtime::RuntimeParts::new(
-                swactor::runtime::RuntimeConfig::default(),
-            )
-            .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
+            let parts =
+                swactor::runtime::RuntimeParts::new(swactor::runtime::RuntimeConfig::default())
+                    .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
             let runtime = parts.runtime().clone();
             let engine = swactor_engine::Engine::new(
                 parts,
@@ -508,7 +505,8 @@ mod tests {
             case.check(&observation)
         };
         let failure = corrupt(&case).expect_err("dropping observed direct addresses passes");
-        let saved = crate::fuzz_ir::SavedCase::new(1, crate::fuzz_ir::Program::Advertisement(case.clone()));
+        let saved =
+            crate::fuzz_ir::SavedCase::new(1, crate::fuzz_ir::Program::Advertisement(case.clone()));
         let reduced = crate::fuzz_ir::minimize(&saved, &failure, |candidate| {
             let crate::fuzz_ir::Program::Advertisement(case) = &candidate.program else {
                 panic!("shrink changed language")

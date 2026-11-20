@@ -149,10 +149,10 @@ fn wait_until(condition: impl Fn() -> bool, timeout: Duration) -> bool {
     }
 }
 
-fn join_handle<T: Send + 'static>(handle: BlockingWorkHandle<T>, timeout: Duration) -> JoinOutcome
-where
-    T: Into<u32>,
-{
+fn join_handle<T: Send + 'static + Into<u32>>(
+    handle: BlockingWorkHandle<T>,
+    timeout: Duration,
+) -> JoinOutcome {
     if !wait_until(|| handle.is_finished(), timeout) {
         return JoinOutcome::Unfinished;
     }
@@ -162,10 +162,10 @@ where
     }
 }
 
-fn join_thread<T: Send + 'static>(thread: OwnedIoThread<T>, timeout: Duration) -> JoinOutcome
-where
-    T: Into<u32>,
-{
+fn join_thread<T: Send + 'static + Into<u32>>(
+    thread: OwnedIoThread<T>,
+    timeout: Duration,
+) -> JoinOutcome {
     if !wait_until(|| thread.is_finished(), timeout) {
         return JoinOutcome::Unfinished;
     }
@@ -200,6 +200,8 @@ impl ExecutionBackend for DiscardingBackend {
 
 // ─── Stepped executor ───────────────────────────────────────────────────────
 
+type ActorCounters = (Arc<AtomicU64>, Arc<AtomicBool>, Arc<AtomicU64>);
+
 struct SteppedExecutor {
     engine: Option<Engine>,
     backend: Option<SteppingBackend>,
@@ -212,7 +214,7 @@ struct SteppedExecutor {
     dropped: bool,
     counters: BTreeMap<u8, Arc<AtomicU64>>,
     gates: BTreeMap<u8, Arc<Gate>>,
-    actors: BTreeMap<u8, (Arc<AtomicU64>, Arc<AtomicBool>, Arc<AtomicU64>)>,
+    actors: BTreeMap<u8, ActorCounters>,
     actor_addresses: BTreeMap<u8, swactor::actor::ActorAddress>,
     timers: BTreeMap<u8, ActorTimer>,
     steps: Vec<ObservedStep>,
@@ -688,19 +690,13 @@ impl OwnershipExecutor {
                 ok: self.handle.require(Capabilities::ALL).is_ok(),
             },
             Op::CompletionComplete { completion, value } => {
-                let completion = self
-                    .completions
-                    .entry(*completion)
-                    .or_insert_with(ActorCompletion::new);
+                let completion = self.completions.entry(*completion).or_default();
                 Outcome::CompletionComplete {
                     accepted: completion.complete(*value).is_ok(),
                 }
             }
             Op::CompletionWaitDeadline { completion, millis } => {
-                let completion = self
-                    .completions
-                    .entry(*completion)
-                    .or_insert_with(ActorCompletion::new);
+                let completion = self.completions.entry(*completion).or_default();
                 Outcome::CompletionDeadline {
                     value: completion.wait_deadline(Duration::from_millis(*millis)),
                 }

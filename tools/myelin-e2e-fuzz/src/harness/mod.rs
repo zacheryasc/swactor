@@ -170,17 +170,31 @@ pub struct ClusterHarness {
     torn_down: bool,
 }
 
+struct OrchestratorSpawn<'a> {
+    binary: &'a Path,
+    dashboard_port: u16,
+    state_dir: &'a Path,
+    image: &'a str,
+    container_prefix: &'a str,
+    reset_state: bool,
+}
+
+type NodeLaunchSpec = (u64, Vec<(String, String)>, Vec<String>);
+
 fn spawn_orchestrator(
     config: &ClusterHarnessConfig,
-    binary: &Path,
-    dashboard_port: u16,
-    state_dir: &Path,
-    image: &str,
-    container_prefix: &str,
+    spawn: OrchestratorSpawn<'_>,
     budget: &Budget,
     blocking_work: &BlockingWorkSender,
-    reset_state: bool,
 ) -> Result<SpawnedOrchestrator, String> {
+    let OrchestratorSpawn {
+        binary,
+        dashboard_port,
+        state_dir,
+        image,
+        container_prefix,
+        reset_state,
+    } = spawn;
     budget.check("spawn retained orchestrator process")?;
     if !binary.is_file() {
         return Err(format!(
@@ -485,14 +499,16 @@ impl ClusterHarness {
         };
         let (orchestrator, orchestrator_pidfd, stdout, stderr) = spawn_orchestrator(
             &config,
-            &binaries.orchestrator,
-            port,
-            &state_dir,
-            &image,
-            &container_prefix,
+            OrchestratorSpawn {
+                binary: &binaries.orchestrator,
+                dashboard_port: port,
+                state_dir: &state_dir,
+                image: &image,
+                container_prefix: &container_prefix,
+                reset_state: config.reset_state,
+            },
             &fixture_cleanup_budget,
             &capabilities.blocking,
-            config.reset_state,
         )?;
         let retain_on_start_error =
             !matches!(config.provider, HarnessProvider::LocalMock) && !config.reset_state;
@@ -538,19 +554,19 @@ impl ClusterHarness {
             quarantine_reason: Mutex::new(None),
             torn_down: retain_on_start_error,
         };
-        if !harness.config.reset_state {
-            if let HarnessProvider::VastAiReal { admission, .. } = &harness.config.provider {
-                let binding = provisioning::PaidFixtureAdmission::open(admission)
-                    .and_then(|ownership| ownership.bind_orchestrator(harness.orchestrator.id()));
-                if let Err(error) = binding {
-                    let _ = swactor_process::child_kill(&mut harness.orchestrator);
-                    let _ = wait_for_child(
-                        &mut harness.orchestrator,
-                        &harness.fixture_cleanup_budget,
-                        "reap unbound retained orchestrator",
-                    );
-                    return Err(error);
-                }
+        if !harness.config.reset_state
+            && let HarnessProvider::VastAiReal { admission, .. } = &harness.config.provider
+        {
+            let binding = provisioning::PaidFixtureAdmission::open(admission)
+                .and_then(|ownership| ownership.bind_orchestrator(harness.orchestrator.id()));
+            if let Err(error) = binding {
+                let _ = swactor_process::child_kill(&mut harness.orchestrator);
+                let _ = wait_for_child(
+                    &mut harness.orchestrator,
+                    &harness.fixture_cleanup_budget,
+                    "reap unbound retained orchestrator",
+                );
+                return Err(error);
             }
         }
         harness.wait_for_dashboard()?;
@@ -1090,9 +1106,7 @@ impl ClusterHarness {
 
     /// Per-node agent launch facts (node id, environment, argv) from the
     /// retained cluster snapshot, used to relaunch agents in place.
-    fn retained_node_specs(
-        &self,
-    ) -> Result<Vec<(u64, Vec<(String, String)>, Vec<String>)>, String> {
+    fn retained_node_specs(&self) -> Result<Vec<NodeLaunchSpec>, String> {
         let snapshot = serde_json::from_slice::<serde_json::Value>(
             &fs::read(self.state_dir.join("cluster.json"))
                 .map_err(|error| format!("read cluster snapshot: {error}"))?,
@@ -1468,14 +1482,16 @@ impl ClusterHarness {
         let blocking_work = self.blocking_work()?.clone();
         let (orchestrator, orchestrator_pidfd, stdout, stderr) = spawn_orchestrator(
             &self.config,
-            &self.binaries.orchestrator,
-            self.dashboard_port,
-            &self.state_dir,
-            &self.image,
-            &self.container_prefix,
+            OrchestratorSpawn {
+                binary: &self.binaries.orchestrator,
+                dashboard_port: self.dashboard_port,
+                state_dir: &self.state_dir,
+                image: &self.image,
+                container_prefix: &self.container_prefix,
+                reset_state: false,
+            },
             &self.fixture_cleanup_budget,
             &blocking_work,
-            false,
         )?;
         self.orchestrator = orchestrator;
         self.orchestrator_pidfd = orchestrator_pidfd;
@@ -2822,7 +2838,7 @@ mod fixture_census_tests {
         let owner = Budget::new(Duration::from_secs(2));
         let cleanup = owner.child(Duration::from_secs(2));
         let execution = owner.child(Duration::ZERO);
-        let mut child = swactor_process::command_spawn(&mut Command::new("sleep").arg("30"))
+        let mut child = swactor_process::command_spawn(Command::new("sleep").arg("30"))
             .expect("start parked child");
         let expired = wait_for_child(&mut child, &execution, "withheld process exit");
         let killed = swactor_process::child_kill(&mut child);

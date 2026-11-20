@@ -5,21 +5,21 @@
 
 use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
 
 use swactor::actor::{ActorAddress, ActorInterface};
 use swactor::runtime::{Ctx, Runtime, RuntimeConfig, RuntimeParts, SingleThreadRuntime};
-use swactor_transport::crypto::{verify, Keypair, Signature};
+use swactor_transport::crypto::{Keypair, Signature, verify};
 use swactor_transport::{
     Codec, CodecRegistry, CodecRemoteSink, InMemoryTransport, NetworkMessage, TransportRouter,
     WireEnvelope,
 };
 
 use super::case::{
-    remote_address, Bindings, Case, DecoderTag, FixtureType, Instruction, MessageId, Observation,
-    ObservedStep, Op, Outcome, SendFailure, SignatureSource, Target, Value, WireSummary,
+    Bindings, Case, DecoderTag, FixtureType, Instruction, MessageId, Observation, ObservedStep, Op,
+    Outcome, SendFailure, SignatureSource, Target, Value, WireSummary, remote_address,
 };
 
 // ─── Independent fixture codecs ─────────────────────────────────────────────

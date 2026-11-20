@@ -7,8 +7,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use swactor::actor::ActorAddress;
 use swactor::Error;
+use swactor::actor::ActorAddress;
 use swactor::{AddrBuildHasher, AddrMap};
 
 use crate::codec::{CodecRegistry, WireEnvelope};
@@ -64,7 +64,7 @@ impl TransportRouter {
 ///
 /// Use [`pair`](Self::pair) to create a linked transport + receiver.
 pub struct InMemoryTransport {
-    tx: std::sync::Mutex<std::sync::mpsc::Sender<WireEnvelope>>,
+    tx: parking_lot::Mutex<std::sync::mpsc::Sender<WireEnvelope>>,
 }
 
 impl InMemoryTransport {
@@ -75,7 +75,7 @@ impl InMemoryTransport {
     ) {
         let (tx, rx) = std::sync::mpsc::channel();
         let transport = Arc::new(InMemoryTransport {
-            tx: std::sync::Mutex::new(tx),
+            tx: parking_lot::Mutex::new(tx),
         });
         (transport, rx)
     }
@@ -85,7 +85,6 @@ impl Transport for InMemoryTransport {
     fn send(&self, envelope: WireEnvelope) -> Result<(), Error> {
         self.tx
             .lock()
-            .unwrap()
             .send(envelope)
             .map_err(|_| Error::from("InMemoryTransport: receiver dropped"))
     }

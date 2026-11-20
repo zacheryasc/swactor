@@ -58,8 +58,8 @@ pub(crate) fn matches(expected: &Expected, actual: &[u8]) -> bool {
 
 pub(crate) struct Relay {
     pub _server: iroh_relay::server::Server,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub engine: swactor_engine::Engine,
+    /// Retained so the relay task's runtime stays alive for the fixture's lifetime.
+    pub _engine: swactor_engine::Engine,
     pub url: String,
 }
 
@@ -97,13 +97,13 @@ impl Relay {
             .ok_or_else(|| failure("HTTP listener missing".to_owned()))?
             .to_string();
         Ok(Self {
-            engine,
+            _engine: engine,
             _server: server,
             url,
         })
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub fn unauthorized(&self, operator: &str) -> Result<(), crate::case::Failure> {
         use crate::case::{Failure, FailureClass};
         let failure = |detail: String| {
@@ -117,7 +117,7 @@ impl Relay {
             .parse::<iroh::RelayUrl>()
             .map_err(|error| failure(error.to_string()))?;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        self.engine.task_spawner().spawn(async move {
+        self._engine.task_spawner().spawn(async move {
             let result = async {
                 let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
                     .relay_mode(iroh::RelayMode::Custom(relay.clone().into()))

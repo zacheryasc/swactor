@@ -8,11 +8,13 @@ use std::rc::Rc;
 use swactor::runtime::Runtime;
 use swactor_engine::{Engine, TaskSpawner};
 
+type EngineFactory = dyn Fn() -> (Engine, TaskSpawner, Runtime);
+
 thread_local! {
     /// Factory installed by a `#[test]` composition root. The closure body is
     /// lexically rooted at the test function, which is the only place the
     /// workspace capability lint permits minting task authority.
-    static ENGINE_FACTORY: RefCell<Option<Rc<dyn Fn() -> (Engine, TaskSpawner, Runtime)>>> =
+    static ENGINE_FACTORY: RefCell<Option<Rc<EngineFactory>>> =
         const { RefCell::new(None) };
 }
 

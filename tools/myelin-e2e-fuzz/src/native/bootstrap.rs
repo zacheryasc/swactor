@@ -144,12 +144,14 @@ fn close_session(
 /// Attach an inherited contextual session and execute it on caller-owned engine
 /// capabilities. Session revocation is acknowledged before transport teardown,
 /// including workload and attachment-notification failure paths.
+type Emit = Arc<dyn Fn(&ActionObservation) -> io::Result<()> + Send + Sync>;
+
 pub fn run_contextual_program(
     program: NativeProgram,
     runtime: Runtime,
     engine: &Engine,
     tasks: TaskSpawner,
-    emit: Arc<dyn Fn(&ActionObservation) -> io::Result<()> + Send + Sync>,
+    emit: Emit,
 ) -> Result<()> {
     if std::env::var_os("MYELIN_E2E_HOLD_BEFORE_BOOTSTRAP").is_some_and(|value| value == "1") {
         // The host has observed process-start, but no bootstrap descriptor has
