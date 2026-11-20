@@ -951,6 +951,9 @@ impl Case {
                 }
                 (Action::Post { route }, Step::Response { status, .. }) => {
                     let expected = match route {
+                        #[cfg(feature = "demo-control")]
+                        PostRoute::Control => 400,
+                        #[cfg(not(feature = "demo-control"))]
                         PostRoute::Control => 404,
                         PostRoute::Frames => 405,
                     };
@@ -975,6 +978,13 @@ impl Case {
     }
 }
 
+fn expected_view_ids() -> Vec<String> {
+    let mut ids = vec!["telemetry/live".to_owned(), "fleet".to_owned()];
+    #[cfg(feature = "demo-control")]
+    ids.push("demo-control".to_owned());
+    ids
+}
+
 fn expected_request(
     model: &Model,
     route: Route,
@@ -989,7 +999,7 @@ fn expected_request(
         Route::Views => (
             200,
             BodyObs::Views {
-                ids: vec!["telemetry/live".to_owned(), "fleet".to_owned()],
+                ids: expected_view_ids(),
                 plugin_pages: 0,
             },
             Some("application/json"),
@@ -1062,6 +1072,11 @@ struct Builder {
     actions: Vec<Action>,
 }
 
+struct PublishStream {
+    node: u8,
+    life: u64,
+}
+
 impl Builder {
     fn new() -> Self {
         Self {
@@ -1071,8 +1086,7 @@ impl Builder {
 
     fn publish(
         &mut self,
-        node: u8,
-        life: u64,
+        stream: PublishStream,
         channel: ChanSpec,
         position: u64,
         payload: PayloadSpec,
@@ -1080,8 +1094,8 @@ impl Builder {
         raw: bool,
     ) {
         self.actions.push(Action::Publish {
-            node: NodeSpec(node % 3),
-            life: LifeSpec(life),
+            node: NodeSpec(stream.node % 3),
+            life: LifeSpec(stream.life),
             channel,
             position,
             payload,
@@ -1164,8 +1178,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                 }
                 1 => {
                     builder.publish(
-                        0,
-                        1,
+                        PublishStream { node: 0, life: 1 },
                         ChanSpec::RuntimeActors,
                         1,
                         PayloadSpec::Json(1),
@@ -1173,8 +1186,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                         false,
                     );
                     builder.publish(
-                        0,
-                        1,
+                        PublishStream { node: 0, life: 1 },
                         ChanSpec::RuntimeActors,
                         2,
                         PayloadSpec::Json(2),
@@ -1182,8 +1194,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                         true,
                     );
                     builder.publish(
-                        1,
-                        1,
+                        PublishStream { node: 1, life: 1 },
                         ChanSpec::Mystery(1),
                         3,
                         PayloadSpec::InvalidJson,
@@ -1204,11 +1215,10 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                 2 => {
                     for index in 0..(raw_history + 3) {
                         builder.publish(
-                            0,
-                            1,
+                            PublishStream { node: 0, life: 1 },
                             ChanSpec::RuntimeActors,
                             index as u64,
-                            PayloadSpec::Json(index as u8),
+                            PayloadSpec::Json(index),
                             ContentSpec::Json,
                             false,
                         );
@@ -1230,8 +1240,10 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                             0 | 1 => {
                                 let index = random.byte();
                                 builder.publish(
-                                    random.byte() % 3,
-                                    1 + (random.byte() % 2) as u64,
+                                    PublishStream {
+                                        node: random.byte() % 3,
+                                        life: 1 + (random.byte() % 2) as u64,
+                                    },
                                     [
                                         ChanSpec::RuntimeActors,
                                         ChanSpec::Mystery(1),

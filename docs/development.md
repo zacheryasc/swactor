@@ -73,6 +73,28 @@ cargo lint              # compiler-enforced architecture and timeout policy
 cargo xtask test          # see `cargo xtask --help`
 ```
 
+### CI gate and pre-push hook
+
+There is no hosted runner. The gate is a command that records what it ran:
+
+```sh
+cargo xtask ci            # format check + lint + sanity test gate
+cargo xtask ci --heavy    # full fuzz counts and full fleet campaign deadline
+cargo xtask ci --install-hook
+```
+
+The default test gate runs one generated program per fuzz language and caps the
+production fleet/seeded-chaos campaign at 300 seconds with two generated cases.
+`--heavy` uses the normal fuzz counts and the full campaign deadline.
+
+A successful run on a clean tree writes `target/ci/<commit>.json`. The
+`--install-hook` command installs `tools/ci/pre-push`, which refuses to push a
+commit without a stamp recording `clean: true` and `ok: true`; it does not run
+tests itself. `cargo xtask ci --allow-dirty` records a stamp for a dirty tree
+but the hook rejects it, so it is only useful for inspecting gate behavior.
+Stamps are local artifacts under `target/`; re-run the gate after any change
+and re-commit before pushing.
+
 The language bindings (`crates/bindings/*`) build on demand with `-p` or
 `--workspace` using a supported language toolchain; normal native iteration
 uses the workspace `default-members`.

@@ -1704,21 +1704,30 @@ impl IrohDriver {
                     // concurrently admitted connection or strand its reader.
                     let reused = {
                         let cache = conns.lock();
-                        cache.connections.get(&peer)
+                        cache
+                            .connections
+                            .get(&peer)
                             .filter(|cached| cached.conn.close_reason().is_none())
                             .map(|cached| cached.conn.clone())
-                    }.or_else(|| {
-                        pending_joins.lock().iter()
-                            .find(|result| result.node_id == peer && result.conn.close_reason().is_none())
+                    }
+                    .or_else(|| {
+                        pending_joins
+                            .lock()
+                            .iter()
+                            .find(|result| {
+                                result.node_id == peer && result.conn.close_reason().is_none()
+                            })
                             .map(|result| result.conn.clone())
                     });
                     let conn = match reused {
                         Some(conn) => conn,
                         None => {
-                            let connect = engine.timeout(
-                                Duration::from_secs(10),
-                                endpoint.connect(addr.clone(), ALPN),
-                            ).await;
+                            let connect = engine
+                                .timeout(
+                                    Duration::from_secs(10),
+                                    endpoint.connect(addr.clone(), ALPN),
+                                )
+                                .await;
                             match connect {
                                 Ok(Ok(conn)) => {
                                     pending_joins.lock().push(JoinResult {
@@ -1754,7 +1763,9 @@ impl IrohDriver {
                     // A failed old send cannot evict a replacement connection.
                     let removed = {
                         let mut cache = conns.lock();
-                        if cache.connections.get(&peer)
+                        if cache
+                            .connections
+                            .get(&peer)
                             .is_some_and(|cached| cached.conn.stable_id() == conn.stable_id())
                         {
                             cache.connections.remove(&peer)
@@ -1767,7 +1778,9 @@ impl IrohDriver {
                     {
                         bridge.peer_closed(peer, removed.generation, removed.cluster_member);
                     }
-                    pending_joins.lock().retain(|result| result.conn.stable_id() != conn.stable_id());
+                    pending_joins
+                        .lock()
+                        .retain(|result| result.conn.stable_id() != conn.stable_id());
                     engine.timer(delay).await;
                     delay = (delay * 2).min(max_delay);
                 }
@@ -2069,10 +2082,10 @@ impl AdapterPump {
                 .connections
                 .get(&node_id)
                 .is_some_and(|existing| existing.conn.close_reason().is_some())
+                && let Some(removed) = cache.connections.remove(&node_id)
             {
-                if let Some(removed) = cache.connections.remove(&node_id) {
-                    self.bridge.peer_closed(node_id, removed.generation, removed.cluster_member);
-                }
+                self.bridge
+                    .peer_closed(node_id, removed.generation, removed.cluster_member);
             }
             if let Some(existing) = cache.connections.get(&node_id) {
                 if existing.conn.stable_id() == conn.stable_id() {
@@ -2123,7 +2136,9 @@ impl AdapterPump {
                 }
             }
             let generation = cache.next_generation;
-            cache.next_generation = generation.checked_add(1).expect("connection generation exhausted");
+            cache.next_generation = generation
+                .checked_add(1)
+                .expect("connection generation exhausted");
             let writer = spawn_ordered_frame_writer(
                 &self.tasks,
                 &self.evict,
@@ -2179,7 +2194,11 @@ impl AdapterPump {
             let cache = self.conns.lock();
             MembershipPeer {
                 node_id,
-                direct_addrs: cache.peer_direct_addrs.get(&node_id).cloned().unwrap_or_default(),
+                direct_addrs: cache
+                    .peer_direct_addrs
+                    .get(&node_id)
+                    .cloned()
+                    .unwrap_or_default(),
                 relay_url: cache.peer_relay_urls.get(&node_id).map(ToString::to_string),
             }
         };
@@ -2191,7 +2210,11 @@ impl AdapterPump {
         };
         let _ = self.bridge.rt.send_to(
             self.bridge.swim_addr,
-            SwimIn::TransportConnected { peer, local, generation },
+            SwimIn::TransportConnected {
+                peer,
+                local,
+                generation,
+            },
         );
     }
 
@@ -2211,12 +2234,12 @@ impl AdapterPump {
         let messages: Vec<(ActorAddress, String, Vec<u8>, NodeId, u64)> =
             self.incoming.lock().drain(..).collect();
         for (dest, tag, payload, from, generation) in messages {
-            if !self
+            if self
                 .conns
                 .lock()
                 .connections
                 .get(&from)
-                .is_some_and(|cached| cached.generation == generation)
+                .is_none_or(|cached| cached.generation != generation)
             {
                 continue;
             }
@@ -2238,7 +2261,11 @@ impl AdapterPump {
                     }
                     if let Some(SwimIn::MembershipGossip(gossip)) = boxed.downcast_ref::<SwimIn>() {
                         let mut cache = self.conns.lock();
-                        if !cache.connections.get(&from).is_some_and(|cached| cached.generation == generation) {
+                        if cache
+                            .connections
+                            .get(&from)
+                            .is_none_or(|cached| cached.generation != generation)
+                        {
                             continue;
                         }
                         if gossip.leaving {
@@ -2246,7 +2273,9 @@ impl AdapterPump {
                             // carrier BEFORE actor enqueue. A delayed leave on a
                             // replaced carrier is discarded by the generation check.
                             let removed = cache.connections.remove(&from).expect("current carrier");
-                            removed.conn.close(iroh::endpoint::VarInt::from_u32(0), b"peer left cluster");
+                            removed
+                                .conn
+                                .close(iroh::endpoint::VarInt::from_u32(0), b"peer left cluster");
                             self.bridge.peer_disconnected(from, generation);
                             self.changes.send_modify(|revision| {
                                 if *revision != 0 {
@@ -2270,7 +2299,9 @@ impl AdapterPump {
                     }
                     let needs_sync = {
                         let mut cache = self.conns.lock();
-                        let Some(cached) = cache.connections.get_mut(&from)
+                        let Some(cached) = cache
+                            .connections
+                            .get_mut(&from)
                             .filter(|cached| cached.generation == generation)
                         else {
                             continue;
@@ -2366,13 +2397,13 @@ impl AdapterPump {
         // Check for cached connection that's still open
         {
             let cache = self.conns.lock();
-            if let Some(cached) = cache.connections.get(&node_id) {
-                if cached.conn.close_reason().is_none() {
-                    return Ok(cached.clone());
-                }
-                // Preserve the generation until the reader's eviction is folded,
-                // so transport membership observes this closed connection.
+            if let Some(cached) = cache.connections.get(&node_id)
+                && cached.conn.close_reason().is_none()
+            {
+                return Ok(cached.clone());
             }
+            // Preserve the generation until the reader's eviction is folded,
+            // so transport membership observes this closed connection.
         }
 
         // Reconnect with the complete last advertised peer address. A bare
@@ -3066,7 +3097,10 @@ pub(crate) mod fuzz_seam {
     }
 
     pub(crate) fn enqueue_pending(driver: &IrohDriver, frames: impl IntoIterator<Item = OutFrame>) {
-        let bridge = driver.actor_bridge.as_ref().expect("actor bridge installed");
+        let bridge = driver
+            .actor_bridge
+            .as_ref()
+            .expect("actor bridge installed");
         bridge.pending_outbound.lock().extend(frames);
     }
 
@@ -3155,8 +3189,10 @@ pub(crate) mod fuzz_seam {
             .self_peer_addr
     }
 
-    pub(crate) fn directory_sender_verified(message: &Box<dyn Any + Send>, carrier: NodeId) -> bool {
+    pub(crate) fn directory_sender_verified(
+        message: &Box<dyn Any + Send>,
+        carrier: NodeId,
+    ) -> bool {
         directory_sender_is_verified(message, carrier)
     }
-
 }

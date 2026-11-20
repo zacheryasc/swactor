@@ -14,11 +14,11 @@ use iroh_driver::telemetry_transport::{
     write_pull_request, write_subscription_until_closed,
 };
 use swactor_engine::{EngineHandle, TaskSpawner};
+use telemetry::frame::TelemetryEvent;
 use telemetry::{
     ChannelDescriptor, ChannelId, Position, StreamDescriptor, StreamId, StreamOrigin,
     SubscriptionRequest, TelemetryEndpoint,
 };
-use telemetry::frame::TelemetryEvent;
 use tokio::sync::{Semaphore, watch};
 
 #[cfg(not(test))]
@@ -50,10 +50,14 @@ pub fn serve(
     tasks.spawn(async move {
         let _permit = permit;
         let result: Result<()> = async {
-            let mut recv = engine.timeout(REQUEST_TIMEOUT, connection.accept_uni())
-                .await.map_err(|_| anyhow!("telemetry request stream timed out"))??;
-            let (flow, token, request) = engine.timeout(REQUEST_TIMEOUT, read_pull_request(&mut recv))
-                .await.map_err(|_| anyhow!("telemetry request timed out"))?
+            let mut recv = engine
+                .timeout(REQUEST_TIMEOUT, connection.accept_uni())
+                .await
+                .map_err(|_| anyhow!("telemetry request stream timed out"))??;
+            let (flow, token, request) = engine
+                .timeout(REQUEST_TIMEOUT, read_pull_request(&mut recv))
+                .await
+                .map_err(|_| anyhow!("telemetry request timed out"))?
                 .map_err(|error| anyhow!("{error}"))?;
             let subscription = endpoint.subscribe_retained("switchboard-operator", request);
             let header = TelemetryQuicHeader::from_snapshot(flow, token, subscription.snapshot())
@@ -66,7 +70,8 @@ pub fn serve(
                 }
             }
             Ok(())
-        }.await;
+        }
+        .await;
         if let Err(error) = result {
             eprintln!("Switchboard telemetry request: {error:#}");
         }
@@ -148,25 +153,38 @@ async fn pull(
     dashboard: &DashboardHandle,
     cursor: &mut Option<(StreamId, Position)>,
 ) -> Result<()> {
-    let (mut recv, header) = engine.timeout(REQUEST_TIMEOUT, async {
-        let mut send = connection.open_uni().await?;
-        write_pull_request(&mut send, [0; 16], &[], &SubscriptionRequest::all()).await?;
-        let mut recv = connection.accept_uni().await?;
-        let header = read_stream_header(&mut recv).await?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((recv, header))
-    }).await.map_err(|_| anyhow!("telemetry answer header timed out"))?
+    let (mut recv, header) = engine
+        .timeout(REQUEST_TIMEOUT, async {
+            let mut send = connection.open_uni().await?;
+            write_pull_request(&mut send, [0; 16], &[], &SubscriptionRequest::all()).await?;
+            let mut recv = connection.accept_uni().await?;
+            let header = read_stream_header(&mut recv).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((recv, header))
+        })
+        .await
+        .map_err(|_| anyhow!("telemetry answer header timed out"))?
         .map_err(|error| anyhow!("{error}"))?;
     let mut stream = VerifiedStream::new(expected, header)?;
-    if cursor.as_ref().is_some_and(|(previous, _)| previous != &stream.descriptor.stream) {
+    if cursor
+        .as_ref()
+        .is_some_and(|(previous, _)| previous != &stream.descriptor.stream)
+    {
         *cursor = None;
     }
     loop {
-        let events = engine.timeout(Duration::from_secs(35), read_next_events(&mut recv, &stream.descriptor))
-            .await.map_err(|_| anyhow!("telemetry event timed out"))?
+        let events = engine
+            .timeout(
+                Duration::from_secs(35),
+                read_next_events(&mut recv, &stream.descriptor),
+            )
+            .await
+            .map_err(|_| anyhow!("telemetry event timed out"))?
             .map_err(|error| anyhow!("{error}"))?
             .ok_or_else(|| anyhow!("telemetry stream closed"))?;
         for event in events {
-            if stream.publish(event, cursor, dashboard)? { return Ok(()); }
+            if stream.publish(event, cursor, dashboard)? {
+                return Ok(());
+            }
         }
     }
 }
@@ -178,19 +196,38 @@ struct VerifiedStream {
 
 impl VerifiedStream {
     fn new(expected: &str, header: TelemetryQuicHeader) -> Result<Self> {
-        ensure!(header.stream.stream.node.as_str() == expected, "telemetry source does not match authenticated member");
-        ensure!(header.stream.origin == StreamOrigin::RemoteNode, "invalid member telemetry origin");
-        ensure!(header.channels.len() <= MAX_CHANNELS, "telemetry channel limit");
-        let mut stream = Self { descriptor: header.stream, channels: BTreeMap::new() };
-        for channel in header.channels { stream.declare(channel)?; }
+        ensure!(
+            header.stream.stream.node.as_str() == expected,
+            "telemetry source does not match authenticated member"
+        );
+        ensure!(
+            header.stream.origin == StreamOrigin::RemoteNode,
+            "invalid member telemetry origin"
+        );
+        ensure!(
+            header.channels.len() <= MAX_CHANNELS,
+            "telemetry channel limit"
+        );
+        let mut stream = Self {
+            descriptor: header.stream,
+            channels: BTreeMap::new(),
+        };
+        for channel in header.channels {
+            stream.declare(channel)?;
+        }
         Ok(stream)
     }
 
     fn declare(&mut self, channel: ChannelDescriptor) -> Result<()> {
-        ensure!(channel.stream == self.descriptor.stream, "telemetry channel belongs to another stream");
+        ensure!(
+            channel.stream == self.descriptor.stream,
+            "telemetry channel belongs to another stream"
+        );
         let room = self.channels.len() < MAX_CHANNELS;
         match self.channels.entry(channel.id) {
-            std::collections::btree_map::Entry::Occupied(mut entry) => { entry.insert(channel); }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.insert(channel);
+            }
             std::collections::btree_map::Entry::Vacant(entry) => {
                 ensure!(room, "telemetry channel limit");
                 entry.insert(channel);
@@ -208,11 +245,19 @@ impl VerifiedStream {
         match event {
             TelemetryEvent::ChannelDeclared(channel) => self.declare(channel)?,
             TelemetryEvent::Frame(frame) => {
-                ensure!(frame.channel.stream == self.descriptor.stream, "telemetry frame belongs to another stream");
-                if cursor.as_ref().is_some_and(|(_, position)| frame.position <= *position) {
+                ensure!(
+                    frame.channel.stream == self.descriptor.stream,
+                    "telemetry frame belongs to another stream"
+                );
+                if cursor
+                    .as_ref()
+                    .is_some_and(|(_, position)| frame.position <= *position)
+                {
                     return Ok(false);
                 }
-                let channel = self.channels.get(&frame.channel.channel)
+                let channel = self
+                    .channels
+                    .get(&frame.channel.channel)
                     .ok_or_else(|| anyhow!("undeclared telemetry channel"))?;
                 dashboard.publish(FrameEvent {
                     stream: StreamEvent {
@@ -221,13 +266,18 @@ impl VerifiedStream {
                         origin: Some("remote-node".to_owned()),
                         label: self.descriptor.label.clone(),
                     },
-                    channel: channel.name.clone(), position: frame.position.0,
-                    payload: frame.payload, content: channel.content.clone(),
+                    channel: channel.name.clone(),
+                    position: frame.position.0,
+                    payload: frame.payload,
+                    content: channel.content.clone(),
                 });
                 *cursor = Some((frame.channel.stream, frame.position));
             }
             TelemetryEvent::StreamEnded(stream) => {
-                ensure!(stream == self.descriptor.stream, "invalid telemetry stream end");
+                ensure!(
+                    stream == self.descriptor.stream,
+                    "invalid telemetry stream end"
+                );
                 return Ok(true);
             }
             TelemetryEvent::StreamDeclared(_) => bail!("unexpected telemetry stream declaration"),

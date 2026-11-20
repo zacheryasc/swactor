@@ -2,8 +2,8 @@ use std::any::TypeId;
 use std::collections::HashSet;
 
 use proptest::prelude::*;
-use swactor::actor::ActorAddress;
 use swactor::Error;
+use swactor::actor::ActorAddress;
 use swactor_transport::{
     Codec, CodecRegistrationError, CodecRegistry, JsonCodec, NetworkMessage, WireEnvelope,
 };
@@ -353,9 +353,11 @@ fn symmetric_registration_is_atomic_when_only_encoder_conflicts() {
         registry.register::<Number, _>(NumberCodec),
         Err(CodecRegistrationError::EncoderAlreadyRegistered { .. })
     ));
-    assert!(registry
-        .decode(Number::type_tag(), &0u64.to_be_bytes())
-        .is_err());
+    assert!(
+        registry
+            .decode(Number::type_tag(), &0u64.to_be_bytes())
+            .is_err()
+    );
     let (tag, bytes) = registry
         .encode(TypeId::of::<Number>(), Box::new(Number(9)))
         .unwrap();
@@ -376,9 +378,11 @@ fn symmetric_registration_is_atomic_when_only_decoder_conflicts() {
         registry.register::<Number, _>(NumberCodec),
         Err(CodecRegistrationError::DecoderAlreadyRegistered { .. })
     ));
-    assert!(registry
-        .encode(TypeId::of::<Number>(), Box::new(Number(9)))
-        .is_err());
+    assert!(
+        registry
+            .encode(TypeId::of::<Number>(), Box::new(Number(9)))
+            .is_err()
+    );
     let decoded = registry.decode(Number::type_tag(), b"first").unwrap();
     assert_eq!(*decoded.downcast::<Text>().unwrap(), Text("first".into()));
 }
@@ -392,14 +396,18 @@ fn operation_failures_do_not_change_registered_behavior() {
     }
     let before = fingerprint(&registry, &samples);
 
-    assert!(registry
-        .encode(TypeId::of::<Text>(), Box::new(Text("unknown".into())))
-        .is_err());
+    assert!(
+        registry
+            .encode(TypeId::of::<Text>(), Box::new(Text("unknown".into())))
+            .is_err()
+    );
     assert_eq!(fingerprint(&registry, &samples), before);
 
-    assert!(registry
-        .encode(TypeId::of::<Number>(), Box::new(Text("wrong".into())))
-        .is_err());
+    assert!(
+        registry
+            .encode(TypeId::of::<Number>(), Box::new(Text("wrong".into())))
+            .is_err()
+    );
     assert_eq!(fingerprint(&registry, &samples), before);
 
     assert!(registry.decode("contract::Unknown", b"anything").is_err());
@@ -408,9 +416,11 @@ fn operation_failures_do_not_change_registered_behavior() {
     assert!(registry.decode(Number::type_tag(), &[1, 2, 3]).is_err());
     assert_eq!(fingerprint(&registry, &samples), before);
 
-    assert!(registry
-        .encode(TypeId::of::<Fallible>(), Box::new(Fallible(u8::MAX)))
-        .is_err());
+    assert!(
+        registry
+            .encode(TypeId::of::<Fallible>(), Box::new(Fallible(u8::MAX)))
+            .is_err()
+    );
     assert_eq!(fingerprint(&registry, &samples), before);
 
     assert!(registry.decode(Fallible::type_tag(), &[u8::MAX]).is_err());

@@ -632,10 +632,10 @@ fn private_directory(path: &Path) -> Result<(), String> {
 }
 
 fn private_file(path: &Path, truncate: bool) -> Result<File, String> {
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        if !metadata.is_file() {
-            return Err("VastAI state file must be regular".to_owned());
-        }
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && !metadata.is_file()
+    {
+        return Err("VastAI state file must be regular".to_owned());
     }
     let mut options = OpenOptions::new();
     options

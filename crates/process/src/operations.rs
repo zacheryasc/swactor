@@ -6,9 +6,9 @@
 
 #[cfg(target_os = "linux")]
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
 #[cfg(target_os = "linux")]
 use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]

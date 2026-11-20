@@ -10,27 +10,45 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[cfg(not(test))]
 use crate::bootstrap::Bootstrap;
+use crate::cli_terminal::Event;
 #[cfg(not(test))]
 use crate::cli_terminal::Terminal;
-use crate::cli_terminal::Event;
 #[cfg(not(test))]
 use crate::local_control;
 use crate::protocol::{Frame, MAX_DATA, read_frame, write_frame};
 
 #[cfg(not(test))]
-pub async fn run(target: String, exec: Option<(String, Vec<String>)>, blocking: &BlockingWorkSender) -> Result<i32> {
+pub async fn run(
+    target: String,
+    exec: Option<(String, Vec<String>)>,
+    blocking: &BlockingWorkSender,
+) -> Result<i32> {
     // Only shell connections complete the final command and opt into a terminal.
     let shell = exec.is_none();
-    let interactive = shell && std::io::stdin().is_terminal()
+    let interactive = shell
+        && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal();
     let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
     let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
-    let mut terminal = if interactive { Some(Terminal::open(blocking)?) } else { None };
+    let mut terminal = if interactive {
+        Some(Terminal::open(blocking)?)
+    } else {
+        None
+    };
     let open = match (exec, &terminal) {
-        (Some((program, args)), _) => Frame::Exec { target: target.clone(), program, args },
-        (None, Some(terminal)) => Frame::OpenTerminal { target: target.clone(), size: terminal.size },
-        (None, None) => Frame::Open { target: target.clone() },
+        (Some((program, args)), _) => Frame::Exec {
+            target: target.clone(),
+            program,
+            args,
+        },
+        (None, Some(terminal)) => Frame::OpenTerminal {
+            target: target.clone(),
+            size: terminal.size,
+        },
+        (None, None) => Frame::Open {
+            target: target.clone(),
+        },
     };
     write_frame(&mut stream, &open).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -40,13 +58,17 @@ pub async fn run(target: String, exec: Option<(String, Vec<String>)>, blocking: 
     let send = async {
         match &mut terminal {
             Some(terminal) => forward_terminal(terminal, &mut writer).await,
-            None => forward_input(&mut input, &mut writer, shell).await.map(|()| 1),
+            None => forward_input(&mut input, &mut writer, shell)
+                .await
+                .map(|()| 1),
         }
     };
     let receive = async {
         await_ready(&mut reader).await?;
         if interactive {
-            error.write_all(format!("Connected to {target:?}. Ctrl-] disconnects.\r\n").as_bytes()).await?;
+            error
+                .write_all(format!("Connected to {target:?}. Ctrl-] disconnects.\r\n").as_bytes())
+                .await?;
             error.flush().await?;
         }
         forward_output(&mut reader, &mut output, &mut error).await
@@ -96,15 +118,22 @@ fn is_broken_pipe(error: &anyhow::Error) -> bool {
 }
 
 pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    input: &mut R, writer: &mut W, complete_shell_line: bool,
+    input: &mut R,
+    writer: &mut W,
+    complete_shell_line: bool,
 ) -> Result<()> {
     let mut data = Vec::with_capacity(MAX_DATA);
     let mut needs_newline = false;
     loop {
         data.clear();
-        let count = (&mut *input).take(MAX_DATA as u64).read_buf(&mut data).await?;
+        let count = (&mut *input)
+            .take(MAX_DATA as u64)
+            .read_buf(&mut data)
+            .await?;
         let eof = count == 0;
-        if eof && needs_newline { data.push(b'\n'); }
+        if eof && needs_newline {
+            data.push(b'\n');
+        }
         if !data.is_empty() {
             needs_newline = complete_shell_line && data.last() != Some(&b'\n');
             let frame = Frame::Stdin(data);
@@ -118,7 +147,10 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
                 return Err(error);
             }
-            data = match frame { Frame::Stdin(data) => data, _ => unreachable!() };
+            data = match frame {
+                Frame::Stdin(data) => data,
+                _ => unreachable!(),
+            };
         }
         if eof {
             if let Err(error) = write_frame(writer, &Frame::StdinClosed).await {
@@ -134,7 +166,10 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 #[cfg(not(test))]
-async fn forward_terminal<W: AsyncWrite + Unpin>(terminal: &mut Terminal, writer: &mut W) -> Result<i32> {
+async fn forward_terminal<W: AsyncWrite + Unpin>(
+    terminal: &mut Terminal,
+    writer: &mut W,
+) -> Result<i32> {
     let completion = terminal.take_completion();
     forward_terminal_events(terminal.events(), completion, writer).await
 }
@@ -162,16 +197,31 @@ async fn forward_terminal_events<W: AsyncWrite + Unpin>(
     }
 }
 
-pub(crate) async fn forward_output<R: AsyncRead + Unpin, O: AsyncWrite + Unpin, E: AsyncWrite + Unpin>(
-    reader: &mut R, output: &mut O, error: &mut E,
+pub(crate) async fn forward_output<
+    R: AsyncRead + Unpin,
+    O: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+>(
+    reader: &mut R,
+    output: &mut O,
+    error: &mut E,
 ) -> Result<i32> {
     loop {
         // This future remains inside the independent output pump across input
         // progress; a partially received frame is never restarted.
-        match read_frame(reader).await?.context("operator daemon disconnected before the shell exited")? {
+        match read_frame(reader)
+            .await?
+            .context("operator daemon disconnected before the shell exited")?
+        {
             Frame::Ping => {}
-            Frame::Stdout(bytes) => { output.write_all(&bytes).await?; output.flush().await?; }
-            Frame::Stderr(bytes) => { error.write_all(&bytes).await?; error.flush().await?; }
+            Frame::Stdout(bytes) => {
+                output.write_all(&bytes).await?;
+                output.flush().await?;
+            }
+            Frame::Stderr(bytes) => {
+                error.write_all(&bytes).await?;
+                error.flush().await?;
+            }
             Frame::Exit(status) => return Ok(status),
             Frame::Error(error) => bail!("{error}"),
             _ => bail!("operator daemon sent an unexpected shell frame"),
@@ -186,60 +236,68 @@ mod tests {
     #[test]
     fn eof_completes_shell_commands_but_preserves_exec_input_exactly() {
         engine_test!({
-        let binary: Vec<_> = (0..MAX_DATA * 2 + 1).map(|i| i as u8).collect();
-        for (script, shell) in [b"".as_slice(), b"last", b"last\n", b"a\nb", &binary]
-            .into_iter().flat_map(|input| [(input, true), (input, false)]) {
-            let (mut writer, mut reader) = tokio::io::duplex(32);
-            let mut input = script;
-            let receive = async {
-                let mut bytes = Vec::new();
-                loop {
-                    match read_frame(&mut reader).await.unwrap().unwrap() {
-                        Frame::Stdin(data) => bytes.extend(data),
-                        Frame::StdinClosed => return bytes,
-                        frame => panic!("unexpected input {frame:?}"),
+            let binary: Vec<_> = (0..MAX_DATA * 2 + 1).map(|i| i as u8).collect();
+            for (script, shell) in [b"".as_slice(), b"last", b"last\n", b"a\nb", &binary]
+                .into_iter()
+                .flat_map(|input| [(input, true), (input, false)])
+            {
+                let (mut writer, mut reader) = tokio::io::duplex(32);
+                let mut input = script;
+                let receive = async {
+                    let mut bytes = Vec::new();
+                    loop {
+                        match read_frame(&mut reader).await.unwrap().unwrap() {
+                            Frame::Stdin(data) => bytes.extend(data),
+                            Frame::StdinClosed => return bytes,
+                            frame => panic!("unexpected input {frame:?}"),
+                        }
                     }
+                };
+                let bytes = tokio::select! {
+                    result = forward_input(&mut input, &mut writer, shell) => panic!("EOF ended the session: {result:?}"),
+                    bytes = receive => bytes,
+                };
+                let mut expected = script.to_vec();
+                if shell && !expected.is_empty() && !expected.ends_with(b"\n") {
+                    expected.push(b'\n');
                 }
-            };
-            let bytes = tokio::select! {
-                result = forward_input(&mut input, &mut writer, shell) => panic!("EOF ended the session: {result:?}"),
-                bytes = receive => bytes,
-            };
-            let mut expected = script.to_vec();
-            if shell && !expected.is_empty() && !expected.ends_with(b"\n") { expected.push(b'\n'); }
-            assert_eq!(bytes, expected);
-        }
+                assert_eq!(bytes, expected);
+            }
         });
     }
 
     #[test]
     fn output_streams_stay_separate_and_exit_does_not_wait_for_stdin() {
         engine_test!({
-        let (mut remote, local) = tokio::io::duplex(1);
-        let (mut reader, mut writer) = tokio::io::split(local);
-        let mut input = b"input whose frame is backpressured".as_slice();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let client = async {
-            await_ready(&mut reader).await.unwrap();
-            tokio::select! {
-                result = forward_input(&mut input, &mut writer, true) => panic!("input ended: {result:?}"),
-                result = forward_output(&mut reader, &mut stdout, &mut stderr) => result.unwrap(),
-            }
-        };
-        let server = async {
-            for frame in [
-                Frame::Ping, Frame::Ready, Frame::Stdout(vec![0, 255]),
-                Frame::Ping, Frame::Stderr(b"ordinary error".to_vec()),
-                Frame::Stdout(b"after stderr".to_vec()), Frame::Exit(23),
-            ] {
-                write_frame(&mut remote, &frame).await.unwrap();
-            }
-        };
-        let (status, ()) = tokio::join!(client, server);
-        assert_eq!(status, 23);
-        assert_eq!(stdout, [b"\0\xff".as_slice(), b"after stderr"].concat());
-        assert_eq!(stderr, b"ordinary error");
+            let (mut remote, local) = tokio::io::duplex(1);
+            let (mut reader, mut writer) = tokio::io::split(local);
+            let mut input = b"input whose frame is backpressured".as_slice();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let client = async {
+                await_ready(&mut reader).await.unwrap();
+                tokio::select! {
+                    result = forward_input(&mut input, &mut writer, true) => panic!("input ended: {result:?}"),
+                    result = forward_output(&mut reader, &mut stdout, &mut stderr) => result.unwrap(),
+                }
+            };
+            let server = async {
+                for frame in [
+                    Frame::Ping,
+                    Frame::Ready,
+                    Frame::Stdout(vec![0, 255]),
+                    Frame::Ping,
+                    Frame::Stderr(b"ordinary error".to_vec()),
+                    Frame::Stdout(b"after stderr".to_vec()),
+                    Frame::Exit(23),
+                ] {
+                    write_frame(&mut remote, &frame).await.unwrap();
+                }
+            };
+            let (status, ()) = tokio::join!(client, server);
+            assert_eq!(status, 23);
+            assert_eq!(stdout, [b"\0\xff".as_slice(), b"after stderr"].concat());
+            assert_eq!(stderr, b"ordinary error");
         });
     }
 
@@ -250,13 +308,29 @@ mod tests {
                 let (events, mut input) = tokio::sync::mpsc::channel(1);
                 let (done, completion) = tokio::sync::oneshot::channel();
                 let (mut writer, _reader) = tokio::io::duplex(1);
-                events.send(Event::Input(vec![b'x'; MAX_DATA])).await.unwrap();
+                events
+                    .send(Event::Input(vec![b'x'; MAX_DATA]))
+                    .await
+                    .unwrap();
                 let pump = forward_terminal_events(&mut input, completion, &mut writer);
                 tokio::pin!(pump);
-                assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(pump.as_mut().poll(cx))).await.is_pending());
-                done.send(if failed { Err(std::io::ErrorKind::WouldBlock.into()) } else { Ok(()) }).unwrap();
+                assert!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(pump.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                done.send(if failed {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(())
+                })
+                .unwrap();
                 let result = pump.await;
-                if failed { assert!(result.is_err()); } else { assert_eq!(result.unwrap(), 0); }
+                if failed {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(result.unwrap(), 0);
+                }
             }
         });
     }

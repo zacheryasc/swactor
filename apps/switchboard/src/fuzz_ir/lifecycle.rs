@@ -10,8 +10,8 @@ use tokio::sync::mpsc;
 
 use crate::lifecycle::{Effect, Lifecycle, NodeIn, PeerObservation};
 
-use super::support::Random;
 use super::Failure;
+use super::support::Random;
 
 pub const MAX_OPS: usize = 24;
 const TIMER_UNIT: u64 = 10;
@@ -72,12 +72,16 @@ impl Case {
         for (index, op) in self.ops.iter().enumerate() {
             match op {
                 Op::Peers(peers) => {
-                    if peers.len() > 4 { return Err("at most four peers".into()); }
+                    if peers.len() > 4 {
+                        return Err("at most four peers".into());
+                    }
                 }
                 Op::AwaitTimer if terminal => {
                     return Err("a timer cannot be awaited after terminal completion".into());
                 }
-                Op::StopError(text) if text.len() > 64 => return Err("stop error text exceeds 64 bytes".into()),
+                Op::StopError(text) if text.len() > 64 => {
+                    return Err("stop error text exceeds 64 bytes".into());
+                }
                 Op::StopOk | Op::StopError(_) => terminal = true,
                 Op::StopOwner => {
                     if index + 1 != self.ops.len() {
@@ -87,7 +91,9 @@ impl Case {
                     stop_owner = true;
                 }
                 _ => {
-                    if stop_owner { return Err("no operation may follow owner stop".into()); }
+                    if stop_owner {
+                        return Err("no operation may follow owner stop".into());
+                    }
                 }
             }
         }
@@ -101,15 +107,26 @@ impl Case {
     }
 
     pub fn observe(&self) -> Result<Observation, Failure> {
-        self.validate().map_err(|detail| Failure::new("invalid_case", detail))?;
+        self.validate()
+            .map_err(|detail| Failure::new("invalid_case", detail))?;
         let (engine, tasks, runtime) = super::support::test_engine(2)
             .map_err(|error| Failure::new("switchboard.lifecycle", error))?;
         let clock = engine.handle();
         let (effects, receiver) = mpsc::unbounded_channel();
         let completion = ActorCompletion::new();
-        let owner = runtime.spawn(Lifecycle::new(
-            clock.clone(), runtime.create_sender(), effects, completion.clone(),
-        )).map_err(|error| Failure::new("switchboard.lifecycle", format!("spawn lifecycle: {error:?}")))?;
+        let owner = runtime
+            .spawn(Lifecycle::new(
+                clock.clone(),
+                runtime.create_sender(),
+                effects,
+                completion.clone(),
+            ))
+            .map_err(|error| {
+                Failure::new(
+                    "switchboard.lifecycle",
+                    format!("spawn lifecycle: {error:?}"),
+                )
+            })?;
         let slot: Arc<Mutex<Option<Result<Observation, Failure>>>> = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&slot);
         let run_runtime = runtime.clone();
@@ -117,10 +134,22 @@ impl Case {
         let run_clock = clock.clone();
         let owned = self.clone();
         crate::test_support::run(tasks, async move {
-            let result = run(&owned, &run_runtime, owner, receiver, &run_completion, &run_clock).await;
+            let result = run(
+                &owned,
+                &run_runtime,
+                owner,
+                receiver,
+                &run_completion,
+                &run_clock,
+            )
+            .await;
             *sink.lock().unwrap() = Some(result);
         });
-        let result = slot.lock().unwrap().take().expect("lifecycle observation slot");
+        let result = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("lifecycle observation slot");
         drop(engine);
         result
     }
@@ -176,32 +205,51 @@ async fn run(
                 timers_after_start = clock.ownership_snapshot().actor_timers;
             }
             Op::Peers(peers) => {
-                let peers = peers.iter().map(|peer| PeerObservation {
-                    connected: peer.connected,
-                    joining: peer.joining,
-                }).collect();
-                runtime.send_to(owner, NodeIn::Peers(peers))
-                    .map_err(|error| Failure::new("switchboard.lifecycle", format!("deliver peers: {error:?}")))?;
+                let peers = peers
+                    .iter()
+                    .map(|peer| PeerObservation {
+                        connected: peer.connected,
+                        joining: peer.joining,
+                    })
+                    .collect();
+                runtime
+                    .send_to(owner, NodeIn::Peers(peers))
+                    .map_err(|error| {
+                        Failure::new("switchboard.lifecycle", format!("deliver peers: {error:?}"))
+                    })?;
                 sync(runtime, owner, &mut effects, &mut observed).await?;
             }
             Op::Changed => {
-                runtime.send_to(owner, NodeIn::Changed)
-                    .map_err(|error| Failure::new("switchboard.lifecycle", format!("deliver changed: {error:?}")))?;
+                runtime.send_to(owner, NodeIn::Changed).map_err(|error| {
+                    Failure::new(
+                        "switchboard.lifecycle",
+                        format!("deliver changed: {error:?}"),
+                    )
+                })?;
                 sync(runtime, owner, &mut effects, &mut observed).await?;
             }
             Op::Retry => {
-                runtime.send_to(owner, NodeIn::Retry)
-                    .map_err(|error| Failure::new("switchboard.lifecycle", format!("deliver retry: {error:?}")))?;
+                runtime.send_to(owner, NodeIn::Retry).map_err(|error| {
+                    Failure::new("switchboard.lifecycle", format!("deliver retry: {error:?}"))
+                })?;
                 sync(runtime, owner, &mut effects, &mut observed).await?;
             }
             Op::Telemetry => {
-                runtime.send_to(owner, NodeIn::Telemetry)
-                    .map_err(|error| Failure::new("switchboard.lifecycle", format!("deliver telemetry: {error:?}")))?;
+                runtime.send_to(owner, NodeIn::Telemetry).map_err(|error| {
+                    Failure::new(
+                        "switchboard.lifecycle",
+                        format!("deliver telemetry: {error:?}"),
+                    )
+                })?;
                 sync(runtime, owner, &mut effects, &mut observed).await?;
             }
             Op::AwaitTimer => {
-                let effect = effects.recv().await
-                    .ok_or_else(|| Failure::new("switchboard.lifecycle", "effect channel closed while awaiting a timer"))?;
+                let effect = effects.recv().await.ok_or_else(|| {
+                    Failure::new(
+                        "switchboard.lifecycle",
+                        "effect channel closed while awaiting a timer",
+                    )
+                })?;
                 observed.push(effect_obs(effect));
             }
             Op::StopOk | Op::StopError(_) => {
@@ -210,8 +258,11 @@ async fn run(
                     Op::StopError(text) => Err(text.clone()),
                     _ => unreachable!(),
                 };
-                runtime.send_to(owner, NodeIn::Stopped(result))
-                    .map_err(|error| Failure::new("switchboard.lifecycle", format!("deliver stop: {error:?}")))?;
+                runtime
+                    .send_to(owner, NodeIn::Stopped(result))
+                    .map_err(|error| {
+                        Failure::new("switchboard.lifecycle", format!("deliver stop: {error:?}"))
+                    })?;
                 sync(runtime, owner, &mut effects, &mut observed).await?;
                 completion_obs = Some(match completion.wait() {
                     Ok(()) => "ok".to_owned(),
@@ -220,8 +271,9 @@ async fn run(
                 terminal = true;
             }
             Op::StopOwner => {
-                runtime.stop_actor(owner)
-                    .map_err(|error| Failure::new("switchboard.lifecycle", format!("stop owner: {error:?}")))?;
+                runtime.stop_actor(owner).map_err(|error| {
+                    Failure::new("switchboard.lifecycle", format!("stop owner: {error:?}"))
+                })?;
                 completion_obs = Some(match completion.wait() {
                     Ok(()) => "ok".to_owned(),
                     Err(error) => format!("err:{error}"),
@@ -236,10 +288,14 @@ async fn run(
         // barrier proves the mailbox is empty; then cooperative yields let the
         // cancelled timer tasks observe cancellation without wall-clock waits.
         for _ in 0..1024 {
-            if clock.ownership_snapshot().actor_timers == 0 { break; }
+            if clock.ownership_snapshot().actor_timers == 0 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
-        while effects.try_recv().is_ok() { after_terminal_effects += 1; }
+        while effects.try_recv().is_ok() {
+            after_terminal_effects += 1;
+        }
     }
     Ok(Observation {
         effects: observed,
@@ -256,13 +312,22 @@ async fn sync(
     effects: &mut mpsc::UnboundedReceiver<Effect>,
     observed: &mut Vec<EffectObs>,
 ) -> Result<(), Failure> {
-    runtime.send_to(owner, NodeIn::Barrier)
-        .map_err(|error| Failure::new("switchboard.lifecycle", format!("deliver barrier: {error:?}")))?;
+    runtime.send_to(owner, NodeIn::Barrier).map_err(|error| {
+        Failure::new(
+            "switchboard.lifecycle",
+            format!("deliver barrier: {error:?}"),
+        )
+    })?;
     loop {
         match effects.recv().await {
             Some(Effect::Barrier) => return Ok(()),
             Some(effect) => observed.push(effect_obs(effect)),
-            None => return Err(Failure::new("switchboard.lifecycle", "effect channel closed before the mailbox barrier")),
+            None => {
+                return Err(Failure::new(
+                    "switchboard.lifecycle",
+                    "effect channel closed before the mailbox barrier",
+                ));
+            }
         }
     }
 }
@@ -307,7 +372,9 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
     let mut stopped = false;
     let mut completion = None;
     for (index, op) in case.ops.iter().enumerate() {
-        let fail = |detail: String| Failure::new("switchboard.lifecycle", format!("step {index}: {detail}"));
+        let fail = |detail: String| {
+            Failure::new("switchboard.lifecycle", format!("step {index}: {detail}"))
+        };
         if !stopped {
             now = now.saturating_add(1);
         }
@@ -320,7 +387,9 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                 telemetry.push(TIMER_UNIT);
             }
             Op::Peers(peers) => {
-                if stopped { continue; }
+                if stopped {
+                    continue;
+                }
                 observing = false;
                 let mut absent = false;
                 for (peer_index, peer) in peers.iter().enumerate() {
@@ -336,21 +405,27 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                 }
             }
             Op::Changed => {
-                if stopped { continue; }
+                if stopped {
+                    continue;
+                }
                 if retry.is_empty() && !observing {
                     observing = true;
                     next_expected(observation, &mut cursor, EffectObs::Observe)?;
                 }
             }
             Op::Retry => {
-                if stopped { continue; }
+                if stopped {
+                    continue;
+                }
                 if !observing {
                     observing = true;
                     next_expected(observation, &mut cursor, EffectObs::Observe)?;
                 }
             }
             Op::Telemetry => {
-                if stopped { continue; }
+                if stopped {
+                    continue;
+                }
                 next_expected(observation, &mut cursor, EffectObs::Telemetry)?;
                 telemetry.push(now + TIMER_UNIT);
             }
@@ -377,13 +452,17 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                         cursor += 1;
                     }
                     Some(other) => {
-                        return Err(fail(format!("timer effect {other:?} does not match a pending timer")));
+                        return Err(fail(format!(
+                            "timer effect {other:?} does not match a pending timer"
+                        )));
                     }
                     None => return Err(fail("no lifecycle timer was pending".into())),
                 }
             }
             Op::StopOk | Op::StopError(_) => {
-                if stopped { continue; }
+                if stopped {
+                    continue;
+                }
                 stopped = true;
                 completion = Some(match op {
                     Op::StopOk => "ok".to_owned(),
@@ -395,7 +474,9 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                 let _ = retry.pop();
             }
             Op::StopOwner => {
-                if stopped { continue; }
+                if stopped {
+                    continue;
+                }
                 stopped = true;
                 completion = Some("err:node lifecycle stopped".to_owned());
                 let _ = telemetry.pop();
@@ -410,24 +491,39 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
         ));
     }
     if completion != observation.completion {
-        return Err(Failure::new("switchboard.lifecycle", "terminal completion differs from the model"));
+        return Err(Failure::new(
+            "switchboard.lifecycle",
+            "terminal completion differs from the model",
+        ));
     }
     if observation.timers_after_start != 1 {
         return Err(Failure::new(
             "switchboard.lifecycle",
-            format!("startup should own exactly one telemetry timer, observed {}", observation.timers_after_start),
+            format!(
+                "startup should own exactly one telemetry timer, observed {}",
+                observation.timers_after_start
+            ),
         ));
     }
     let remaining = (telemetry.len() + retry.len()) as u64;
     if stopped {
         if remaining == 0 && observation.timers_after_terminal != 0 {
-            return Err(Failure::new("switchboard.lifecycle", "terminal stop left a cancelled timer owned"));
+            return Err(Failure::new(
+                "switchboard.lifecycle",
+                "terminal stop left a cancelled timer owned",
+            ));
         }
         if remaining > 0 && observation.timers_after_terminal > remaining {
-            return Err(Failure::new("switchboard.lifecycle", "terminal stop left more timers than were scheduled"));
+            return Err(Failure::new(
+                "switchboard.lifecycle",
+                "terminal stop left more timers than were scheduled",
+            ));
         }
         if observation.after_terminal_effects != 0 {
-            return Err(Failure::new("switchboard.lifecycle", "a stopped lifecycle emitted another effect"));
+            return Err(Failure::new(
+                "switchboard.lifecycle",
+                "a stopped lifecycle emitted another effect",
+            ));
         }
     }
     Ok(())
@@ -435,76 +531,115 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
 
 pub fn seeds() -> Vec<Case> {
     vec![
-        Case { ops: vec![
-            Op::Start,
-            Op::AwaitTimer,
-            Op::StopOk,
-            Op::Retry,
-            Op::Changed,
-            Op::Telemetry,
-        ] },
-        Case { ops: vec![
-            Op::Start,
-            Op::Peers(vec![
-                Peer { connected: false, joining: false },
-                Peer { connected: true, joining: false },
-            ]),
-            Op::AwaitTimer,
-            Op::AwaitTimer,
-            Op::StopOk,
-        ] },
-        Case { ops: vec![
-            Op::Start,
-            Op::Peers(vec![
-                Peer { connected: false, joining: true },
-                Peer { connected: false, joining: false },
-            ]),
-            Op::Changed,
-            Op::StopError("transport closed".to_owned()),
-            Op::Retry,
-            Op::Telemetry,
-        ] },
-        Case { ops: vec![
-            Op::Start,
-            Op::StopOwner,
-        ] },
-        Case { ops: vec![
-            Op::Start,
-            Op::Peers(vec![Peer { connected: true, joining: false }]),
-            Op::Changed,
-            Op::StopOk,
-            Op::Changed,
-        ] },
+        Case {
+            ops: vec![
+                Op::Start,
+                Op::AwaitTimer,
+                Op::StopOk,
+                Op::Retry,
+                Op::Changed,
+                Op::Telemetry,
+            ],
+        },
+        Case {
+            ops: vec![
+                Op::Start,
+                Op::Peers(vec![
+                    Peer {
+                        connected: false,
+                        joining: false,
+                    },
+                    Peer {
+                        connected: true,
+                        joining: false,
+                    },
+                ]),
+                Op::AwaitTimer,
+                Op::AwaitTimer,
+                Op::StopOk,
+            ],
+        },
+        Case {
+            ops: vec![
+                Op::Start,
+                Op::Peers(vec![
+                    Peer {
+                        connected: false,
+                        joining: true,
+                    },
+                    Peer {
+                        connected: false,
+                        joining: false,
+                    },
+                ]),
+                Op::Changed,
+                Op::StopError("transport closed".to_owned()),
+                Op::Retry,
+                Op::Telemetry,
+            ],
+        },
+        Case {
+            ops: vec![Op::Start, Op::StopOwner],
+        },
+        Case {
+            ops: vec![
+                Op::Start,
+                Op::Peers(vec![Peer {
+                    connected: true,
+                    joining: false,
+                }]),
+                Op::Changed,
+                Op::StopOk,
+                Op::Changed,
+            ],
+        },
     ]
 }
 
 pub fn generate(seed: u64, count: usize) -> Vec<Case> {
     let mut random = Random(seed | 1);
-    (0..count).map(|_| {
-        let mut ops = vec![Op::Start];
-        let mut peers_since_wait = false;
-        for _ in 0..1 + random.below(8) {
-            let (op, terminal) = match random.below(7) {
-                0 if !peers_since_wait => {
-                    peers_since_wait = true;
-                    (Op::Peers((0..1 + random.below(3)).map(|_| Peer {
-                        connected: random.below(3) == 0,
-                        joining: random.below(4) == 0,
-                    }).collect()), false)
+    (0..count)
+        .map(|_| {
+            let mut ops = vec![Op::Start];
+            let mut peers_since_wait = false;
+            for _ in 0..1 + random.below(8) {
+                let (op, terminal) = match random.below(7) {
+                    0 if !peers_since_wait => {
+                        peers_since_wait = true;
+                        (
+                            Op::Peers(
+                                (0..1 + random.below(3))
+                                    .map(|_| Peer {
+                                        connected: random.below(3) == 0,
+                                        joining: random.below(4) == 0,
+                                    })
+                                    .collect(),
+                            ),
+                            false,
+                        )
+                    }
+                    1 => (Op::Changed, false),
+                    2 => (Op::Retry, false),
+                    3 if !peers_since_wait => (Op::Telemetry, false),
+                    4 if peers_since_wait => {
+                        peers_since_wait = false;
+                        (Op::AwaitTimer, false)
+                    }
+                    5 => (Op::StopOk, true),
+                    _ => (Op::StopError("stopped".to_owned()), true),
+                };
+                ops.push(op);
+                if terminal {
+                    break;
                 }
-                1 => (Op::Changed, false),
-                2 => (Op::Retry, false),
-                3 if !peers_since_wait => (Op::Telemetry, false),
-                4 if peers_since_wait => { peers_since_wait = false; (Op::AwaitTimer, false) }
-                5 => (Op::StopOk, true),
-                _ => (Op::StopError("stopped".to_owned()), true),
-            };
-            ops.push(op);
-            if terminal { break; }
-        }
-        if !ops.iter().any(|op| matches!(op, Op::StopOk | Op::StopError(_) | Op::StopOwner)) {
-            ops.push(Op::StopOk);
-        }
-        Case { ops }
-    }).collect()
+            }
+            if !ops
+                .iter()
+                .any(|op| matches!(op, Op::StopOk | Op::StopError(_) | Op::StopOwner))
+            {
+                ops.push(Op::StopOk);
+            }
+            Case { ops }
+        })
+        .collect()
 }

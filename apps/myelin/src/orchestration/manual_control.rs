@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use swactor::actor::{ActorAddress, ActorInterface};
 use swactor::runtime::{Ctx, ExternalSender, Runtime};
 use swactor_engine::BlockingWorkSender;
-use swactor_transport::{CodecRegistry, JsonCodec, NetworkMessage};
+use swactor_transport::{CodecRegistry, NetworkMessage};
 use swactor_vastai::OfferBrowseCriteria;
 
 use crate::node_actor::NodeAgentMsg;
@@ -1438,7 +1438,7 @@ impl NetworkMessage for ManualControlReply {
 
 pub(crate) fn register_codecs(registry: &mut CodecRegistry) {
     registry
-        .register::<ManualControlReply, _>(JsonCodec::<ManualControlReply>::default())
+        .register_json::<ManualControlReply>()
         .expect("unique codec registration");
 }
 
@@ -2862,11 +2862,11 @@ mod tests {
         let runtime = fleet.nodes[0].runtime.as_ref().unwrap();
         assert_eq!(runtime.readiness_id, 55);
         assert_eq!(
-            serde_json::to_value(&runtime.swim_node_id).unwrap(),
+            serde_json::to_value(runtime.swim_node_id).unwrap(),
             serde_json::to_value([1u8; 32]).unwrap()
         );
         assert_eq!(
-            serde_json::to_value(&runtime.node_actor).unwrap(),
+            serde_json::to_value(runtime.node_actor).unwrap(),
             serde_json::to_value(ActorAddress::default()).unwrap()
         );
     }

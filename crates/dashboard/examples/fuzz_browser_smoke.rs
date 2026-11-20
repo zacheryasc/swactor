@@ -23,29 +23,34 @@ async fn main() {
         println!("READY http://{address}/");
         println!("READY http://{address}/view/fleet");
 
-    let stream = StreamEvent {
-        node: "browser-node".to_owned(),
-        life: 7,
-        origin: Some("orchestrator".to_owned()),
-        label: Some("browser-smoke".to_owned()),
-    };
-    handle.publish(FrameEvent {
+        let stream = StreamEvent {
+            node: "browser-node".to_owned(),
+            life: 7,
+            origin: Some("orchestrator".to_owned()),
+            label: Some("browser-smoke".to_owned()),
+        };
+        handle.publish(FrameEvent {
         stream: stream.clone(),
         channel: "runtime.actors".to_owned(),
         position: 1,
         payload: br#"{"worker_id":0,"actors":[{"address":"actor-01","actor_type":"BrowserProbe","messages_processed":3,"last_msg_type":"Ping"}]}"#.to_vec(),
         content: ChannelContent::JsonRecord { schema: Some("runtime.actors".to_owned()) },
     });
-    handle.publish(FrameEvent {
-        stream,
-        channel: "proc.running.stdout".to_owned(),
-        position: 2,
-        payload: b"hello from the browser smoke\n".to_vec(),
-        content: ChannelContent::TextStream,
-    });
-    // Keep the catalog identity types exercised even though published events
-    // carry the dashboard's already-decoded stream view.
-    let _ = (StreamId::new(NodeId::new("browser-node"), Lifetime(7)), ChannelId(1), Position(1), Frame::new(ChannelId(1), Position(1), vec![]));
+        handle.publish(FrameEvent {
+            stream,
+            channel: "proc.running.stdout".to_owned(),
+            position: 2,
+            payload: b"hello from the browser smoke\n".to_vec(),
+            content: ChannelContent::TextStream,
+        });
+        // Keep the catalog identity types exercised even though published events
+        // carry the dashboard's already-decoded stream view.
+        let _ = (
+            StreamId::new(NodeId::new("browser-node"), Lifetime(7)),
+            ChannelId(1),
+            Position(1),
+            Frame::new(ChannelId(1), Position(1), vec![]),
+        );
 
         // Leave the real listener up for external browser evidence; Ctrl-C is
         // the explicit external ownership boundary for this smoke process.

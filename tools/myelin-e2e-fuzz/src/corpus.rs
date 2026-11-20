@@ -2819,8 +2819,8 @@ fn append_ring_processes(
         origin,
         reader_actions,
     );
-    for hop in 1..hops {
-        let node = edges[hop].0;
+    for (hop, edge) in edges.iter().enumerate().take(hops).skip(1) {
+        let node = edge.0;
         let mut actions = Vec::new();
         for lap in 0..laps {
             append_ring_read(
@@ -2884,7 +2884,7 @@ fn append_read_actions(
             }));
         }
         DataKind::Stream => {
-            let operation = if edge_index % 2 == 0 {
+            let operation = if edge_index.is_multiple_of(2) {
                 ActionOp::StreamRead {
                     path: path.to_owned(),
                     expected: payload.to_vec(),

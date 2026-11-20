@@ -282,7 +282,11 @@ fn programs() {
             .map(Program::Explorer)
             .chain(fleet::generate(seed, count).into_iter().map(Program::Fleet))
             .chain(http::generate(seed, count).into_iter().map(Program::Http))
-            .chain(provisioning::generate(seed, count).into_iter().map(Program::Provisioning))
+            .chain(
+                provisioning::generate(seed, count)
+                    .into_iter()
+                    .map(Program::Provisioning),
+            )
             .map(|program| SavedCase {
                 schema_version: SCHEMA_VERSION,
                 generator_version: GENERATOR_VERSION,

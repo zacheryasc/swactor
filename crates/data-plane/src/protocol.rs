@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use swactor::actor::ActorAddress;
-use swactor_transport::{CodecRegistry, JsonCodec, NetworkMessage};
+use swactor_transport::{CodecRegistry, NetworkMessage};
 
 use crate::blob::{BlobError, BlobLease, BlobMetadata, ContentDigest};
 use crate::byte_ring::{RingHandle, Role};
@@ -667,13 +667,13 @@ impl NetworkMessage for HostStreamIn {
 
 pub fn register_data_plane_codecs(registry: &mut CodecRegistry) {
     registry
-        .register::<HostSessionIn, _>(JsonCodec::default())
+        .register_json::<HostSessionIn>()
         .expect("unique codec registration");
     registry
-        .register::<ChildSessionIn, _>(JsonCodec::default())
+        .register_json::<ChildSessionIn>()
         .expect("unique codec registration");
     registry
-        .register::<HostStreamIn, _>(JsonCodec::default())
+        .register_json::<HostStreamIn>()
         .expect("unique codec registration");
     crate::namespace::register_namespace_codecs(registry);
     crate::blob_transfer::register_blob_transfer_codecs(registry);

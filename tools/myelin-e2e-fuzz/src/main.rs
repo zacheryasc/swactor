@@ -93,10 +93,10 @@ impl Options {
                 }
                 other => return Err(format!("unknown option {other:?}\n{USAGE}")),
             };
-            if let Some(selected) = selected {
-                if command.replace(selected).is_some() {
-                    return Err("select exactly one resource or cleanup command".to_owned());
-                }
+            if let Some(selected) = selected
+                && command.replace(selected).is_some()
+            {
+                return Err("select exactly one resource or cleanup command".to_owned());
             }
         }
         let command = command.ok_or_else(|| format!("a command is required\n{USAGE}"))?;

@@ -6,13 +6,13 @@ use distribution::registry_actor::{RegistryActor, RegistryView};
 use distribution::swim::actor::{MembershipChanged, MembershipVersions};
 use distribution::transport_bridge::{OutboxPeerDirectory, OutboxRouteBinder, RouteViewTransport};
 use distribution::types::MemberState;
-use std::sync::{RwLock, mpsc};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{RwLock, mpsc};
 use swactor::actor::ActorInterface;
 use swactor::runtime::{Ctx, RuntimeConfig, RuntimeParts};
 use swactor::std::StdExtension;
 use swactor_engine::{Engine, TaskSpawner, TokioBackend, TokioConfig};
-use swactor_transport::{CodecRemoteSink, JsonCodec, NetworkMessage, TransportRouter};
+use swactor_transport::{CodecRemoteSink, NetworkMessage, TransportRouter};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Application(u64);
@@ -129,9 +129,7 @@ impl EventNode {
         .unwrap();
         let node = driver.node_id();
         let mut codec = actor_codec_registry();
-        codec
-            .register::<Application, _>(JsonCodec::default())
-            .unwrap();
+        codec.register_json::<Application>().unwrap();
         let codec = Arc::new(codec);
         let router = Arc::new(TransportRouter::new());
         rt.set_remote_sink(Arc::new(CodecRemoteSink::new(
@@ -148,12 +146,10 @@ impl EventNode {
         // Transport membership uses event-mode consumers, not classic SWIM
         // incarnation resets. No protocol tick task is installed.
         let directory = rt
-            .spawn(DirectoryActor::new(
-                node,
-                peers.clone(),
-                routes.clone(),
-                binder,
-            ).with_event_dissemination())
+            .spawn(
+                DirectoryActor::new(node, peers.clone(), routes.clone(), binder)
+                    .with_event_dissemination(),
+            )
             .unwrap();
         let names: RegistryView = Arc::new(RwLock::new(Default::default()));
         let registry = rt
@@ -304,15 +300,30 @@ impl EventNode {
         let changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = changed.send(());
         });
-        self.rt.send_to(self.directory, DirectoryIn::WatchRoutes {
-            changed: Arc::downgrade(&changed),
-        }).unwrap();
-        self.rt.send_to(self.registry, RegistryIn::WatchName {
-            name: name.to_owned(),
-            changed: Arc::downgrade(&changed),
-        }).unwrap();
+        self.rt
+            .send_to(
+                self.directory,
+                DirectoryIn::WatchRoutes {
+                    changed: Arc::downgrade(&changed),
+                },
+            )
+            .unwrap();
+        self.rt
+            .send_to(
+                self.registry,
+                RegistryIn::WatchName {
+                    name: name.to_owned(),
+                    changed: Arc::downgrade(&changed),
+                },
+            )
+            .unwrap();
         while self.routes.read().unwrap().contains_key(&actor)
-            || self.names.read().unwrap().entries.iter()
+            || self
+                .names
+                .read()
+                .unwrap()
+                .entries
+                .iter()
                 .any(|entry| entry.name == name && !entry.tombstone)
         {
             changes.recv().expect("departure publication");
@@ -392,10 +403,14 @@ fn known_cluster_app_reconnect_rehandshakes_and_syncs_without_ticks() {
         a.send_application(&b, 100 + u64::from(round));
         assert_eq!(b.received.recv().unwrap(), 100 + u64::from(round));
         assert_eq!(a.connection(b_id).generation, current.generation);
-        a.rt.send_to(a.swim, SwimIn::TransportDisconnected {
-            peer: b_id,
-            generation: old.generation,
-        }).unwrap();
+        a.rt.send_to(
+            a.swim,
+            SwimIn::TransportDisconnected {
+                peer: b_id,
+                generation: old.generation,
+            },
+        )
+        .unwrap();
         a.expect_maps(b_actor, b_id, &b_name);
         assert!(a.membership.try_recv().is_err());
     }
@@ -494,7 +509,11 @@ fn explicit_leave_and_stable_identity_rejoin_preserve_source_revisions() {
     let a = EventNode::new(engine.task_spawner(), engine, rt);
     let (engine, rt) = node_engine();
     let b = EventNode::with_identity(
-        engine.task_spawner(), engine, rt, true, Some(SecretKey::from_bytes(&[73; 32])),
+        engine.task_spawner(),
+        engine,
+        rt,
+        true,
+        Some(SecretKey::from_bytes(&[73; 32])),
     );
     let a_id = a.driver.node_id();
     let b_id = b.driver.node_id();
@@ -511,7 +530,11 @@ fn explicit_leave_and_stable_identity_rejoin_preserve_source_revisions() {
 
     let (engine, rt) = node_engine();
     let replacement = EventNode::with_identity(
-        engine.task_spawner(), engine, rt, true, Some(SecretKey::from_bytes(&[73; 32])),
+        engine.task_spawner(),
+        engine,
+        rt,
+        true,
+        Some(SecretKey::from_bytes(&[73; 32])),
     );
     replacement.driver.join(&[a.driver.endpoint_addr()]);
     let current = a.expect_membership(b_id, MemberState::Alive);
@@ -524,15 +547,25 @@ fn explicit_leave_and_stable_identity_rejoin_preserve_source_revisions() {
     // Inject a delayed authenticated old-carrier leave and old reader eviction
     // into the real pump, then send an application frame on the replacement.
     let leave = MembershipGossip {
-        from: MembershipPeer { node_id: b_id, direct_addrs: Vec::new(), relay_url: None },
+        from: MembershipPeer {
+            node_id: b_id,
+            direct_addrs: Vec::new(),
+            relay_url: None,
+        },
         peers: Vec::new(),
         leaving: true,
     };
     a.driver.incoming.lock().push((
-        peer_addr(a_id), "swactor_dist::MembershipGossip".into(),
-        serde_json::to_vec(&leave).unwrap(), b_id, old_generation,
+        peer_addr(a_id),
+        "swactor_dist::MembershipGossip".into(),
+        serde_json::to_vec(&leave).unwrap(),
+        b_id,
+        old_generation,
     ));
-    a.driver.evict.lock().push(FailedConnection { node_id: b_id, generation: old_generation });
+    a.driver.evict.lock().push(FailedConnection {
+        node_id: b_id,
+        generation: old_generation,
+    });
     a.driver.wake.notify_one();
     a.send_application(&replacement, 99);
     assert_eq!(replacement.received.recv().unwrap(), 99);

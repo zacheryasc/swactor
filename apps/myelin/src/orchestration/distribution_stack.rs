@@ -42,6 +42,8 @@ pub(crate) struct DistributionActorAddrs {
     pub membership_fanout: ActorAddress,
 }
 
+type MembershipWatchers = Arc<ObservationMutex<Vec<Weak<dyn Fn() + Send + Sync>>>>;
+
 pub(crate) struct DistributionRuntimeStack {
     pub runtime: Runtime,
     /// The engine owning this runtime and its supporting I/O work.
@@ -56,7 +58,7 @@ pub(crate) struct DistributionRuntimeStack {
     pub directory_claims: DirectoryClaims,
     pub membership_mirror: Arc<Mutex<MemberList>>,
     membership_transitions: Arc<ObservationMutex<VecDeque<ObservedMembershipTransition>>>,
-    membership_watchers: Arc<ObservationMutex<Vec<Weak<dyn Fn() + Send + Sync>>>>,
+    membership_watchers: MembershipWatchers,
     pub actors: DistributionActorAddrs,
 }
 
@@ -443,7 +445,7 @@ struct MembershipFanout {
     directory: ActorAddress,
     mirror: Arc<Mutex<MemberList>>,
     transitions: Arc<ObservationMutex<VecDeque<ObservedMembershipTransition>>>,
-    watchers: Arc<ObservationMutex<Vec<Weak<dyn Fn() + Send + Sync>>>>,
+    watchers: MembershipWatchers,
 }
 
 impl ActorInterface for MembershipFanout {
@@ -492,8 +494,7 @@ mod tests {
     use swactor_engine::{Engine, SteppingBackend};
 
     fn node(id: NodeId) -> (Engine, SteppingBackend, DistributionRuntimeStack) {
-        let (parts, runtime, codec, router) =
-            DistributionRuntimeStack::build_runtime(|_| {}, None);
+        let (parts, runtime, codec, router) = DistributionRuntimeStack::build_runtime(|_| {}, None);
         let backend = SteppingBackend::new();
         let engine = Engine::new(parts, backend.clone()).unwrap();
         let stack = DistributionRuntimeStack::new_from_runtime(
@@ -564,7 +565,10 @@ mod tests {
             .unwrap();
         step(&backend);
         assert_eq!(
-            resolved.try_recv().expect("resolved control binding").binding,
+            resolved
+                .try_recv()
+                .expect("resolved control binding")
+                .binding,
             Some((current_actor, owner)),
             "cached pre-restart gossip must not restore the dead control actor"
         );

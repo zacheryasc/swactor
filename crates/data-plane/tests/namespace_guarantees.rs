@@ -2000,8 +2000,8 @@ fn retirement_retry_redrives_until_acknowledged() {
                 && let Some(reply_to) = reply_to
             {
                 self.retire_count.fetch_add(1, Ordering::SeqCst);
-                if self.acknowledge.load(Ordering::SeqCst) {
-                    if ctx
+                if self.acknowledge.load(Ordering::SeqCst)
+                    && ctx
                         .send(
                             reply_to,
                             DataDirectoryIn::SourceRetired {
@@ -2009,9 +2009,8 @@ fn retirement_retry_redrives_until_acknowledged() {
                             },
                         )
                         .is_ok()
-                    {
-                        self.acknowledgement_count.fetch_add(1, Ordering::SeqCst);
-                    }
+                {
+                    self.acknowledgement_count.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }
@@ -2127,7 +2126,7 @@ fn retirement_retries_do_not_amplify_with_directory_traffic() {
         .expect("tokio backend"),
     )
     .expect("directory engine");
-    let actor = DataDirectoryActor::recover(&state.store(), None, |record, _length| match record {
+    let actor = DataDirectoryActor::recover(state.store(), None, |record, _length| match record {
         SourceRecovery::Actor { actor, node, .. } => Ok((*actor, *node)),
         SourceRecovery::File { path } => Err(NamespaceError::SourceRecovery(format!(
             "test cannot recover file source {}",

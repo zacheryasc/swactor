@@ -37,7 +37,10 @@ impl Write for PlanDigest {
 }
 
 fn plan_reference(plan: &Plan) -> Result<PlanReference, Failure> {
-    let mut digest = PlanDigest { hash: Sha256::new(), bytes: 0 };
+    let mut digest = PlanDigest {
+        hash: Sha256::new(),
+        bytes: 0,
+    };
     serde_json::to_writer(&mut digest, plan).map_err(io_failure)?;
     Ok(PlanReference {
         file: "plan.json".into(),
@@ -49,12 +52,20 @@ fn plan_reference(plan: &Plan) -> Result<PlanReference, Failure> {
 
 pub(crate) fn save_plan(root: &Path, plan: &Plan) -> Result<(), Failure> {
     let path = root.join("plan.json");
-    let file = OpenOptions::new().write(true).create_new(true).open(&path).map_err(io_failure)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(io_failure)?;
     let mut output = std::io::BufWriter::new(file);
     serde_json::to_writer(&mut output, plan).map_err(io_failure)?;
     output.flush().map_err(io_failure)?;
     output.get_ref().sync_all().map_err(io_failure)?;
-    let mut permissions = output.get_ref().metadata().map_err(io_failure)?.permissions();
+    let mut permissions = output
+        .get_ref()
+        .metadata()
+        .map_err(io_failure)?
+        .permissions();
     permissions.set_readonly(true);
     fs::set_permissions(path, permissions).map_err(io_failure)
 }
@@ -124,7 +135,9 @@ impl Evidence {
             || fs::metadata(&saved).map_err(io_failure)?.len() != reference.bytes
             || sha256(&saved)? != reference.sha256
         {
-            return Err(io_failure("saved plan does not match admitted immutable plan"));
+            return Err(io_failure(
+                "saved plan does not match admitted immutable plan",
+            ));
         }
         let journal = OpenOptions::new()
             .create_new(true)
@@ -257,7 +270,10 @@ impl Evidence {
 
     pub fn intent(&mut self, case: &Case, step: &Step) -> Result<(), Failure> {
         // Action bytes and prerequisites live in the hash-bound immutable plan.
-        self.record("intent", serde_json::json!({"case":case.id,"step":step.id,"role":action_role(&step.action)}))
+        self.record(
+            "intent",
+            serde_json::json!({"case":case.id,"step":step.id,"role":action_role(&step.action)}),
+        )
     }
 
     pub fn reached(&mut self, case: &Case, step: &Step) -> Result<(), Failure> {
@@ -284,7 +300,11 @@ impl Evidence {
             .get_mut(&case.id)
             .ok_or_else(|| io_failure("unknown case ledger"))?;
         ledger.completed_steps.insert(step.id);
-        for key in coverage.iter().copied().chain(membership.then_some(Coverage::Startup)) {
+        for key in coverage
+            .iter()
+            .copied()
+            .chain(membership.then_some(Coverage::Startup))
+        {
             let state = ledger.coverage.entry(key).or_default();
             state.reached = true;
             state.completed = true;
@@ -311,7 +331,9 @@ impl Evidence {
                 }),
             ) {
                 let mut original = workload.err().unwrap_or_else(|| error.clone());
-                original.detail.push_str(&format!("; secondary evidence failure: {error}; report failure: {report}"));
+                original.detail.push_str(&format!(
+                    "; secondary evidence failure: {error}; report failure: {report}"
+                ));
                 return Err(original);
             }
         }
@@ -477,12 +499,18 @@ pub fn recover(path: &Path) -> Result<Recovery, Failure> {
         }
         if record.kind == "plan-reference" {
             if result.records != 0 || result.plan.is_some() {
-                return Err(io_failure("plan reference must be the initial journal record"));
+                return Err(io_failure(
+                    "plan reference must be the initial journal record",
+                ));
             }
-            let reference: PlanReference = serde_json::from_value(record.value.clone()).map_err(io_failure)?;
-            let root = path.parent().ok_or_else(|| io_failure("journal has no parent"))?;
+            let reference: PlanReference =
+                serde_json::from_value(record.value.clone()).map_err(io_failure)?;
+            let root = path
+                .parent()
+                .ok_or_else(|| io_failure("journal has no parent"))?;
             let saved = root.join("plan.json");
-            if reference.file != "plan.json" || reference.bytes > PLAN_LIMIT
+            if reference.file != "plan.json"
+                || reference.bytes > PLAN_LIMIT
                 || fs::metadata(&saved).map_err(io_failure)?.len() != reference.bytes
                 || sha256(&saved)? != reference.sha256
             {
@@ -589,23 +617,50 @@ pub(crate) mod tests {
         let length = 300_001;
         let mut binary_session = None;
         for step in &mut plan.cases[0].steps {
-            if let Action::Send { session, recipe: Recipe::Binary { length: size, offset, .. }, .. } = &mut step.action {
+            if let Action::Send {
+                session,
+                recipe:
+                    Recipe::Binary {
+                        length: size,
+                        offset,
+                        ..
+                    },
+                ..
+            } = &mut step.action
+            {
                 *size = length;
                 binary_session = Some((*session, *offset));
             }
-            if let Action::Expect { session, stdout, stderr, .. } = &mut step.action
+            if let Action::Expect {
+                session,
+                stdout,
+                stderr,
+                ..
+            } = &mut step.action
                 && binary_session.is_some_and(|(id, _)| *session == id)
             {
                 let offset = binary_session.unwrap().1;
-                *stdout = Expected::Bytes((0..length).map(|index| (index as u8).wrapping_add(offset)).collect());
-                *stderr = Expected::Bytes((0..length).rev().map(|index| (index as u8).wrapping_add(offset)).collect());
+                *stdout = Expected::Bytes(
+                    (0..length)
+                        .map(|index| (index as u8).wrapping_add(offset))
+                        .collect(),
+                );
+                *stderr = Expected::Bytes(
+                    (0..length)
+                        .rev()
+                        .map(|index| (index as u8).wrapping_add(offset))
+                        .collect(),
+                );
             }
         }
         crate::generate::validate(&plan).unwrap();
         assert!(serde_json::to_vec(&plan).unwrap().len() > RECORD_LIMIT);
         let mut too_small = plan.clone();
         too_small.limits.evidence_bytes = 1024 * 1024;
-        assert_eq!(crate::generate::validate(&too_small).unwrap_err().invariant, "plan-admission");
+        assert_eq!(
+            crate::generate::validate(&too_small).unwrap_err().invariant,
+            "plan-admission"
+        );
         let root = temporary();
         let rejected_artifact = root.join("inadmissible");
         let inputs = crate::case::Inputs {
@@ -616,7 +671,8 @@ pub(crate) mod tests {
         };
         assert_eq!(
             crate::supervisor::run(&too_small, &inputs, &rejected_artifact, &[], None)
-                .unwrap_err().invariant,
+                .unwrap_err()
+                .invariant,
             "plan-admission",
         );
         assert!(!rejected_artifact.exists());
@@ -626,14 +682,31 @@ pub(crate) mod tests {
             evidence.intent(&plan.cases[0], step).unwrap();
             evidence.complete(&plan.cases[0], step, &[]).unwrap();
         }
-        assert!(evidence.record("oversized", "x".repeat(RECORD_LIMIT)).is_err());
+        assert!(
+            evidence
+                .record("oversized", "x".repeat(RECORD_LIMIT))
+                .is_err()
+        );
         drop(evidence);
         let journal = root.join("journal.jsonl");
-        assert!(fs::read(&journal).unwrap().split(|byte| *byte == b'\n').all(|line| line.len() < RECORD_LIMIT));
+        assert!(
+            fs::read(&journal)
+                .unwrap()
+                .split(|byte| *byte == b'\n')
+                .all(|line| line.len() < RECORD_LIMIT)
+        );
         let recovered = recover(&journal).unwrap();
         assert!(recovered.pending.is_empty());
-        assert_eq!(recovered.plan.unwrap().sha256, sha256(&root.join("plan.json")).unwrap());
-        OpenOptions::new().append(true).open(&journal).unwrap().write_all(b"{\"sequence\":").unwrap();
+        assert_eq!(
+            recovered.plan.unwrap().sha256,
+            sha256(&root.join("plan.json")).unwrap()
+        );
+        OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap()
+            .write_all(b"{\"sequence\":")
+            .unwrap();
         let interrupted = recover(&journal).unwrap();
         assert!(interrupted.interrupted_tail);
         assert!(interrupted.plan.is_some());
@@ -660,9 +733,17 @@ pub(crate) mod tests {
         save_plan(&root, &plan).unwrap();
         let mut evidence = Evidence::new(&root, &plan).unwrap();
         let remaining = evidence.limit - evidence.bytes;
-        evidence.bytes("stdout", &vec![0; remaining as usize]).unwrap();
-        assert_eq!(evidence.bytes("stdout", &[1]).unwrap_err().invariant, "evidence-budget");
-        assert_eq!(evidence.record("next", ()).unwrap_err().invariant, "evidence-budget");
+        evidence
+            .bytes("stdout", &vec![0; remaining as usize])
+            .unwrap();
+        assert_eq!(
+            evidence.bytes("stdout", &[1]).unwrap_err().invariant,
+            "evidence-budget"
+        );
+        assert_eq!(
+            evidence.record("next", ()).unwrap_err().invariant,
+            "evidence-budget"
+        );
         drop(evidence);
         recover(&root.join("journal.jsonl")).unwrap();
         cleanup(root);
@@ -677,9 +758,24 @@ pub(crate) mod tests {
                 let case = &mut plan.cases[0];
                 case.nodes.truncate(2);
                 case.steps = vec![
-                    Step { id: 1, requires: vec![], action: Action::Start { node: 0 } },
-                    Step { id: 2, requires: vec![1], action: Action::Start { node: 1 } },
-                    Step { id: 3, requires: vec![2], action: Action::Membership { node: 1, alive: true } },
+                    Step {
+                        id: 1,
+                        requires: vec![],
+                        action: Action::Start { node: 0 },
+                    },
+                    Step {
+                        id: 2,
+                        requires: vec![1],
+                        action: Action::Start { node: 1 },
+                    },
+                    Step {
+                        id: 3,
+                        requires: vec![2],
+                        action: Action::Membership {
+                            node: 1,
+                            alive: true,
+                        },
+                    },
                 ];
                 case.required = BTreeSet::from([Coverage::Startup]);
                 case.baseline_nodes = BTreeSet::from([0, 1]);
@@ -694,10 +790,23 @@ pub(crate) mod tests {
                     if step.id != 3 || succeeded {
                         evidence.complete(case, step, &[]).unwrap();
                     } else {
-                        evidence.failure(&Failure::new(FailureClass::Product, "membership-freshness", "member", "stale observation").at(case.id, step.id)).unwrap();
+                        evidence
+                            .failure(
+                                &Failure::new(
+                                    FailureClass::Product,
+                                    "membership-freshness",
+                                    "member",
+                                    "stale observation",
+                                )
+                                .at(case.id, step.id),
+                            )
+                            .unwrap();
                     }
                 }
-                assert_eq!(evidence.ledger()[&case.id].coverage[&Coverage::Startup].completed, succeeded);
+                assert_eq!(
+                    evidence.ledger()[&case.id].coverage[&Coverage::Startup].completed,
+                    succeeded
+                );
                 assert_eq!(evidence.case_complete(case).is_ok(), succeeded);
                 drop(evidence);
                 cleanup(root);

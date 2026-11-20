@@ -16,8 +16,8 @@ use tokio::net::UnixStream;
 use crate::cli_terminal::{Event, EventSink, send_event, send_resize};
 use crate::local_control::{Listener, bind_at, check_directory};
 
-use super::support::{Directory, Random};
 use super::Failure;
+use super::support::{Directory, Random};
 
 pub const MAX_OPS: usize = 24;
 
@@ -43,14 +43,20 @@ pub enum TerminalNext {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
-    CheckDirectory { private: bool, mode: u32 },
+    CheckDirectory {
+        private: bool,
+        mode: u32,
+    },
     Bind,
     Connect,
     Inspect,
     Drop,
     Stale,
     Prepare(PathFault),
-    TerminalInput { fill: Option<Fill>, next: TerminalNext },
+    TerminalInput {
+        fill: Option<Fill>,
+        next: TerminalNext,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,14 +73,40 @@ pub struct Observation {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum StepObs {
-    Directory { ok: bool },
-    Bind { ok: bool, inode: Option<u64>, mode: Option<u32> },
-    Connect { ok: bool },
-    Inspect { exists: bool, socket: bool, mode: Option<u32>, inode: Option<u64> },
-    Drop { exists: bool, lock_exists: bool, valuable_exists: bool },
-    Stale { created: bool },
-    Prepare { applied: bool, preserved: bool },
-    TerminalInput { error: Option<String>, completed: Option<String>, retained: Option<String> },
+    Directory {
+        ok: bool,
+    },
+    Bind {
+        ok: bool,
+        inode: Option<u64>,
+        mode: Option<u32>,
+    },
+    Connect {
+        ok: bool,
+    },
+    Inspect {
+        exists: bool,
+        socket: bool,
+        mode: Option<u32>,
+        inode: Option<u64>,
+    },
+    Drop {
+        exists: bool,
+        lock_exists: bool,
+        valuable_exists: bool,
+    },
+    Stale {
+        created: bool,
+    },
+    Prepare {
+        applied: bool,
+        preserved: bool,
+    },
+    TerminalInput {
+        error: Option<String>,
+        completed: Option<String>,
+        retained: Option<String>,
+    },
 }
 
 impl Case {
@@ -99,7 +131,8 @@ impl Case {
     }
 
     pub fn observe(&self) -> Result<Observation, Failure> {
-        self.validate().map_err(|detail| Failure::new("invalid_case", detail))?;
+        self.validate()
+            .map_err(|detail| Failure::new("invalid_case", detail))?;
         let (engine, tasks, _runtime) = super::support::test_engine(1)
             .map_err(|error| Failure::new("switchboard.ipc-ownership", error))?;
         let slot: Arc<Mutex<Option<Result<Observation, Failure>>>> = Arc::new(Mutex::new(None));
@@ -126,7 +159,10 @@ impl Case {
             match op {
                 Op::CheckDirectory { private, mode } if *mode != 0o700 => {
                     let mut ops = self.ops.clone();
-                    ops[index] = Op::CheckDirectory { private: *private, mode: 0o700 };
+                    ops[index] = Op::CheckDirectory {
+                        private: *private,
+                        mode: 0o700,
+                    };
                     reduced.push(Self { ops });
                 }
                 Op::Prepare(_) => {}
@@ -167,10 +203,18 @@ fn observe_terminal_input(fill: Option<Fill>, next: TerminalNext) -> StepObs {
     let (mut sink, mut events, mut completion) = EventSink::test_channel(1);
     let mut size = TerminalSize { rows: 24, cols: 80 };
     match fill {
-        Some(Fill::Resize) => send_resize(&mut sink, &mut size, TerminalSize { rows: 30, cols: 100 })
-            .expect("fill resize event"),
-        Some(Fill::Input) => send_event(&mut sink, Event::Input(b"accepted".to_vec()))
-            .expect("fill input event"),
+        Some(Fill::Resize) => send_resize(
+            &mut sink,
+            &mut size,
+            TerminalSize {
+                rows: 30,
+                cols: 100,
+            },
+        )
+        .expect("fill resize event"),
+        Some(Fill::Input) => {
+            send_event(&mut sink, Event::Input(b"accepted".to_vec())).expect("fill input event")
+        }
         None => {}
     }
     let result = match next {
@@ -194,7 +238,11 @@ fn observe_terminal_input(fill: Option<Fill>, next: TerminalNext) -> StepObs {
         Ok(Event::Resize(_)) => Some("resize".to_owned()),
         Err(_) => None,
     };
-    StepObs::TerminalInput { error, completed, retained }
+    StepObs::TerminalInput {
+        error,
+        completed,
+        retained,
+    }
 }
 
 async fn observe_async(case: &Case) -> Result<Observation, Failure> {
@@ -205,36 +253,47 @@ async fn observe_async(case: &Case) -> Result<Observation, Failure> {
     for op in &case.ops {
         let step = match op {
             Op::CheckDirectory { private, mode } => {
-                fs::set_permissions(&paths.root, fs::Permissions::from_mode(*mode))
-                    .map_err(|error| Failure::new("switchboard.ipc-ownership", error.to_string()))?;
+                fs::set_permissions(&paths.root, fs::Permissions::from_mode(*mode)).map_err(
+                    |error| Failure::new("switchboard.ipc-ownership", error.to_string()),
+                )?;
                 let ok = check_directory(&paths.root, *private).is_ok();
                 // Restore the owned root for subsequent endpoint operations.
-                fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700))
-                    .map_err(|error| Failure::new("switchboard.ipc-ownership", error.to_string()))?;
+                fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).map_err(
+                    |error| Failure::new("switchboard.ipc-ownership", error.to_string()),
+                )?;
                 StepObs::Directory { ok }
             }
-            Op::Bind => {
-                match bind_at(paths.socket.clone()).await {
-                    Ok(bound) => {
-                        let metadata = fs::symlink_metadata(&paths.socket)
-                            .map_err(|error| Failure::new("switchboard.ipc-ownership", error.to_string()))?;
-                        listener = Some(bound);
-                        StepObs::Bind {
-                            ok: true,
-                            inode: Some(metadata.ino()),
-                            mode: Some(metadata.permissions().mode() & 0o777),
-                        }
+            Op::Bind => match bind_at(paths.socket.clone()).await {
+                Ok(bound) => {
+                    let metadata = fs::symlink_metadata(&paths.socket).map_err(|error| {
+                        Failure::new("switchboard.ipc-ownership", error.to_string())
+                    })?;
+                    listener = Some(bound);
+                    StepObs::Bind {
+                        ok: true,
+                        inode: Some(metadata.ino()),
+                        mode: Some(metadata.permissions().mode() & 0o777),
                     }
-                    Err(_) => StepObs::Bind { ok: false, inode: None, mode: None },
                 }
-            }
-            Op::Connect => StepObs::Connect { ok: UnixStream::connect(&paths.socket).await.is_ok() },
+                Err(_) => StepObs::Bind {
+                    ok: false,
+                    inode: None,
+                    mode: None,
+                },
+            },
+            Op::Connect => StepObs::Connect {
+                ok: UnixStream::connect(&paths.socket).await.is_ok(),
+            },
             Op::Inspect => {
                 let metadata = fs::symlink_metadata(&paths.socket).ok();
                 StepObs::Inspect {
                     exists: metadata.is_some(),
-                    socket: metadata.as_ref().is_some_and(|metadata| metadata.file_type().is_socket()),
-                    mode: metadata.as_ref().map(|metadata| metadata.permissions().mode() & 0o777),
+                    socket: metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.file_type().is_socket()),
+                    mode: metadata
+                        .as_ref()
+                        .map(|metadata| metadata.permissions().mode() & 0o777),
                     inode: metadata.as_ref().map(MetadataExt::ino),
                 }
             }
@@ -247,11 +306,13 @@ async fn observe_async(case: &Case) -> Result<Observation, Failure> {
                 }
             }
             Op::Stale => {
-                let created = if listener.is_none() && fs::symlink_metadata(&paths.socket).is_err() {
+                let created = if listener.is_none() && fs::symlink_metadata(&paths.socket).is_err()
+                {
                     match StdListener::bind(&paths.socket) {
                         Ok(bound) => {
                             drop(bound);
-                            fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600)).is_ok()
+                            fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))
+                                .is_ok()
                         }
                         Err(_) => false,
                     }
@@ -266,22 +327,40 @@ async fn observe_async(case: &Case) -> Result<Observation, Failure> {
                     let _ = fs::remove_file(&paths.valuable);
                     match fault {
                         PathFault::File => fs::write(&paths.socket, b"keep").is_ok(),
-                        PathFault::Symlink => fs::write(&paths.valuable, b"valuable").is_ok()
-                            && std::os::unix::fs::symlink(&paths.valuable, &paths.socket).is_ok(),
-                        PathFault::SocketMode0644 => StdListener::bind(&paths.socket).is_ok() && {
-                            fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o644)).is_ok()
-                        },
+                        PathFault::Symlink => {
+                            fs::write(&paths.valuable, b"valuable").is_ok()
+                                && std::os::unix::fs::symlink(&paths.valuable, &paths.socket)
+                                    .is_ok()
+                        }
+                        PathFault::SocketMode0644 => {
+                            StdListener::bind(&paths.socket).is_ok() && {
+                                fs::set_permissions(
+                                    &paths.socket,
+                                    fs::Permissions::from_mode(0o644),
+                                )
+                                .is_ok()
+                            }
+                        }
                     }
                 } else {
                     false
                 };
                 let preserved = if applied {
                     match fault {
-                        PathFault::File => fs::read(&paths.socket).is_ok_and(|bytes| bytes == b"keep"),
-                        PathFault::Symlink => fs::read(&paths.valuable).is_ok_and(|bytes| bytes == b"valuable")
-                            && fs::symlink_metadata(&paths.socket).is_ok_and(|metadata| metadata.file_type().is_symlink()),
-                        PathFault::SocketMode0644 => fs::symlink_metadata(&paths.socket).is_ok_and(|metadata|
-                            metadata.file_type().is_socket() && metadata.permissions().mode() & 0o777 == 0o644),
+                        PathFault::File => {
+                            fs::read(&paths.socket).is_ok_and(|bytes| bytes == b"keep")
+                        }
+                        PathFault::Symlink => {
+                            fs::read(&paths.valuable).is_ok_and(|bytes| bytes == b"valuable")
+                                && fs::symlink_metadata(&paths.socket)
+                                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                        }
+                        PathFault::SocketMode0644 => {
+                            fs::symlink_metadata(&paths.socket).is_ok_and(|metadata| {
+                                metadata.file_type().is_socket()
+                                    && metadata.permissions().mode() & 0o777 == 0o644
+                            })
+                        }
                     }
                 } else {
                     true
@@ -311,30 +390,49 @@ enum PathState {
 
 fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
     if observation.steps.len() != case.ops.len() {
-        return Err(Failure::new("switchboard.ipc-ownership", "observation count does not match the program"));
+        return Err(Failure::new(
+            "switchboard.ipc-ownership",
+            "observation count does not match the program",
+        ));
     }
     if !observation.cleanup_removed_directory {
-        return Err(Failure::new("switchboard.ipc-ownership", "owned endpoint directory was not removed"));
+        return Err(Failure::new(
+            "switchboard.ipc-ownership",
+            "owned endpoint directory was not removed",
+        ));
     }
     let mut state = PathState::Absent;
     let mut fault_kind = None;
     let mut owned_inode = None;
     let mut lock_seen = false;
     for (index, (op, observed)) in case.ops.iter().zip(&observation.steps).enumerate() {
-        let fail = |detail: &str| Failure::new("switchboard.ipc-ownership", format!("step {index}: {detail}"));
+        let fail = |detail: &str| {
+            Failure::new(
+                "switchboard.ipc-ownership",
+                format!("step {index}: {detail}"),
+            )
+        };
         match (op, observed) {
             (Op::CheckDirectory { private, mode }, StepObs::Directory { ok }) => {
                 let expected = mode & 0o700 == 0o700
-                    && if *private { mode & 0o077 == 0 } else { mode & 0o022 == 0 };
+                    && if *private {
+                        mode & 0o077 == 0
+                    } else {
+                        mode & 0o022 == 0
+                    };
                 if *ok != expected {
-                    return Err(fail("directory ownership/permission decision differs from the model"));
+                    return Err(fail(
+                        "directory ownership/permission decision differs from the model",
+                    ));
                 }
             }
             (Op::Bind, StepObs::Bind { ok, inode, mode }) => {
                 lock_seen = true;
                 let expected = matches!(state, PathState::Absent | PathState::Stale);
                 if *ok != expected {
-                    return Err(fail("bind decision differs from the verified endpoint model"));
+                    return Err(fail(
+                        "bind decision differs from the verified endpoint model",
+                    ));
                 }
                 if expected {
                     if mode != &Some(0o600) {
@@ -346,23 +444,41 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
             }
             (Op::Connect, StepObs::Connect { ok }) => {
                 if *ok != (state == PathState::Live) {
-                    return Err(fail("connect decision differs from the verified endpoint model"));
+                    return Err(fail(
+                        "connect decision differs from the verified endpoint model",
+                    ));
                 }
             }
-            (Op::Inspect, StepObs::Inspect { exists, socket, mode, inode }) => {
+            (
+                Op::Inspect,
+                StepObs::Inspect {
+                    exists,
+                    socket,
+                    mode,
+                    inode,
+                },
+            ) => {
                 let expected_exists = state != PathState::Absent;
                 let expected_socket = matches!(state, PathState::Stale | PathState::Live)
-                    || matches!(fault_kind, Some(PathFault::SocketMode0644)) && state == PathState::Fault;
+                    || matches!(fault_kind, Some(PathFault::SocketMode0644))
+                        && state == PathState::Fault;
                 if *exists != expected_exists || *socket != expected_socket {
-                    return Err(fail("endpoint presence/type differs from the verified endpoint model"));
+                    return Err(fail(
+                        "endpoint presence/type differs from the verified endpoint model",
+                    ));
                 }
-                if state == PathState::Live {
-                    if mode != &Some(0o600) || inode != &owned_inode {
-                        return Err(fail("owned live endpoint inode/mode changed"));
-                    }
+                if state == PathState::Live && (mode != &Some(0o600) || inode != &owned_inode) {
+                    return Err(fail("owned live endpoint inode/mode changed"));
                 }
             }
-            (Op::Drop, StepObs::Drop { exists, lock_exists, valuable_exists }) => {
+            (
+                Op::Drop,
+                StepObs::Drop {
+                    exists,
+                    lock_exists,
+                    valuable_exists,
+                },
+            ) => {
                 let expected_exists = matches!(state, PathState::Stale | PathState::Fault);
                 if *exists != expected_exists {
                     return Err(fail("listener drop changed an endpoint it did not own"));
@@ -370,8 +486,12 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                 if *lock_exists != lock_seen {
                     return Err(fail("lock file retention differs from the endpoint model"));
                 }
-                if matches!(state, PathState::Fault) && !*valuable_exists
-                    && case.ops.iter().any(|op| matches!(op, Op::Prepare(PathFault::Symlink)))
+                if matches!(state, PathState::Fault)
+                    && !*valuable_exists
+                    && case
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Op::Prepare(PathFault::Symlink)))
                 {
                     return Err(fail("drop removed a foreign symlink target"));
                 }
@@ -385,9 +505,18 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                 if *created != expected {
                     return Err(fail("stale endpoint preparation differs from the model"));
                 }
-                if expected { state = PathState::Stale; }
+                if expected {
+                    state = PathState::Stale;
+                }
             }
-            (Op::TerminalInput { fill, next }, StepObs::TerminalInput { error, completed, retained }) => {
+            (
+                Op::TerminalInput { fill, next },
+                StepObs::TerminalInput {
+                    error,
+                    completed,
+                    retained,
+                },
+            ) => {
                 let expected_error = match (next, fill.is_some()) {
                     (TerminalNext::Disconnect, _) => Some("broken_pipe".to_owned()),
                     (_, true) => Some("would_block".to_owned()),
@@ -405,8 +534,16 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                     (None, TerminalNext::Ordinary) => Some("input:[110, 101, 120, 116]".to_owned()),
                     (None, TerminalNext::Disconnect) => None,
                 };
-                if error != &expected_error || completed != &expected_completed || retained != &expected_retained {
-                    return Err(Failure::new("switchboard.input-overflow", format!("step {index}: bounded input admission/disconnect decision differs from the model")));
+                if error != &expected_error
+                    || completed != &expected_completed
+                    || retained != &expected_retained
+                {
+                    return Err(Failure::new(
+                        "switchboard.input-overflow",
+                        format!(
+                            "step {index}: bounded input admission/disconnect decision differs from the model"
+                        ),
+                    ));
                 }
             }
             (Op::Prepare(_), StepObs::Prepare { applied, preserved }) => {
@@ -430,82 +567,134 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
 
 pub fn seeds() -> Vec<Case> {
     vec![
-        Case { ops: vec![
-            Op::Bind,
-            Op::Inspect,
-            Op::Connect,
-            Op::Bind,
-            Op::Drop,
-            Op::Connect,
-            Op::Inspect,
-            Op::Bind,
-            Op::Drop,
-        ] },
-        Case { ops: vec![
-            Op::Stale,
-            Op::Connect,
-            Op::Bind,
-            Op::Connect,
-            Op::Drop,
-        ] },
-        Case { ops: vec![
-            Op::Prepare(PathFault::File),
-            Op::Bind,
-            Op::Connect,
-            Op::Inspect,
-            Op::Drop,
-        ] },
-        Case { ops: vec![
-            Op::Prepare(PathFault::Symlink),
-            Op::Bind,
-            Op::Inspect,
-        ] },
-        Case { ops: vec![
-            Op::Prepare(PathFault::SocketMode0644),
-            Op::Bind,
-            Op::Inspect,
-        ] },
-        Case { ops: vec![
-            Op::CheckDirectory { private: true, mode: 0o700 },
-            Op::CheckDirectory { private: false, mode: 0o755 },
-            Op::CheckDirectory { private: true, mode: 0o770 },
-            Op::CheckDirectory { private: true, mode: 0o777 },
-            Op::CheckDirectory { private: true, mode: 0o500 },
-        ] },
-        Case { ops: vec![Op::TerminalInput { fill: Some(Fill::Resize), next: TerminalNext::Disconnect }] },
-        Case { ops: vec![Op::TerminalInput { fill: None, next: TerminalNext::Disconnect }] },
-        Case { ops: vec![Op::TerminalInput { fill: Some(Fill::Input), next: TerminalNext::Ordinary }] },
-        Case { ops: vec![Op::TerminalInput { fill: None, next: TerminalNext::CtrlC }] },
-        Case { ops: vec![Op::TerminalInput { fill: Some(Fill::Input), next: TerminalNext::CtrlC }] },
+        Case {
+            ops: vec![
+                Op::Bind,
+                Op::Inspect,
+                Op::Connect,
+                Op::Bind,
+                Op::Drop,
+                Op::Connect,
+                Op::Inspect,
+                Op::Bind,
+                Op::Drop,
+            ],
+        },
+        Case {
+            ops: vec![Op::Stale, Op::Connect, Op::Bind, Op::Connect, Op::Drop],
+        },
+        Case {
+            ops: vec![
+                Op::Prepare(PathFault::File),
+                Op::Bind,
+                Op::Connect,
+                Op::Inspect,
+                Op::Drop,
+            ],
+        },
+        Case {
+            ops: vec![Op::Prepare(PathFault::Symlink), Op::Bind, Op::Inspect],
+        },
+        Case {
+            ops: vec![
+                Op::Prepare(PathFault::SocketMode0644),
+                Op::Bind,
+                Op::Inspect,
+            ],
+        },
+        Case {
+            ops: vec![
+                Op::CheckDirectory {
+                    private: true,
+                    mode: 0o700,
+                },
+                Op::CheckDirectory {
+                    private: false,
+                    mode: 0o755,
+                },
+                Op::CheckDirectory {
+                    private: true,
+                    mode: 0o770,
+                },
+                Op::CheckDirectory {
+                    private: true,
+                    mode: 0o777,
+                },
+                Op::CheckDirectory {
+                    private: true,
+                    mode: 0o500,
+                },
+            ],
+        },
+        Case {
+            ops: vec![Op::TerminalInput {
+                fill: Some(Fill::Resize),
+                next: TerminalNext::Disconnect,
+            }],
+        },
+        Case {
+            ops: vec![Op::TerminalInput {
+                fill: None,
+                next: TerminalNext::Disconnect,
+            }],
+        },
+        Case {
+            ops: vec![Op::TerminalInput {
+                fill: Some(Fill::Input),
+                next: TerminalNext::Ordinary,
+            }],
+        },
+        Case {
+            ops: vec![Op::TerminalInput {
+                fill: None,
+                next: TerminalNext::CtrlC,
+            }],
+        },
+        Case {
+            ops: vec![Op::TerminalInput {
+                fill: Some(Fill::Input),
+                next: TerminalNext::CtrlC,
+            }],
+        },
     ]
 }
 
 pub fn generate(seed: u64, count: usize) -> Vec<Case> {
     let mut random = Random(seed | 1);
-    (0..count).map(|_| {
-        let mut ops = Vec::new();
-        for _ in 0..1 + random.below(8) {
-            ops.push(match random.below(7) {
-                0 => Op::Bind,
-                1 => Op::Connect,
-                2 => Op::Inspect,
-                3 => Op::Drop,
-                4 => Op::Stale,
-                5 => Op::Prepare(match random.below(3) {
-                    0 => PathFault::File,
-                    1 => PathFault::Symlink,
-                    _ => PathFault::SocketMode0644,
-                }),
-                _ => Op::TerminalInput {
-                    fill: if random.below(3) == 0 { None } else { Some(if random.below(2) == 0 { Fill::Resize } else { Fill::Input }) },
-                    next: match random.below(3) {
-                        0 => TerminalNext::Disconnect,
-                        1 => TerminalNext::Ordinary,
-                        _ => TerminalNext::CtrlC,
+    (0..count)
+        .map(|_| {
+            let mut ops = Vec::new();
+            for _ in 0..1 + random.below(8) {
+                ops.push(match random.below(7) {
+                    0 => Op::Bind,
+                    1 => Op::Connect,
+                    2 => Op::Inspect,
+                    3 => Op::Drop,
+                    4 => Op::Stale,
+                    5 => Op::Prepare(match random.below(3) {
+                        0 => PathFault::File,
+                        1 => PathFault::Symlink,
+                        _ => PathFault::SocketMode0644,
+                    }),
+                    _ => Op::TerminalInput {
+                        fill: if random.below(3) == 0 {
+                            None
+                        } else {
+                            Some(if random.below(2) == 0 {
+                                Fill::Resize
+                            } else {
+                                Fill::Input
+                            })
+                        },
+                        next: match random.below(3) {
+                            0 => TerminalNext::Disconnect,
+                            1 => TerminalNext::Ordinary,
+                            _ => TerminalNext::CtrlC,
+                        },
                     },
-                },
-            });
-        }
-        Case { ops }
-    }).collect()
+                });
+            }
+            Case { ops }
+        })
+        .collect()
 }

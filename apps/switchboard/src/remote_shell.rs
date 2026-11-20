@@ -8,14 +8,14 @@ use distribution::types::MemberState;
 #[cfg(not(test))]
 use iroh::PublicKey;
 #[cfg(not(test))]
-use iroh::{EndpointAddr, RelayUrl};
-#[cfg(not(test))]
 use iroh::endpoint::Connection;
+#[cfg(not(test))]
+use iroh::{EndpointAddr, RelayUrl};
 use iroh_driver::IrohDriver;
 use swactor_engine::{BlockingWorkSender, EngineHandle, TaskSpawner};
 use swactor_process::{
-    ExitStatus, ProcessOutput, ProcessOutputStream, ProcessSpec, ProcessStdin,
-    TerminalInput, TerminalSize, spawn_process_stream, spawn_terminal_stream,
+    ExitStatus, ProcessOutput, ProcessOutputStream, ProcessSpec, ProcessStdin, TerminalInput,
+    TerminalSize, spawn_process_stream, spawn_terminal_stream,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -49,8 +49,14 @@ impl Service {
     #[cfg(not(test))]
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let mut listener = if self.driver.node_id().0 == *self.operator.as_bytes() {
-            Some(local_control::bind(self.operator).await.context("start operator control socket")?)
-        } else { None };
+            Some(
+                local_control::bind(self.operator)
+                    .await
+                    .context("start operator control socket")?,
+            )
+        } else {
+            None
+        };
         let mut ingress = self.driver.ingress_changed();
         loop {
             for (peer, connection) in self.driver.drain_accepted_for_alpn(ALPN) {
@@ -94,30 +100,56 @@ impl Service {
         }
     }
 
-    pub(crate) async fn request(&self, recv: &mut (impl AsyncRead + Unpin), send: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-        let request = self.clock.timeout(Duration::from_secs(10), read_frame(recv)).await
-            .map_err(|_| anyhow::anyhow!("shell request timed out"))??.context("shell request closed")?;
+    pub(crate) async fn request(
+        &self,
+        recv: &mut (impl AsyncRead + Unpin),
+        send: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
+        let request = self
+            .clock
+            .timeout(Duration::from_secs(10), read_frame(recv))
+            .await
+            .map_err(|_| anyhow::anyhow!("shell request timed out"))??
+            .context("shell request closed")?;
         let (target, size, exec) = match request {
-            Frame::Describe => { write_frame(send, &Frame::Name(self.name.clone())).await?; return Ok(()); }
+            Frame::Describe => {
+                write_frame(send, &Frame::Name(self.name.clone())).await?;
+                return Ok(());
+            }
             Frame::Open { target } => (target, None, None),
             Frame::OpenTerminal { target, size } => (target, Some(size), None),
-            Frame::Exec { target, program, args } => (target, None, Some((program, args))),
+            Frame::Exec {
+                target,
+                program,
+                args,
+            } => (target, None, Some((program, args))),
             _ => bail!("expected a shell or exec open request"),
         };
-        ensure!(target == self.driver.listen_addr(), "shell request targets another node");
+        ensure!(
+            target == self.driver.listen_addr(),
+            "shell request targets another node"
+        );
         let spec = match exec {
             Some((command, args)) => ProcessSpec {
-                command, args, env: Default::default(), working_dir: None,
+                command,
+                args,
+                env: Default::default(),
+                working_dir: None,
                 label: Some("remote-exec".to_owned()),
             },
             None => shell_spec(&self.shell, size.is_some()),
         };
-        let mut session = start_session(
-            self.clock.blocking_work_sender(), spec, size,
-        )?;
-        match session.events.recv().await.context("remote shell ended before starting")? {
+        let mut session = start_session(self.clock.blocking_work_sender(), spec, size)?;
+        match session
+            .events
+            .recv()
+            .await
+            .context("remote shell ended before starting")?
+        {
             ProcessOutput::Started { .. } => {}
-            ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error } => bail!("{error}"),
+            ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error } => {
+                bail!("{error}")
+            }
             _ => bail!("remote shell ended before starting"),
         }
         write_frame(send, &Frame::Ready).await?;
@@ -135,68 +167,104 @@ impl Service {
         if let Some(relay) = &self.relay {
             address = address.with_relay_url(relay.clone());
         }
-        Ok(self.clock.timeout(Duration::from_secs(10),
-            self.driver.endpoint().connect(address, ALPN)
-        ).await.map_err(|_| anyhow::anyhow!("remote node connection timed out"))??)
+        Ok(self
+            .clock
+            .timeout(
+                Duration::from_secs(10),
+                self.driver.endpoint().connect(address, ALPN),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("remote node connection timed out"))??)
     }
 
     #[cfg(not(test))]
     async fn describe(&self, peer: PublicKey) -> Result<String> {
         let connection = ConnectionGuard(self.dial(peer).await?);
-        self.clock.timeout(Duration::from_secs(3), async {
-            let (mut send, mut recv) = connection.0.open_bi().await?;
-            write_frame(&mut send, &Frame::Describe).await?;
-            match read_frame(&mut recv).await? {
-                Some(Frame::Name(name)) => Ok(name),
-                Some(Frame::Error(error)) => bail!("{error}"),
-                _ => bail!("invalid node description"),
-            }
-        }).await.map_err(|_| anyhow::anyhow!("node description timed out"))?
+        self.clock
+            .timeout(Duration::from_secs(3), async {
+                let (mut send, mut recv) = connection.0.open_bi().await?;
+                write_frame(&mut send, &Frame::Describe).await?;
+                match read_frame(&mut recv).await? {
+                    Some(Frame::Name(name)) => Ok(name),
+                    Some(Frame::Error(error)) => bail!("{error}"),
+                    _ => bail!("invalid node description"),
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("node description timed out"))?
     }
 
     #[cfg(not(test))]
     async fn resolve(&self, target: &str) -> Result<PublicKey> {
-        if let Ok(peer) = target.parse::<PublicKey>() { return Ok(peer); }
-        let names = self.names.as_ref().context("name selection requires the operator")?;
+        if let Ok(peer) = target.parse::<PublicKey>() {
+            return Ok(peer);
+        }
+        let names = self
+            .names
+            .as_ref()
+            .context("name selection requires the operator")?;
         if let Some(peer) = names.lookup(target) {
             return Ok(peer);
         }
-        let peers: Vec<_> = self.membership.borrow().iter()
-            .filter(|(peer, state)| **state == MemberState::Alive && **peer != self.driver.node_id())
-            .map(|(peer, _)| *peer).collect();
+        let peers: Vec<_> = self
+            .membership
+            .borrow()
+            .iter()
+            .filter(|(peer, state)| {
+                **state == MemberState::Alive && **peer != self.driver.node_id()
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
         let mut found = None;
         for peer in peers {
             let peer = PublicKey::from_bytes(&peer.0)?;
-            if let Ok(name) = self.describe(peer).await {
-                if name == target {
-                    ensure!(found.is_none(), "multiple nodes named {target}; use the full public node ID");
-                    found = Some(peer);
-                }
+            if let Ok(name) = self.describe(peer).await
+                && name == target
+            {
+                ensure!(
+                    found.is_none(),
+                    "multiple nodes named {target}; use the full public node ID"
+                );
+                found = Some(peer);
             }
         }
-        let peer = found.with_context(|| format!("no reachable node named {target}; check the dashboard or use its public node ID"))?;
+        let peer = found.with_context(|| {
+            format!(
+                "no reachable node named {target}; check the dashboard or use its public node ID"
+            )
+        })?;
         self.update_name(target.to_owned(), Some(peer)).await?;
         Ok(peer)
     }
 
     #[cfg(not(test))]
     async fn update_name(&self, name: String, peer: Option<PublicKey>) -> Result<()> {
-        let names = self.names.as_ref().context("name changes require the operator")?.clone();
+        let names = self
+            .names
+            .as_ref()
+            .context("name changes require the operator")?
+            .clone();
         let (done, receive) = tokio::sync::oneshot::channel();
-        self.clock.blocking_work_sender().submit(Box::new(move || {
-            let result = match peer {
-                Some(peer) => names.remember(name, peer).map(|_| ()),
-                None => names.forget(&name),
-            };
-            let _ = done.send(result);
-        })).map_err(|_| anyhow::anyhow!("operator engine stopped before persisting the name"))?;
+        self.clock
+            .blocking_work_sender()
+            .submit(Box::new(move || {
+                let result = match peer {
+                    Some(peer) => names.remember(name, peer).map(|_| ()),
+                    None => names.forget(&name),
+                };
+                let _ = done.send(result);
+            }))
+            .map_err(|_| anyhow::anyhow!("operator engine stopped before persisting the name"))?;
         receive.await.context("operator name persistence stopped")?
     }
 
     #[cfg(not(test))]
     async fn local_session(&self, mut stream: LocalStream) -> Result<()> {
         let result = async {
-            let mut request = self.clock.timeout(Duration::from_secs(10), read_frame(&mut stream)).await
+            let mut request = self
+                .clock
+                .timeout(Duration::from_secs(10), read_frame(&mut stream))
+                .await
                 .map_err(|_| anyhow::anyhow!("local shell request timed out"))??
                 .context("local shell request closed")?;
             let (target, terminal) = match &mut request {
@@ -222,7 +290,8 @@ impl Service {
                 result = forward_input(&mut local_read, &mut send, terminal) => result,
                 result = self.forward_output(&mut recv, &mut local_write) => result,
             }
-        }.await;
+        }
+        .await;
         if let Err(error) = result {
             write_frame(&mut stream, &error_frame(error)).await?;
         }
@@ -230,16 +299,25 @@ impl Service {
     }
 
     pub(crate) async fn await_startup<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-        &self, remote: &mut R, local: &mut W,
+        &self,
+        remote: &mut R,
+        local: &mut W,
     ) -> Result<()> {
         // One absolute admission deadline; watchdog ticks borrow the same read,
         // including any partially consumed header or payload.
-        let admission = self.clock.timeout(Duration::from_secs(30), read_frame(remote));
+        let admission = self
+            .clock
+            .timeout(Duration::from_secs(30), read_frame(remote));
         tokio::pin!(admission);
         loop {
-            match self.clock.timeout(Duration::from_secs(1), &mut admission).await {
+            match self
+                .clock
+                .timeout(Duration::from_secs(1), &mut admission)
+                .await
+            {
                 Ok(result) => {
-                    let frame = result.map_err(|_| anyhow::anyhow!("remote shell startup timed out"))??
+                    let frame = result
+                        .map_err(|_| anyhow::anyhow!("remote shell startup timed out"))??
                         .context("remote shell disconnected during startup")?;
                     return match frame {
                         Frame::Ready => Ok(()),
@@ -253,22 +331,35 @@ impl Service {
     }
 
     pub(crate) async fn forward_output<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-        &self, remote: &mut R, local: &mut W,
+        &self,
+        remote: &mut R,
+        local: &mut W,
     ) -> Result<()> {
         loop {
             let incoming = read_frame(remote);
             tokio::pin!(incoming);
             let frame = loop {
-                match self.clock.timeout(Duration::from_secs(1), &mut incoming).await {
+                match self
+                    .clock
+                    .timeout(Duration::from_secs(1), &mut incoming)
+                    .await
+                {
                     Ok(result) => break result?.context("remote shell disconnected")?,
                     Err(_) => write_frame(local, &Frame::Ping).await?,
                 }
             };
             let done = matches!(frame, Frame::Exit(_) | Frame::Error(_));
-            ensure!(matches!(frame, Frame::Stdout(_) | Frame::Stderr(_) | Frame::Exit(_) | Frame::Error(_)),
-                "invalid remote shell output");
+            ensure!(
+                matches!(
+                    frame,
+                    Frame::Stdout(_) | Frame::Stderr(_) | Frame::Exit(_) | Frame::Error(_)
+                ),
+                "invalid remote shell output"
+            );
             write_frame(local, &frame).await?;
-            if done { return Ok(()); }
+            if done {
+                return Ok(());
+            }
         }
     }
 }
@@ -277,18 +368,39 @@ pub(crate) fn shell_spec(shell: &str, terminal: bool) -> ProcessSpec {
     let args: &[&str] = if cfg!(windows) {
         if terminal {
             &[
-                "-NoLogo", "-NoProfile", "-NoExit", "-Command",
+                "-NoLogo",
+                "-NoProfile",
+                "-NoExit",
+                "-Command",
                 "Set-PSReadLineOption -EditMode Emacs; \
                  if ((Get-Command Set-PSReadLineOption).Parameters.ContainsKey('PredictionSource')) { \
                  Set-PSReadLineOption -PredictionSource None }",
             ]
+        } else {
+            &[
+                "-NoLogo",
+                "-NoProfile",
+                "-InputFormat",
+                "Text",
+                "-OutputFormat",
+                "Text",
+                "-Command",
+                "-",
+            ]
         }
-        else { &["-NoLogo", "-NoProfile", "-InputFormat", "Text", "-OutputFormat", "Text", "-Command", "-"] }
-    } else if terminal { &["-i"] } else { &[] };
+    } else if terminal {
+        &["-i"]
+    } else {
+        &[]
+    };
     ProcessSpec {
         command: shell.to_owned(),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-        env: if terminal { [("TERM".to_owned(), "xterm-256color".to_owned())].into() } else { Default::default() },
+        env: if terminal {
+            [("TERM".to_owned(), "xterm-256color".to_owned())].into()
+        } else {
+            Default::default()
+        },
         working_dir: None,
         label: Some("remote-shell".to_owned()),
     }
@@ -310,7 +422,10 @@ impl ShellInput {
     #[cfg(all(test, unix))]
     pub(crate) async fn resize(&mut self, size: TerminalSize) -> io::Result<()> {
         match self {
-            Self::Pipe(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "pipe session has no terminal size")),
+            Self::Pipe(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pipe session has no terminal size",
+            )),
             Self::Terminal(input) => input.resize(size).await,
         }
     }
@@ -320,7 +435,9 @@ impl ShellInput {
 struct ConnectionGuard(Connection);
 #[cfg(not(test))]
 impl Drop for ConnectionGuard {
-    fn drop(&mut self) { self.0.close(0u32.into(), b"shell request complete"); }
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"shell request complete");
+    }
 }
 
 pub(crate) struct ShellSession {
@@ -329,18 +446,24 @@ pub(crate) struct ShellSession {
 }
 
 pub(crate) fn start_session(
-    blocking: BlockingWorkSender, spec: ProcessSpec, size: Option<TerminalSize>,
+    blocking: BlockingWorkSender,
+    spec: ProcessSpec,
+    size: Option<TerminalSize>,
 ) -> Result<ShellSession> {
     let (events, input) = match size {
         Some(size) => spawn_terminal_stream(&blocking, spec, size)
             .map(|(events, input)| (events, ShellInput::Terminal(input))),
         None => spawn_process_stream(&blocking, spec)
             .map(|(events, input)| (events, ShellInput::Pipe(input))),
-    }.map_err(|error| anyhow::anyhow!("start remote shell: {error}"))?;
+    }
+    .map_err(|error| anyhow::anyhow!("start remote shell: {error}"))?;
     Ok(ShellSession { input, events })
 }
 
-pub(crate) async fn receive_input<R: AsyncRead + Unpin>(reader: &mut R, input: &mut ShellInput) -> Result<()> {
+pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    input: &mut ShellInput,
+) -> Result<()> {
     let mut closed = false;
     loop {
         let result = match read_frame(reader).await? {
@@ -374,18 +497,29 @@ pub(crate) async fn receive_input<R: AsyncRead + Unpin>(reader: &mut R, input: &
 }
 
 pub(crate) async fn session_output<W: AsyncWrite + Unpin>(
-    writer: &mut W, events: &mut ProcessOutputStream,
+    writer: &mut W,
+    events: &mut ProcessOutputStream,
 ) -> Result<()> {
     loop {
-        let frame = match events.recv().await.context("remote shell ended without an exit status")? {
+        let frame = match events
+            .recv()
+            .await
+            .context("remote shell ended without an exit status")?
+        {
             ProcessOutput::Stdout(bytes) => Frame::Stdout(bytes),
             ProcessOutput::Stderr(bytes) => Frame::Stderr(bytes),
             ProcessOutput::Exited { status } => {
-                let code = match status { ExitStatus::Code(code) => code, ExitStatus::Signal(signal) => 128 + signal, ExitStatus::Unknown => 1 };
+                let code = match status {
+                    ExitStatus::Code(code) => code,
+                    ExitStatus::Signal(signal) => 128 + signal,
+                    ExitStatus::Unknown => 1,
+                };
                 write_frame(writer, &Frame::Exit(code)).await?;
                 return Ok(());
             }
-            ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error } => bail!("{error}"),
+            ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error } => {
+                bail!("{error}")
+            }
             ProcessOutput::Started { .. } => bail!("duplicate shell start"),
         };
         write_frame(writer, &frame).await?;
@@ -393,12 +527,16 @@ pub(crate) async fn session_output<W: AsyncWrite + Unpin>(
 }
 
 pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    reader: &mut R, writer: &mut W, terminal: bool,
+    reader: &mut R,
+    writer: &mut W,
+    terminal: bool,
 ) -> Result<()> {
     let mut closed = false;
     let mut stopped = false;
     loop {
-        let frame = read_frame(reader).await?.context("local shell disconnected")?;
+        let frame = read_frame(reader)
+            .await?
+            .context("local shell disconnected")?;
         match &frame {
             Frame::Stdin(_) if !closed => {}
             Frame::StdinClosed if !closed => closed = true,
@@ -408,10 +546,15 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if !stopped {
             match write_frame(writer, &frame).await {
                 Ok(()) => {}
-                Err(error) if error.downcast_ref::<io::Error>()
-                    .and_then(io::Error::get_ref)
-                    .and_then(|source| source.downcast_ref::<iroh::endpoint::WriteError>())
-                    .is_some_and(|error| matches!(error, iroh::endpoint::WriteError::Stopped(_))) => {
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::get_ref)
+                        .and_then(|source| source.downcast_ref::<iroh::endpoint::WriteError>())
+                        .is_some_and(|error| {
+                            matches!(error, iroh::endpoint::WriteError::Stopped(_))
+                        }) =>
+                {
                     // A completed command can stop stdin before its Exit reaches
                     // the operator. Drain authoritative output instead; keep
                     // watching local disconnect so cancellation still works.
@@ -437,7 +580,9 @@ async fn accept_local(listener: &mut Option<Listener>) -> Result<LocalStream> {
 fn error_frame(error: anyhow::Error) -> Frame {
     let mut text = format!("{error:#}");
     let mut end = text.len().min(4096);
-    while !text.is_char_boundary(end) { end -= 1; }
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
     text.truncate(end);
     Frame::Error(text)
 }
@@ -446,8 +591,8 @@ fn error_frame(error: anyhow::Error) -> Frame {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use swactor::runtime::RuntimeParts;
     use swactor::runtime::Runtime;
+    use swactor::runtime::RuntimeParts;
     use swactor_engine::{Engine, TokioBackend, TokioConfig};
     use tokio::io::AsyncWriteExt;
 
@@ -458,26 +603,45 @@ mod tests {
         ($test:expr) => {{
             let parts = RuntimeParts::new(Default::default());
             let runtime = parts.runtime().clone();
-            let engine = Engine::new(parts, TokioBackend::new(TokioConfig {
-                worker_threads: 2, ..Default::default()
-            }).unwrap()).unwrap();
+            let engine = Engine::new(
+                parts,
+                TokioBackend::new(TokioConfig {
+                    worker_threads: 2,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
             run(&engine, runtime, engine.task_spawner(), $test);
         }};
     }
 
     fn run<F: Future<Output = ()> + Send + 'static>(
-        engine: &Engine, _runtime: Runtime, tasks: TaskSpawner,
+        engine: &Engine,
+        _runtime: Runtime,
+        tasks: TaskSpawner,
         test: impl FnOnce(Arc<Service>) -> F + Send + 'static,
     ) {
-        let driver = Arc::new(IrohDriver::with_engine(tasks.clone(), engine.handle(),
-            iroh_driver::IrohDriverConfig {
-                secret_key: None, relay_mode: iroh::RelayMode::Disabled, bind_port: None,
-                node: Default::default(), peer_auth: None, additional_alpns: Vec::new(),
-            }
-        ).unwrap());
+        let driver = Arc::new(
+            IrohDriver::with_engine(
+                tasks.clone(),
+                engine.handle(),
+                iroh_driver::IrohDriverConfig {
+                    secret_key: None,
+                    relay_mode: iroh::RelayMode::Disabled,
+                    bind_port: None,
+                    node: Default::default(),
+                    peer_auth: None,
+                    additional_alpns: Vec::new(),
+                },
+            )
+            .unwrap(),
+        );
         let service = Arc::new(Service {
             clock: engine.handle(),
-            driver, name: "test".to_owned(), shell: String::new(),
+            driver,
+            name: "test".to_owned(),
+            shell: String::new(),
         });
         crate::test_support::run(tasks, async move {
             test(service.clone()).await;
@@ -487,16 +651,26 @@ mod tests {
 
     fn child_spec(role: &str) -> ProcessSpec {
         ProcessSpec {
-            command: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
-            args: vec!["--exact".to_owned(), "remote_shell::tests::controlled_child".to_owned(), "--nocapture".to_owned()],
+            command: std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            args: vec![
+                "--exact".to_owned(),
+                "remote_shell::tests::controlled_child".to_owned(),
+                "--nocapture".to_owned(),
+            ],
             env: [(CHILD.to_owned(), role.to_owned())].into(),
-            working_dir: None, label: Some("remote-shell".to_owned()),
+            working_dir: None,
+            label: Some("remote-shell".to_owned()),
         }
     }
 
     #[test]
     fn controlled_child() {
-        let Ok(role) = std::env::var(CHILD) else { return; };
+        let Ok(role) = std::env::var(CHILD) else {
+            return;
+        };
         let mut input = std::io::stdin().lock();
         input.read_exact(&mut [0]).unwrap();
         match role.as_str() {
@@ -504,7 +678,9 @@ mod tests {
                 let mut output = std::io::stdout().lock();
                 // Exceeds the native-reader admission bound, without requiring
                 // any actor mailbox to transport the burst.
-                for _ in 0..1024 { output.write_all(&[b'x'; 4096]).unwrap(); }
+                for _ in 0..1024 {
+                    output.write_all(&[b'x'; 4096]).unwrap();
+                }
                 output.flush().unwrap();
                 let mut eof = Vec::new();
                 input.read_to_end(&mut eof).unwrap();
@@ -538,9 +714,17 @@ mod tests {
         }
         fn wait(&self) {
             use std::os::fd::AsRawFd;
-            let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut fd = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             // SAFETY: a single valid pollfd, retained until poll completes.
-            assert_eq!(unsafe { libc::poll(&mut fd, 1, 5_000) }, 1, "child survived session cleanup");
+            assert_eq!(
+                unsafe { libc::poll(&mut fd, 1, 5_000) },
+                1,
+                "child survived session cleanup"
+            );
             assert_ne!(fd.revents & libc::POLLIN, 0);
         }
     }
@@ -554,14 +738,23 @@ mod tests {
             use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
             // SAFETY: the returned handle owns a reference to the exact process.
             let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-            assert!(!handle.is_null(), "OpenProcess: {}", io::Error::last_os_error());
+            assert!(
+                !handle.is_null(),
+                "OpenProcess: {}",
+                io::Error::last_os_error()
+            );
             Self(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) })
         }
         fn wait(&self) {
             use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+            use windows_sys::Win32::{
+                Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+            };
             // SAFETY: the owned process handle remains valid throughout the wait.
-            assert_eq!(unsafe { WaitForSingleObject(self.0.as_raw_handle(), 5_000) }, WAIT_OBJECT_0);
+            assert_eq!(
+                unsafe { WaitForSingleObject(self.0.as_raw_handle(), 5_000) },
+                WAIT_OBJECT_0
+            );
         }
     }
 
@@ -583,11 +776,22 @@ mod tests {
                 member.write_all(&[5, 0, 0, 0, 3, b'a']).await.unwrap();
                 assert_eq!(read_frame(&mut client).await.unwrap(), Some(Frame::Ping));
                 member.write_all(b"bc").await.unwrap();
-                assert_eq!(read_frame(&mut client).await.unwrap(), Some(Frame::Stdout(b"abc".to_vec())));
-                write_frame(&mut member, &Frame::Stderr(b"error".to_vec())).await.unwrap();
-                assert_eq!(read_frame(&mut client).await.unwrap(), Some(Frame::Stderr(b"error".to_vec())));
+                assert_eq!(
+                    read_frame(&mut client).await.unwrap(),
+                    Some(Frame::Stdout(b"abc".to_vec()))
+                );
+                write_frame(&mut member, &Frame::Stderr(b"error".to_vec()))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    read_frame(&mut client).await.unwrap(),
+                    Some(Frame::Stderr(b"error".to_vec()))
+                );
                 write_frame(&mut member, &Frame::Exit(23)).await.unwrap();
-                assert_eq!(read_frame(&mut client).await.unwrap(), Some(Frame::Exit(23)));
+                assert_eq!(
+                    read_frame(&mut client).await.unwrap(),
+                    Some(Frame::Exit(23))
+                );
             };
             let (result, ()) = tokio::join!(output, peer);
             result.unwrap();
@@ -600,8 +804,18 @@ mod tests {
             let (mut remote, _member) = tokio::io::duplex(32);
             let (mut local, client) = tokio::io::duplex(32);
             drop(client);
-            assert!(service.await_startup(&mut remote, &mut local).await.is_err());
-            assert!(service.forward_output(&mut remote, &mut local).await.is_err());
+            assert!(
+                service
+                    .await_startup(&mut remote, &mut local)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                service
+                    .forward_output(&mut remote, &mut local)
+                    .await
+                    .is_err()
+            );
         });
     }
 
@@ -609,15 +823,29 @@ mod tests {
     fn invalid_opening_order_and_target_never_start_a_shell() {
         run!(|service| async move {
             for frame in [
-                Frame::Stdin(b"bad".to_vec()), Frame::Open { target: "wrong-node".to_owned() },
-                Frame::OpenTerminal { target: "wrong-node".to_owned(), size: TerminalSize { rows: 24, cols: 80 } },
-                Frame::Exec { target: "wrong-node".to_owned(), program: "/bin/sh".to_owned(),
-                    args: vec!["-c".to_owned(), "exit 0".to_owned()] },
+                Frame::Stdin(b"bad".to_vec()),
+                Frame::Open {
+                    target: "wrong-node".to_owned(),
+                },
+                Frame::OpenTerminal {
+                    target: "wrong-node".to_owned(),
+                    size: TerminalSize { rows: 24, cols: 80 },
+                },
+                Frame::Exec {
+                    target: "wrong-node".to_owned(),
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "exit 0".to_owned()],
+                },
             ] {
                 let mut bytes = Vec::new();
                 write_frame(&mut bytes, &frame).await.unwrap();
                 let mut output = Vec::new();
-                assert!(service.request(&mut bytes.as_slice(), &mut output).await.is_err());
+                assert!(
+                    service
+                        .request(&mut bytes.as_slice(), &mut output)
+                        .await
+                        .is_err()
+                );
                 assert!(output.is_empty());
             }
         });
@@ -630,10 +858,18 @@ mod tests {
             let (mut remote, mut member) = tokio::io::duplex(32);
             let pump = forward_input(&mut local, &mut remote, false);
             let peer = async {
-                write_frame(&mut source, &Frame::Stdin(b"command".to_vec())).await.unwrap();
-                assert_eq!(read_frame(&mut member).await.unwrap(), Some(Frame::Stdin(b"command".to_vec())));
+                write_frame(&mut source, &Frame::Stdin(b"command".to_vec()))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    read_frame(&mut member).await.unwrap(),
+                    Some(Frame::Stdin(b"command".to_vec()))
+                );
                 write_frame(&mut source, &Frame::StdinClosed).await.unwrap();
-                assert_eq!(read_frame(&mut member).await.unwrap(), Some(Frame::StdinClosed));
+                assert_eq!(
+                    read_frame(&mut member).await.unwrap(),
+                    Some(Frame::StdinClosed)
+                );
                 // Closing the actual socket, unlike StdinClosed, must end the pump.
                 drop(source);
             };
@@ -647,13 +883,18 @@ mod tests {
         run!(|service| async move {
             let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
                 .relay_mode(iroh::RelayMode::Disabled)
-                .alpns(vec![b"exec-regression".to_vec()]).bind().await.unwrap();
+                .alpns(vec![b"exec-regression".to_vec()])
+                .bind()
+                .await
+                .unwrap();
             let mut address = iroh::EndpointAddr::new(endpoint.id());
             for mut socket in endpoint.bound_sockets() {
                 if socket.ip().is_unspecified() {
                     socket.set_ip(if socket.is_ipv4() {
                         std::net::Ipv4Addr::LOCALHOST.into()
-                    } else { std::net::Ipv6Addr::LOCALHOST.into() });
+                    } else {
+                        std::net::Ipv6Addr::LOCALHOST.into()
+                    });
                 }
                 address = address.with_ip_addr(socket);
             }
@@ -666,7 +907,10 @@ mod tests {
             let (mut send, mut recv) = client.open_bi().await.unwrap();
             write_frame(&mut send, &Frame::Describe).await.unwrap();
             let (mut remote_send, mut remote_recv) = server.accept_bi().await.unwrap();
-            assert_eq!(read_frame(&mut remote_recv).await.unwrap(), Some(Frame::Describe));
+            assert_eq!(
+                read_frame(&mut remote_recv).await.unwrap(),
+                Some(Frame::Describe)
+            );
             remote_recv.stop(0u32.into()).unwrap();
             assert_eq!(send.stopped().await.unwrap(), Some(0u32.into()));
             for frame in [Frame::Stdout(b"completed".to_vec()), Frame::Exit(23)] {
@@ -684,10 +928,19 @@ mod tests {
                 result = service.forward_output(&mut recv, &mut output) => result.unwrap(),
             }
             let mut bytes = output.as_slice();
-            assert_eq!(read_frame(&mut bytes).await.unwrap(), Some(Frame::Stdout(b"completed".to_vec())));
+            assert_eq!(
+                read_frame(&mut bytes).await.unwrap(),
+                Some(Frame::Stdout(b"completed".to_vec()))
+            );
             assert_eq!(read_frame(&mut bytes).await.unwrap(), Some(Frame::Exit(23)));
             drop(source);
-            assert!(input.await.unwrap_err().to_string().contains("disconnected"));
+            assert!(
+                input
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("disconnected")
+            );
             client.close(0u32.into(), b"test done");
             server.close(0u32.into(), b"test done");
             endpoint.close().await;
@@ -697,19 +950,40 @@ mod tests {
     #[test]
     fn daemon_resize_requires_terminal_mode_and_preserves_frame_order() {
         engine_test!({
-            let size = TerminalSize { rows: 40, cols: 120 };
-            let frames = [Frame::Stdin(b"\x1b[A\x03".to_vec()), Frame::Resize(size), Frame::StdinClosed];
+            let size = TerminalSize {
+                rows: 40,
+                cols: 120,
+            };
+            let frames = [
+                Frame::Stdin(b"\x1b[A\x03".to_vec()),
+                Frame::Resize(size),
+                Frame::StdinClosed,
+            ];
             let mut source = Vec::new();
-            for frame in &frames { write_frame(&mut source, frame).await.unwrap(); }
+            for frame in &frames {
+                write_frame(&mut source, frame).await.unwrap();
+            }
             let mut output = Vec::new();
-            assert!(forward_input(&mut source.as_slice(), &mut output, true).await.is_err());
+            assert!(
+                forward_input(&mut source.as_slice(), &mut output, true)
+                    .await
+                    .is_err()
+            );
             let mut reader = output.as_slice();
-            for frame in &frames { assert_eq!(read_frame(&mut reader).await.unwrap().as_ref(), Some(frame)); }
+            for frame in &frames {
+                assert_eq!(read_frame(&mut reader).await.unwrap().as_ref(), Some(frame));
+            }
             assert_eq!(read_frame(&mut reader).await.unwrap(), None);
             output.clear();
             let mut resize = Vec::new();
-            write_frame(&mut resize, &Frame::Resize(size)).await.unwrap();
-            assert!(forward_input(&mut resize.as_slice(), &mut output, false).await.is_err());
+            write_frame(&mut resize, &Frame::Resize(size))
+                .await
+                .unwrap();
+            assert!(
+                forward_input(&mut resize.as_slice(), &mut output, false)
+                    .await
+                    .is_err()
+            );
             assert!(output.is_empty());
         });
     }
@@ -718,9 +992,16 @@ mod tests {
     #[test]
     fn terminal_session_keeps_shell_state_and_applies_resize() {
         run!(|service| async move {
-            let mut session = start_session(service.clock.blocking_work_sender(),
-                shell_spec("/bin/sh", true), Some(TerminalSize { rows: 24, cols: 80 })).unwrap();
-            assert!(matches!(session.events.recv().await.unwrap(), ProcessOutput::Started { .. }));
+            let mut session = start_session(
+                service.clock.blocking_work_sender(),
+                shell_spec("/bin/sh", true),
+                Some(TerminalSize { rows: 24, cols: 80 }),
+            )
+            .unwrap();
+            assert!(matches!(
+                session.events.recv().await.unwrap(),
+                ProcessOutput::Started { .. }
+            ));
             let (mut source, mut reader) = tokio::io::duplex(128);
             let (mut writer, mut destination) = tokio::io::duplex(128);
             let pump = async {
@@ -730,22 +1011,51 @@ mod tests {
                 }
             };
             let peer = async {
-                write_frame(&mut source, &Frame::Stdin(b"value=41\nstty size\nprintf '%s\\n' \"$((value + 1))\"\n".to_vec())).await.unwrap();
+                write_frame(
+                    &mut source,
+                    &Frame::Stdin(
+                        b"value=41\nstty size\nprintf '%s\\n' \"$((value + 1))\"\n".to_vec(),
+                    ),
+                )
+                .await
+                .unwrap();
                 let mut bytes = Vec::new();
                 loop {
                     match read_frame(&mut destination).await.unwrap().unwrap() {
                         Frame::Stdout(data) => bytes.extend(data),
                         frame => panic!("unexpected terminal output {frame:?}"),
                     }
-                    if bytes.windows(7).any(|s| s == b"24 80\r\n") && bytes.windows(4).any(|s| s == b"42\r\n") { break; }
+                    if bytes.windows(7).any(|s| s == b"24 80\r\n")
+                        && bytes.windows(4).any(|s| s == b"42\r\n")
+                    {
+                        break;
+                    }
                 }
-                write_frame(&mut source, &Frame::Resize(TerminalSize { rows: 50, cols: 132 })).await.unwrap();
-                write_frame(&mut source, &Frame::Stdin(b"stty size\nprintf '%s\\n' \"$((value + 2))\" >&2\nexit 23\n".to_vec())).await.unwrap();
+                write_frame(
+                    &mut source,
+                    &Frame::Resize(TerminalSize {
+                        rows: 50,
+                        cols: 132,
+                    }),
+                )
+                .await
+                .unwrap();
+                write_frame(
+                    &mut source,
+                    &Frame::Stdin(
+                        b"stty size\nprintf '%s\\n' \"$((value + 2))\" >&2\nexit 23\n".to_vec(),
+                    ),
+                )
+                .await
+                .unwrap();
                 bytes.clear();
                 loop {
                     match read_frame(&mut destination).await.unwrap().unwrap() {
                         Frame::Stdout(data) => bytes.extend(data),
-                        Frame::Exit(code) => { assert_eq!(code, 23); break; }
+                        Frame::Exit(code) => {
+                            assert_eq!(code, 23);
+                            break;
+                        }
                         frame => panic!("unexpected terminal output {frame:?}"),
                     }
                 }
@@ -760,13 +1070,21 @@ mod tests {
     #[test]
     fn terminal_eof_cancels_instead_of_leaving_an_interactive_child() {
         run!(|service| async move {
-            let mut session = start_session(service.clock.blocking_work_sender(),
-                shell_spec("/bin/sh", true), Some(TerminalSize { rows: 24, cols: 80 })).unwrap();
-            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else { panic!("not started"); };
+            let mut session = start_session(
+                service.clock.blocking_work_sender(),
+                shell_spec("/bin/sh", true),
+                Some(TerminalSize { rows: 24, cols: 80 }),
+            )
+            .unwrap();
+            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else {
+                panic!("not started");
+            };
             let identity = ChildIdentity::open(pid);
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &Frame::StdinClosed).await.unwrap();
-            receive_input(&mut bytes.as_slice(), &mut session.input).await.unwrap();
+            receive_input(&mut bytes.as_slice(), &mut session.input)
+                .await
+                .unwrap();
             drop(session);
             identity.wait();
         });
@@ -775,8 +1093,16 @@ mod tests {
     #[test]
     fn member_output_remains_live_and_eof_drains_the_real_exit() {
         run!(|service| async move {
-            let mut session = start_session(service.clock.blocking_work_sender(), child_spec("echo"), None).unwrap();
-            assert!(matches!(session.events.recv().await.unwrap(), ProcessOutput::Started { .. }));
+            let mut session = start_session(
+                service.clock.blocking_work_sender(),
+                child_spec("echo"),
+                None,
+            )
+            .unwrap();
+            assert!(matches!(
+                session.events.recv().await.unwrap(),
+                ProcessOutput::Started { .. }
+            ));
             let (mut source, mut reader) = tokio::io::duplex(64);
             let (mut writer, mut destination) = tokio::io::duplex(64);
             let pump = async {
@@ -786,7 +1112,9 @@ mod tests {
                 }
             };
             let peer = async {
-                write_frame(&mut source, &Frame::Stdin(b"x".to_vec())).await.unwrap();
+                write_frame(&mut source, &Frame::Stdin(b"x".to_vec()))
+                    .await
+                    .unwrap();
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 while !out.ends_with(b"OUT_LIVE\n") || !err.ends_with(b"ERR_LIVE\n") {
                     match read_frame(&mut destination).await.unwrap().unwrap() {
@@ -795,7 +1123,9 @@ mod tests {
                         frame => panic!("early terminal event {frame:?}"),
                     }
                 }
-                write_frame(&mut source, &Frame::Stdin(b"after eof".to_vec())).await.unwrap();
+                write_frame(&mut source, &Frame::Stdin(b"after eof".to_vec()))
+                    .await
+                    .unwrap();
                 write_frame(&mut source, &Frame::StdinClosed).await.unwrap();
                 loop {
                     match read_frame(&mut destination).await.unwrap().unwrap() {
@@ -815,13 +1145,22 @@ mod tests {
     #[test]
     fn broken_stdin_does_not_mask_a_real_nonzero_exit() {
         run!(|service| async move {
-            let mut session = start_session(service.clock.blocking_work_sender(), child_spec("exit"), None).unwrap();
-            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else { panic!("not started"); };
+            let mut session = start_session(
+                service.clock.blocking_work_sender(),
+                child_spec("exit"),
+                None,
+            )
+            .unwrap();
+            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else {
+                panic!("not started");
+            };
             let identity = ChildIdentity::open(pid);
             session.input.write_all(b"x".to_vec()).await.unwrap();
             identity.wait();
             let (mut source, mut reader) = tokio::io::duplex(32);
-            write_frame(&mut source, &Frame::Stdin(b"too late".to_vec())).await.unwrap();
+            write_frame(&mut source, &Frame::Stdin(b"too late".to_vec()))
+                .await
+                .unwrap();
             let mut bytes = Vec::new();
             tokio::select! {
                 biased;
@@ -832,7 +1171,10 @@ mod tests {
             while let Some(frame) = read_frame(&mut reader).await.unwrap() {
                 match frame {
                     Frame::Stdout(_) | Frame::Stderr(_) => {}
-                    Frame::Exit(code) => { assert_eq!(code, 23); return; }
+                    Frame::Exit(code) => {
+                        assert_eq!(code, 23);
+                        return;
+                    }
                     frame => panic!("unexpected frame {frame:?}"),
                 }
             }
@@ -844,8 +1186,15 @@ mod tests {
     #[test]
     fn unconsumed_output_backpressures_and_owner_drop_reaps_the_child() {
         run!(|service| async move {
-            let mut session = start_session(service.clock.blocking_work_sender(), child_spec("overflow"), None).unwrap();
-            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else { panic!("not started"); };
+            let mut session = start_session(
+                service.clock.blocking_work_sender(),
+                child_spec("overflow"),
+                None,
+            )
+            .unwrap();
+            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else {
+                panic!("not started");
+            };
             let identity = ChildIdentity::open(pid);
             session.input.write_all(b"x".to_vec()).await.unwrap();
             // The independent stream owner releases blocked output even while

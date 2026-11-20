@@ -22,15 +22,25 @@ impl Plan {
     /// Saved state, not the replay UI label, determines fixture ownership.
     pub fn retains_fixture(&self) -> bool {
         self.profile == Profile::Soak
-            || self.cases.iter().any(|case| {
-                !case.requires.is_empty() || !case.retained_sessions.is_empty()
-            })
+            || self
+                .cases
+                .iter()
+                .any(|case| !case.requires.is_empty() || !case.retained_sessions.is_empty())
     }
 
     pub fn select_case(&self, id: u32) -> Result<Self, Failure> {
-        let index = self.cases.iter().position(|case| case.id == id).ok_or_else(|| {
-            Failure::new(FailureClass::Harness, "admission", "plan", "selected case is absent")
-        })?;
+        let index = self
+            .cases
+            .iter()
+            .position(|case| case.id == id)
+            .ok_or_else(|| {
+                Failure::new(
+                    FailureClass::Harness,
+                    "admission",
+                    "plan",
+                    "selected case is absent",
+                )
+            })?;
         let cases = if self.retains_fixture() {
             self.cases[..=index].to_vec()
         } else {

@@ -111,8 +111,10 @@ impl Outcome {
 }
 
 fn private_dir(path: &Path) -> Result<(), Failure> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
+    #[cfg(unix)]
     let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -205,8 +207,10 @@ pub fn run(
             })
             .transpose()?;
         atomic_json(&artifact.join("builds.json"), &builds)?;
-        let cross_build = replay.map(|expected| expected.admit(&builds, &artifact, plan))
-            .transpose()?.unwrap_or(false);
+        let cross_build = replay
+            .map(|expected| expected.admit(&builds, &artifact, plan))
+            .transpose()?
+            .unwrap_or(false);
         let config = Config {
             root: root.clone(),
             nonce,
@@ -354,10 +358,18 @@ mod tests {
         let source = root.join("selected");
         fs::write(&source, b"original-owned-fixture").unwrap();
         let mut expected = ReplayIdentity {
-            builds: vec![FrozenInput { role: "switchboard".into(), sha256: sha256(&source).unwrap() }],
+            builds: vec![FrozenInput {
+                role: "switchboard".into(),
+                sha256: sha256(&source).unwrap(),
+            }],
             allow_cross_build: false,
         };
-        let inputs = Inputs { binary: source.clone(), windows_binary: None, image: None, shell: None };
+        let inputs = Inputs {
+            binary: source.clone(),
+            windows_binary: None,
+            image: None,
+            shell: None,
+        };
         let plan = crate::generate::plan(1, 1, Profile::Generated, Lane::Linux).unwrap();
         // Selection is complete; an atomic replacement happens before freeze.
         let replacement = root.join("replacement");
@@ -368,7 +380,8 @@ mod tests {
         assert_eq!(error.invariant, "replay-build");
         assert!(!artifact.join("supervisor.stdout").exists());
         assert!(!artifact.join("journal.jsonl").exists());
-        let actual: Vec<FrozenInput> = serde_json::from_reader(File::open(artifact.join("builds.json")).unwrap()).unwrap();
+        let actual: Vec<FrozenInput> =
+            serde_json::from_reader(File::open(artifact.join("builds.json")).unwrap()).unwrap();
         assert_eq!(actual[0].sha256, sha256(&source).unwrap());
         assert_ne!(actual[0].sha256, expected.builds[0].sha256);
 
@@ -378,7 +391,8 @@ mod tests {
         freeze(&source, &root.join("frozen"), "switchboard", &mut frozen).unwrap();
         expected.allow_cross_build = true;
         assert!(expected.admit(&frozen, &candidate, &plan).unwrap());
-        let note: serde_json::Value = serde_json::from_reader(File::open(candidate.join("replay.json")).unwrap()).unwrap();
+        let note: serde_json::Value =
+            serde_json::from_reader(File::open(candidate.join("replay.json")).unwrap()).unwrap();
         assert_eq!(note["cross_build"], true);
         assert_eq!(note["builds"][0]["sha256"], actual[0].sha256);
         expected.builds = frozen;

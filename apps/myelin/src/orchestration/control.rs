@@ -691,9 +691,9 @@ async fn contextual_query_node(
         event => {
             let error = match event {
                 ContextualProcessEventKind::ControlUnavailable { error } => error,
-                ContextualProcessEventKind::LiveExecutions { resources: None, .. } => {
-                    "contextual health omitted fresh resources".to_owned()
-                }
+                ContextualProcessEventKind::LiveExecutions {
+                    resources: None, ..
+                } => "contextual health omitted fresh resources".to_owned(),
                 other => format!("contextual health returned an unexpected observation: {other:?}"),
             };
             return (
@@ -1329,12 +1329,14 @@ mod properties {
             })),
             HttpAction::Kill { command_slot, node }
             | HttpAction::KillPath { command_slot, node } => {
-                reply(begin_request_reply(state, |reply_to| ManualControlMsg::Kill {
-                    request: KillRequest {
-                        command_id: HttpAction::command_id(*command_slot),
-                        logical_node_id: u64::from(*node),
-                    },
-                    reply_to: Some(reply_to),
+                reply(begin_request_reply(state, |reply_to| {
+                    ManualControlMsg::Kill {
+                        request: KillRequest {
+                            command_id: HttpAction::command_id(*command_slot),
+                            logical_node_id: u64::from(*node),
+                        },
+                        reply_to: Some(reply_to),
+                    }
                 }))
             }
             HttpAction::Configure { value } => reply(begin_request_reply(state, |reply_to| {

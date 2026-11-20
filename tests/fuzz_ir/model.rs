@@ -626,17 +626,13 @@ impl Model {
                     Some(note) => Outcome::AskNote { note },
                     None => Outcome::AskNote { note: None },
                 };
-                match actual {
-                    Outcome::AskNote { note: Some(_) } => {
-                        if self
-                            .asks
-                            .get(ask)
-                            .is_some_and(|state| state.polled_before_tick)
-                        {
-                            self.coverage.mark("core.wakeup");
-                        }
-                    }
-                    _ => {}
+                if let Outcome::AskNote { note: Some(_) } = actual
+                    && self
+                        .asks
+                        .get(ask)
+                        .is_some_and(|state| state.polled_before_tick)
+                {
+                    self.coverage.mark("core.wakeup");
                 }
                 expect_eq(actual, &expected, "core.wakeup", "ask poll")?;
             }
@@ -820,10 +816,10 @@ impl Model {
     fn tick_worker(&mut self, worker: u8) -> Result<(), Failure> {
         if let Some(pending) = self.transfers.remove(&worker) {
             for (key, message) in pending {
-                if let Some(state) = self.actors.get_mut(&key) {
-                    if state.alive {
-                        state.mailbox.push_back(message);
-                    }
+                if let Some(state) = self.actors.get_mut(&key)
+                    && state.alive
+                {
+                    state.mailbox.push_back(message);
                 }
             }
         }
@@ -845,20 +841,16 @@ impl Model {
             if !alive {
                 continue;
             }
-            if !started {
-                if let Some(state) = self.actors.get_mut(&key) {
-                    state.started = true;
-                    if tracks_lifecycle(&state.kind) {
-                        state.started_count = 1;
-                    }
+            if !started && let Some(state) = self.actors.get_mut(&key) {
+                state.started = true;
+                if tracks_lifecycle(&state.kind) {
+                    state.started_count = 1;
                 }
             }
             if suspended {
-                if suspended_pending {
-                    if let Some(state) = self.actors.get_mut(&key) {
-                        let count = state.count;
-                        state.suspend_baseline.get_or_insert(count);
-                    }
+                if suspended_pending && let Some(state) = self.actors.get_mut(&key) {
+                    let count = state.count;
+                    state.suspend_baseline.get_or_insert(count);
                 }
                 continue;
             }
@@ -989,10 +981,10 @@ impl Model {
                     value: reason,
                     from,
                 };
-                if let Some(inbox) = self.inboxes.get_mut(&notify) {
-                    if inbox.alive {
-                        inbox.notes.push(note);
-                    }
+                if let Some(inbox) = self.inboxes.get_mut(&notify)
+                    && inbox.alive
+                {
+                    inbox.notes.push(note);
                 }
             }
             Queued::Stop => {
@@ -1026,17 +1018,17 @@ impl Model {
         };
         match reply {
             QueueReply::Inbox(inbox) => {
-                if let Some(inbox) = self.inboxes.get_mut(&inbox) {
-                    if inbox.alive {
-                        inbox.notes.push(note);
-                    }
+                if let Some(inbox) = self.inboxes.get_mut(&inbox)
+                    && inbox.alive
+                {
+                    inbox.notes.push(note);
                 }
             }
             QueueReply::Ask(ask) => {
-                if let Some(ask) = self.asks.get_mut(&ask) {
-                    if ask.alive {
-                        ask.notes.push(note);
-                    }
+                if let Some(ask) = self.asks.get_mut(&ask)
+                    && ask.alive
+                {
+                    ask.notes.push(note);
                 }
             }
         }
@@ -1100,10 +1092,10 @@ impl Model {
             }
         }
         for (watcher, notification) in notifications {
-            if let Some(state) = self.actors.get_mut(&watcher) {
-                if state.alive {
-                    state.mailbox.push_back(notification);
-                }
+            if let Some(state) = self.actors.get_mut(&watcher)
+                && state.alive
+            {
+                state.mailbox.push_back(notification);
             }
         }
         Ok(())
@@ -1113,10 +1105,7 @@ impl Model {
         let expected = self
             .inboxes
             .get_mut(&inbox)
-            .map(|inbox| {
-                let notes = std::mem::take(&mut inbox.notes);
-                notes
-            })
+            .map(|inbox| std::mem::take(&mut inbox.notes))
             .unwrap_or_default();
         let observed = match actual {
             Outcome::InboxDrained { notes } => notes,
@@ -1192,19 +1181,20 @@ impl Model {
             if budget_hit {
                 self.coverage.mark("core.budget");
             }
-            if let Some(baseline) = baseline {
-                if value > baseline {
-                    self.coverage.mark("core.suspension");
-                    if let Some(state) = self.actors.get_mut(&key) {
-                        state.suspend_baseline = None;
-                    }
+            if let Some(baseline) = baseline
+                && value > baseline
+            {
+                self.coverage.mark("core.suspension");
+                if let Some(state) = self.actors.get_mut(&key) {
+                    state.suspend_baseline = None;
                 }
             }
-            if let Some((target, baseline)) = self.pending_admin_atomic {
-                if target == actor && value == baseline {
-                    self.coverage.mark("core.admin-atomicity");
-                    self.pending_admin_atomic = None;
-                }
+            if let Some((target, baseline)) = self.pending_admin_atomic
+                && target == actor
+                && value == baseline
+            {
+                self.coverage.mark("core.admin-atomicity");
+                self.pending_admin_atomic = None;
             }
         } else {
             expect_eq(
@@ -1253,11 +1243,11 @@ impl Model {
             }
         };
         expect_eq(actual, &expected, "core.lifecycle", "inspect")?;
-        if let Some((target, _)) = self.pending_admin_atomic {
-            if target == actor {
-                self.coverage.mark("core.admin-atomicity");
-                self.pending_admin_atomic = None;
-            }
+        if let Some((target, _)) = self.pending_admin_atomic
+            && target == actor
+        {
+            self.coverage.mark("core.admin-atomicity");
+            self.pending_admin_atomic = None;
         }
         self.tick_all()?;
         Ok(())

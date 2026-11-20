@@ -1207,12 +1207,12 @@ impl BehaviorCase {
                 }
             }
             for key in [EVIDENCE_HINT_LAP, EVIDENCE_HINT_EDGE_INDEX] {
-                if let Some(value) = action.evidence_hints.get(key) {
-                    if value.parse::<u32>().is_err() {
-                        return Err(format!(
-                            "action evidence hint {key:?} must be a decimal u32, observed {value:?}"
-                        ));
-                    }
+                if let Some(value) = action.evidence_hints.get(key)
+                    && value.parse::<u32>().is_err()
+                {
+                    return Err(format!(
+                        "action evidence hint {key:?} must be a decimal u32, observed {value:?}"
+                    ));
                 }
             }
             if let Some(barrier) = action.evidence_hints.get(EVIDENCE_HINT_BARRIER) {
@@ -1262,27 +1262,27 @@ impl BehaviorCase {
                             process.actions.iter().map(move |action| (process, action))
                         })
                         .filter(|(_, action)| action.operation.path() == edge.path)
-                        .filter(
-                            |(_, action)| match (route.kind, source, &action.operation) {
+                        .filter(|(_, action)| {
+                            matches!(
+                                (route.kind, source, &action.operation),
                                 (DataKind::Blob, true, ActionOp::PublishBlob { .. })
-                                | (DataKind::Blob, false, ActionOp::ReadBlob { .. })
-                                | (
-                                    DataKind::Stream,
-                                    true,
-                                    ActionOp::StreamWrite { .. }
-                                    | ActionOp::GatedStreamWrite { .. },
-                                )
-                                | (
-                                    DataKind::Stream,
-                                    false,
-                                    ActionOp::StreamRead { .. }
-                                    | ActionOp::StreamReadInto { .. }
-                                    | ActionOp::StreamReadWithRetry { .. }
-                                    | ActionOp::GatedStreamRead { .. },
-                                ) => true,
-                                _ => false,
-                            },
-                        )
+                                    | (DataKind::Blob, false, ActionOp::ReadBlob { .. })
+                                    | (
+                                        DataKind::Stream,
+                                        true,
+                                        ActionOp::StreamWrite { .. }
+                                            | ActionOp::GatedStreamWrite { .. },
+                                    )
+                                    | (
+                                        DataKind::Stream,
+                                        false,
+                                        ActionOp::StreamRead { .. }
+                                            | ActionOp::StreamReadInto { .. }
+                                            | ActionOp::StreamReadWithRetry { .. }
+                                            | ActionOp::GatedStreamRead { .. },
+                                    )
+                            )
+                        })
                         .map(|(process, _)| process);
                     let mut witnesses = witnesses;
                     if !witnesses.next().is_some_and(|process| {
@@ -1542,9 +1542,7 @@ fn bounded_binomial(n: u32, k: u32, current_product: u64) -> Option<u64> {
     for divisor in 1..=k {
         result = result.checked_mul(u64::from(n - k + divisor))?;
         result /= u64::from(divisor);
-        if result.checked_mul(current_product).is_none() {
-            return None;
-        }
+        result.checked_mul(current_product)?;
     }
     Some(result)
 }

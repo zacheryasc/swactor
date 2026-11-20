@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::Failure;
+use std::sync::OnceLock;
 use swactor::runtime::RuntimeParts;
 use swactor_engine::{Engine, TaskSpawner, TokioBackend, TokioConfig};
-use std::sync::OnceLock;
 
 /// The task-capability policy permits `Engine::task_spawner` only in a test
 /// function body. Each engine-using test installs this closure from its own
@@ -21,15 +21,23 @@ pub fn install_mint(mint: Mint) {
     let _ = MINT.set(mint);
 }
 
-pub fn test_engine(worker_threads: usize) -> Result<(Engine, TaskSpawner, swactor::runtime::Runtime), String> {
-    let mint = *MINT.get().expect("fuzz_ir test composition root must install the task mint");
+pub fn test_engine(
+    worker_threads: usize,
+) -> Result<(Engine, TaskSpawner, swactor::runtime::Runtime), String> {
+    let mint = *MINT
+        .get()
+        .expect("fuzz_ir test composition root must install the task mint");
     let parts = RuntimeParts::new(Default::default());
     let runtime = parts.runtime().clone();
     let engine = Engine::new(
         parts,
-        TokioBackend::new(TokioConfig { worker_threads, ..Default::default() })
-            .map_err(|error| error.to_string())?,
-    ).map_err(|error| error.to_string())?;
+        TokioBackend::new(TokioConfig {
+            worker_threads,
+            ..Default::default()
+        })
+        .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
     let tasks = mint(&engine);
     Ok((engine, tasks, runtime))
 }
@@ -38,7 +46,10 @@ pub struct Random(pub u64);
 
 impl Random {
     pub fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0
     }
 
@@ -109,7 +120,6 @@ pub fn save(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
         .map_err(|error| format!("syncing {}: {error}", path.display()))
 }
 
-
 /// Reduce a language-local program while retaining the original semantic
 /// failure identity. `reductions` must preserve dependency closure; the
 /// predicate returns `None` when a candidate no longer exhibits the failure.
@@ -124,7 +134,9 @@ pub fn minimize_case<T: Clone>(
     let mut attempts = 0;
     'search: loop {
         for candidate in reductions(&best) {
-            if attempts >= MAX_ATTEMPTS { break 'search; }
+            if attempts >= MAX_ATTEMPTS {
+                break 'search;
+            }
             attempts += 1;
             if let Some(next) = predicate(&candidate)
                 && failure.same_violation(&next)

@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::control_plane::ControlPlaneView;
-use crate::{FrameEvent, StreamEvent};
 use crate::fuzz_ir::{Failure, Program, SavedCase, minimize};
+use crate::{FrameEvent, StreamEvent};
 
 pub const MAX_OPS: usize = 128;
 const LIVE_TTL_MS: u64 = 8_000;
@@ -154,14 +154,7 @@ impl Model {
         (node.to_string(), run as u64)
     }
 
-    fn route(
-        &mut self,
-        run: u8,
-        node: u8,
-        phase: &str,
-        source: Option<&str>,
-        text: Option<&str>,
-    ) {
+    fn route(&mut self, run: u8, node: u8, phase: &str, source: Option<&str>, text: Option<&str>) {
         let identity = (run, node);
         let key = Self::key(run, node);
         let _ = source;
@@ -212,10 +205,7 @@ impl Model {
                 self.route(*run, *node, phase, source, message.as_deref());
             }
             Op::Log {
-                run,
-                node,
-                line,
-                ..
+                run, node, line, ..
             } => {
                 self.source_live = true;
                 self.route(*run, *node, "provisioning", Some("stdout"), Some(line));
@@ -227,7 +217,8 @@ impl Model {
             Op::Join { run, node, .. } => {
                 let key = Self::key(*run, *node);
                 if let Some(entry) = self.provisioning.remove(&(*run, *node)) {
-                    self.live.insert(key, (entry, Some("joined node".to_owned())));
+                    self.live
+                        .insert(key, (entry, Some("joined node".to_owned())));
                 } else {
                     self.live
                         .entry(key)
@@ -238,7 +229,12 @@ impl Model {
         }
     }
 
-    fn snapshot(&self, op: usize, now: Instant, times: &mut BTreeMap<String, Instant>) -> SnapshotObs {
+    fn snapshot(
+        &self,
+        op: usize,
+        now: Instant,
+        times: &mut BTreeMap<String, Instant>,
+    ) -> SnapshotObs {
         let mut provisioning = Vec::new();
         for ((run, node), entry) in &self.provisioning {
             let key = format!("{node}#{run}");
@@ -358,10 +354,7 @@ impl Case {
                     now,
                 ),
                 Op::Log {
-                    run,
-                    node,
-                    line,
-                    ..
+                    run, node, line, ..
                 } => view.ingest_at(
                     &FrameEvent {
                         stream: source_stream(),
@@ -511,7 +504,10 @@ fn actual_snapshot(value: &serde_json::Value, op: usize) -> SnapshotObs {
                 cards
                     .iter()
                     .map(|card| CardObs {
-                        key: card["stream"]["key"].as_str().unwrap_or_default().to_owned(),
+                        key: card["stream"]["key"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
                         label: card["stream"]["label"].as_str().map(str::to_owned),
                         phase: card["output"]["phase"].as_str().map(str::to_owned),
                         lines: card["output"]["lines"]
@@ -567,31 +563,83 @@ fn seeds() -> Vec<Case> {
     vec![
         Case {
             ops: vec![
-                Op::Event { run: 1, node: 2, kind: EventKind::Requested, message: None, at_ms: 10 },
-                Op::Log { run: 1, node: 2, line: "pulling image".to_owned(), at_ms: 20 },
+                Op::Event {
+                    run: 1,
+                    node: 2,
+                    kind: EventKind::Requested,
+                    message: None,
+                    at_ms: 10,
+                },
+                Op::Log {
+                    run: 1,
+                    node: 2,
+                    line: "pulling image".to_owned(),
+                    at_ms: 20,
+                },
                 Op::Snapshot { at_ms: 30 },
             ],
         },
         Case {
             ops: vec![
-                Op::Event { run: 2, node: 3, kind: EventKind::Requested, message: None, at_ms: 10 },
-                Op::Join { run: 2, node: 3, at_ms: 20 },
-                Op::Log { run: 2, node: 3, line: "joined output".to_owned(), at_ms: 30 },
+                Op::Event {
+                    run: 2,
+                    node: 3,
+                    kind: EventKind::Requested,
+                    message: None,
+                    at_ms: 10,
+                },
+                Op::Join {
+                    run: 2,
+                    node: 3,
+                    at_ms: 20,
+                },
+                Op::Log {
+                    run: 2,
+                    node: 3,
+                    line: "joined output".to_owned(),
+                    at_ms: 30,
+                },
                 Op::Snapshot { at_ms: 40 },
             ],
         },
         Case {
             ops: vec![
-                Op::Event { run: 3, node: 4, kind: EventKind::Requested, message: None, at_ms: 10 },
-                Op::Event { run: 3, node: 4, kind: EventKind::ProvisionFailed, message: Some("capacity".to_owned()), at_ms: 20 },
-                Op::Log { run: 3, node: 4, line: "late provider line".to_owned(), at_ms: 30 },
+                Op::Event {
+                    run: 3,
+                    node: 4,
+                    kind: EventKind::Requested,
+                    message: None,
+                    at_ms: 10,
+                },
+                Op::Event {
+                    run: 3,
+                    node: 4,
+                    kind: EventKind::ProvisionFailed,
+                    message: Some("capacity".to_owned()),
+                    at_ms: 20,
+                },
+                Op::Log {
+                    run: 3,
+                    node: 4,
+                    line: "late provider line".to_owned(),
+                    at_ms: 30,
+                },
                 Op::Snapshot { at_ms: 40 },
             ],
         },
         Case {
             ops: vec![
-                Op::OrchestratorLog { line: "orchestrator ready".to_owned(), at_ms: 10 },
-                Op::Event { run: 4, node: 5, kind: EventKind::NodeLive, message: None, at_ms: 20 },
+                Op::OrchestratorLog {
+                    line: "orchestrator ready".to_owned(),
+                    at_ms: 10,
+                },
+                Op::Event {
+                    run: 4,
+                    node: 5,
+                    kind: EventKind::NodeLive,
+                    message: None,
+                    at_ms: 20,
+                },
                 Op::Snapshot { at_ms: 30 },
             ],
         },
@@ -602,7 +650,9 @@ fn generated(random: &mut Random) -> Case {
     let mut ops = Vec::new();
     let mut at = 0u32;
     for _ in 0..(3 + random.pick(10)) {
-        at = at.saturating_add(1 + random.pick(300) as u32).min(MAX_TIME_MS);
+        at = at
+            .saturating_add(1 + random.pick(300) as u32)
+            .min(MAX_TIME_MS);
         let run = random.pick(8) as u8;
         let node = random.pick(8) as u8;
         let op = match random.pick(6) {
@@ -628,7 +678,11 @@ fn generated(random: &mut Random) -> Case {
                 line: format!("line-{}", random.next() % 32),
                 at_ms: at,
             },
-            2 => Op::Join { run, node, at_ms: at },
+            2 => Op::Join {
+                run,
+                node,
+                at_ms: at,
+            },
             3 => Op::OrchestratorLog {
                 line: format!("orchestrator-{}", random.next() % 16),
                 at_ms: at,

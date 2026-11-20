@@ -142,9 +142,12 @@ mod linux {
         exit_code: Option<i32>,
         evidence: &mut Evidence,
     ) -> Result<(), Failure> {
-        let outcome = fs::read(work.join("helper-outcome.json")).map_err(io)
-            .and_then(|bytes| serde_json::from_slice::<HelperOutcome>(&bytes)
-                .map_err(|error| failure(FailureClass::Harness, "helper-outcome", error)));
+        let outcome = fs::read(work.join("helper-outcome.json"))
+            .map_err(io)
+            .and_then(|bytes| {
+                serde_json::from_slice::<HelperOutcome>(&bytes)
+                    .map_err(|error| failure(FailureClass::Harness, "helper-outcome", error))
+            });
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => return evidence.preserve_secondary(workload, Err(error)),
@@ -153,17 +156,31 @@ mod linux {
             Ok(())
         } else {
             Err(failure(
-                if workload_started { FailureClass::Product } else { FailureClass::Setup },
-                if workload_started { "powershell-workload" } else { "wine-fixture" },
-                format!("helper workload exited {}; see driver.err", outcome.workload_status),
+                if workload_started {
+                    FailureClass::Product
+                } else {
+                    FailureClass::Setup
+                },
+                if workload_started {
+                    "powershell-workload"
+                } else {
+                    "wine-fixture"
+                },
+                format!(
+                    "helper workload exited {}; see driver.err",
+                    outcome.workload_status
+                ),
             ))
         };
         let workload = evidence.preserve_secondary(workload, helper_workload);
         let cleanup = if outcome.cleanup_ok {
             Ok(())
         } else {
-            Err(failure(FailureClass::Harness, "wine-helper-cleanup",
-                "owned Docker resources not proven absent within saved operation budget"))
+            Err(failure(
+                FailureClass::Harness,
+                "wine-helper-cleanup",
+                "owned Docker resources not proven absent within saved operation budget",
+            ))
         };
         let result = evidence.preserve_secondary(workload, cleanup);
         let expected_exit = if outcome.workload_status != 0 {
@@ -172,11 +189,14 @@ mod linux {
             i32::from(!outcome.cleanup_ok)
         };
         if exit_code != Some(expected_exit) {
-            return evidence.preserve_secondary(result, Err(failure(
-                FailureClass::Harness,
-                "wine-helper-exit",
-                format!("helper exited {exit_code:?}, outcome requires {expected_exit}"),
-            )));
+            return evidence.preserve_secondary(
+                result,
+                Err(failure(
+                    FailureClass::Harness,
+                    "wine-helper-exit",
+                    format!("helper exited {exit_code:?}, outcome requires {expected_exit}"),
+                )),
+            );
         }
         result
     }
@@ -233,19 +253,30 @@ mod linux {
         evidence: &mut Evidence,
     ) -> Result<(), Failure> {
         let mut actual = Vec::new();
-        File::open(work.join(name)).map_err(io)?
-            .take(plan.limits.stream_bytes as u64 + 1).read_to_end(&mut actual).map_err(io)?;
+        File::open(work.join(name))
+            .map_err(io)?
+            .take(plan.limits.stream_bytes as u64 + 1)
+            .read_to_end(&mut actual)
+            .map_err(io)?;
         let workload = if actual.len() > plan.limits.stream_bytes {
             Err(failure(FailureClass::Harness, "stream-budget", name))
         } else if !matches(expected, &actual) {
-            Err(failure(FailureClass::Product, "exact-streams",
-                format!("{name} mismatch ({} bytes)", actual.len())))
+            Err(failure(
+                FailureClass::Product,
+                "exact-streams",
+                format!("{name} mismatch ({} bytes)", actual.len()),
+            ))
         } else {
             Ok(())
         };
         // Retain the exact snapshot used by the oracle, not a later re-read.
-        let retained = retain_snapshot(name, prefix,
-            &actual[..actual.len().min(plan.limits.stream_bytes)], offsets, evidence);
+        let retained = retain_snapshot(
+            name,
+            prefix,
+            &actual[..actual.len().min(plan.limits.stream_bytes)],
+            offsets,
+            evidence,
+        );
         evidence.preserve_secondary(workload, retained)
     }
 
@@ -300,8 +331,11 @@ mod linux {
                     *offset += count as u64;
                 }
                 if size > plan.limits.stream_bytes as u64 {
-                    return Err(failure(FailureClass::Harness, "stream-budget",
-                        format!("{name} exceeded {} bytes", plan.limits.stream_bytes)));
+                    return Err(failure(
+                        FailureClass::Harness,
+                        "stream-budget",
+                        format!("{name} exceeded {} bytes", plan.limits.stream_bytes),
+                    ));
                 }
                 Ok(())
             })();
@@ -461,7 +495,10 @@ mod linux {
                 .env("SWITCHBOARD_E2E_WORK", &work)
                 // Normal fixture teardown is a workload operation. The supervisor's
                 // cleanup budget remains independently reserved if this helper fails.
-                .env("SWITCHBOARD_E2E_TEARDOWN_SECONDS", plan.limits.operation_seconds.to_string())
+                .env(
+                    "SWITCHBOARD_E2E_TEARDOWN_SECONDS",
+                    plan.limits.operation_seconds.to_string(),
+                )
                 .env(
                     "SWITCHBOARD_E2E_FILE_KIB",
                     plan.limits.stream_bytes.div_ceil(1024).to_string(),
@@ -590,9 +627,15 @@ mod linux {
                                         for (suffix, expected) in [("out", stdout), ("err", stderr)]
                                         {
                                             assert_stream(
-                                                &work, &format!("session-{serial}.{suffix}"),
-                                                &prefix, expected, &mut offsets, plan, evidence,
-                                            ).map_err(|error| error.at(case.id, step.id))?;
+                                                &work,
+                                                &format!("session-{serial}.{suffix}"),
+                                                &prefix,
+                                                expected,
+                                                &mut offsets,
+                                                plan,
+                                                evidence,
+                                            )
+                                            .map_err(|error| error.at(case.id, step.id))?;
                                         }
                                     } else {
                                         return Err(failure(
@@ -688,7 +731,9 @@ mod linux {
             // An oracle/deadline abort kills the blocked helper; it cannot write
             // a final receipt. Only natural completion requires that receipt.
             let workload = match helper_status {
-                Some(status) => helper_outcome(&work, workload, workload_started, status.code(), evidence),
+                Some(status) => {
+                    helper_outcome(&work, workload, workload_started, status.code(), evidence)
+                }
                 None => workload,
             };
             // Stop the driver on every exit, then capture before private cleanup.
@@ -728,17 +773,38 @@ mod linux {
             fs::write(work.join("session-1.out"), b"prefix").unwrap();
             capture(&work, "wine-0", &mut offsets, &plan, &mut evidence).unwrap();
             fs::write(work.join("session-1.out"), b"prefix\x00wrong\xff").unwrap();
-            let workload = assert_stream(&work, "session-1.out", "wine-0",
-                &Expected::Bytes(b"prefix-correct".to_vec()), &mut offsets, &plan, &mut evidence);
+            let workload = assert_stream(
+                &work,
+                "session-1.out",
+                "wine-0",
+                &Expected::Bytes(b"prefix-correct".to_vec()),
+                &mut offsets,
+                &plan,
+                &mut evidence,
+            );
             assert_eq!(workload.as_ref().unwrap_err().invariant, "exact-streams");
             // A driver diagnostic written after the last periodic capture also survives.
             fs::write(work.join("driver.err"), b"final diagnostic").unwrap();
             fs::write(work.join("identity-secret"), b"never publish").unwrap();
-            let error = finish_capture(workload, &work, "wine-0", &mut offsets, &plan, &mut evidence).unwrap_err();
+            let error = finish_capture(
+                workload,
+                &work,
+                "wine-0",
+                &mut offsets,
+                &plan,
+                &mut evidence,
+            )
+            .unwrap_err();
             assert_eq!(error.class, FailureClass::Product);
             fs::remove_dir_all(&work).unwrap();
-            assert_eq!(fs::read(root.join("raw-wine-0-session-1.out")).unwrap(), b"prefix\x00wrong\xff");
-            assert_eq!(fs::read(root.join("raw-wine-0-driver.err")).unwrap(), b"final diagnostic");
+            assert_eq!(
+                fs::read(root.join("raw-wine-0-session-1.out")).unwrap(),
+                b"prefix\x00wrong\xff"
+            );
+            assert_eq!(
+                fs::read(root.join("raw-wine-0-driver.err")).unwrap(),
+                b"final diagnostic"
+            );
             assert!(!root.join("raw-wine-0-identity-secret").exists());
             drop(evidence);
             fs::remove_dir_all(root).unwrap();
@@ -758,16 +824,42 @@ mod linux {
             fs::write(work.join("session-1.out"), b"mismatch").unwrap();
             // An owned public-path collision makes snapshot retention fail.
             fs::write(root.join("raw-wine-0-session-1.out"), b"collision").unwrap();
-            let workload = assert_stream(&work, "session-1.out", "wine-0",
-                &Expected::Bytes(b"expected".to_vec()), &mut offsets, &plan, &mut evidence);
+            let workload = assert_stream(
+                &work,
+                "session-1.out",
+                "wine-0",
+                &Expected::Bytes(b"expected".to_vec()),
+                &mut offsets,
+                &plan,
+                &mut evidence,
+            );
             assert_eq!(workload.as_ref().unwrap_err().class, FailureClass::Product);
-            fs::write(work.join("driver.err"), vec![b'x'; plan.limits.stream_bytes + 1]).unwrap();
-            let error = finish_capture(workload, &work, "wine-0", &mut offsets, &plan, &mut evidence).unwrap_err();
+            fs::write(
+                work.join("driver.err"),
+                vec![b'x'; plan.limits.stream_bytes + 1],
+            )
+            .unwrap();
+            let error = finish_capture(
+                workload,
+                &work,
+                "wine-0",
+                &mut offsets,
+                &plan,
+                &mut evidence,
+            )
+            .unwrap_err();
             assert_eq!(error.invariant, "exact-streams");
-            let report: Value = serde_json::from_slice(&fs::read(root.join("evidence-errors.json")).unwrap()).unwrap();
+            let report: Value =
+                serde_json::from_slice(&fs::read(root.join("evidence-errors.json")).unwrap())
+                    .unwrap();
             assert_eq!(report["workload_failure"]["invariant"], "exact-streams");
             assert_eq!(report["evidence_failures"].as_array().unwrap().len(), 2);
-            assert_eq!(fs::metadata(root.join("raw-wine-0-driver.err")).unwrap().len(), plan.limits.stream_bytes as u64);
+            assert_eq!(
+                fs::metadata(root.join("raw-wine-0-driver.err"))
+                    .unwrap()
+                    .len(),
+                plan.limits.stream_bytes as u64
+            );
             fs::remove_dir_all(&work).unwrap();
             drop(evidence);
             fs::remove_dir_all(root).unwrap();
@@ -781,25 +873,41 @@ mod linux {
             let plan = crate::generate::plan(1, 1, Profile::Generated, Lane::Wine).unwrap();
             save_plan(&root, &plan).unwrap();
             let mut evidence = Evidence::new(&root, &plan).unwrap();
-            fs::write(work.join("helper-outcome.json"),
-                br#"{"workload_status":0,"cleanup_ok":false}"#).unwrap();
+            fs::write(
+                work.join("helper-outcome.json"),
+                br#"{"workload_status":0,"cleanup_ok":false}"#,
+            )
+            .unwrap();
             let error = helper_outcome(&work, Ok(()), true, Some(1), &mut evidence).unwrap_err();
             assert_eq!(error.class, FailureClass::Harness);
             assert_eq!(error.invariant, "wine-helper-cleanup");
             let original = failure(FailureClass::Product, "exact-streams", "final chunk");
-            let error = helper_outcome(&work, Err(original), true, Some(1), &mut evidence).unwrap_err();
+            let error =
+                helper_outcome(&work, Err(original), true, Some(1), &mut evidence).unwrap_err();
             assert_eq!(error.invariant, "exact-streams");
-            let report: Value = serde_json::from_slice(
-                &fs::read(root.join("evidence-errors.json")).unwrap()).unwrap();
+            let report: Value =
+                serde_json::from_slice(&fs::read(root.join("evidence-errors.json")).unwrap())
+                    .unwrap();
             assert_eq!(report["workload_failure"]["invariant"], "exact-streams");
-            assert!(report["evidence_failures"].as_array().unwrap().iter()
-                .any(|error| error["invariant"] == "wine-helper-cleanup"));
-            fs::write(work.join("helper-outcome.json"),
-                br#"{"workload_status":0,"cleanup_ok":true}"#).unwrap();
+            assert!(
+                report["evidence_failures"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|error| error["invariant"] == "wine-helper-cleanup")
+            );
+            fs::write(
+                work.join("helper-outcome.json"),
+                br#"{"workload_status":0,"cleanup_ok":true}"#,
+            )
+            .unwrap();
             for exit_code in [Some(1), None] {
-                let error = helper_outcome(&work, Ok(()), true, exit_code, &mut evidence).unwrap_err();
-                assert_eq!(error.invariant, "wine-helper-exit",
-                    "a receipt must not hide a later failed or signaled helper exit");
+                let error =
+                    helper_outcome(&work, Ok(()), true, exit_code, &mut evidence).unwrap_err();
+                assert_eq!(
+                    error.invariant, "wine-helper-exit",
+                    "a receipt must not hide a later failed or signaled helper exit"
+                );
             }
             drop(evidence);
             fs::remove_dir_all(root).unwrap();
@@ -808,11 +916,22 @@ mod linux {
         #[test]
         fn helper_reconciles_timed_out_removal_but_rejects_unknown_or_remaining_resources() {
             let source = include_str!("powershell.sh");
-            let cleanup = source.split("cleanup_docker() {").nth(1).unwrap()
-                .split("trap cleanup EXIT").next().unwrap();
-            for mode in ["removed", "listing-failed", "still-present", "label-changed"] {
+            let cleanup = source
+                .split("cleanup_docker() {")
+                .nth(1)
+                .unwrap()
+                .split("trap cleanup EXIT")
+                .next()
+                .unwrap();
+            for mode in [
+                "removed",
+                "listing-failed",
+                "still-present",
+                "label-changed",
+            ] {
                 let root = temporary();
-                let script = format!(r#"
+                let script = format!(
+                    r#"
 set -Eeuo pipefail
 work=$1
 mode=$2
@@ -842,12 +961,18 @@ cleanup_docker() {{
 }}
 trap cleanup EXIT
 exit 0
-"#);
-                let status = Command::new("bash").args(["-c", &script, "contract"])
-                    .arg(&root).arg(mode).status().unwrap();
+"#
+                );
+                let status = Command::new("bash")
+                    .args(["-c", &script, "contract"])
+                    .arg(&root)
+                    .arg(mode)
+                    .status()
+                    .unwrap();
                 assert_eq!(status.success(), mode == "removed", "{mode}");
-                let outcome: HelperOutcome = serde_json::from_slice(
-                    &fs::read(root.join("helper-outcome.json")).unwrap()).unwrap();
+                let outcome: HelperOutcome =
+                    serde_json::from_slice(&fs::read(root.join("helper-outcome.json")).unwrap())
+                        .unwrap();
                 assert_eq!(outcome.workload_status, 0, "{mode}");
                 assert_eq!(outcome.cleanup_ok, mode == "removed", "{mode}");
                 fs::remove_dir_all(root).unwrap();

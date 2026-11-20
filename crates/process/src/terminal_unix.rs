@@ -28,7 +28,11 @@ impl TerminalSession {
         }
         #[cfg(target_os = "linux")]
         let slave_fd = unsafe {
-            libc::ioctl(fd, libc::TIOCGPTPEER, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)
+            libc::ioctl(
+                fd,
+                libc::TIOCGPTPEER,
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            )
         };
         #[cfg(not(target_os = "linux"))]
         let slave_fd = {
@@ -37,7 +41,12 @@ impl TerminalSession {
             if result != 0 {
                 return Err(io::Error::from_raw_os_error(result));
             }
-            unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) }
+            unsafe {
+                libc::open(
+                    name.as_ptr(),
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+                )
+            }
         };
         if slave_fd < 0 {
             return Err(io::Error::last_os_error());
@@ -48,7 +57,8 @@ impl TerminalSession {
     }
 
     pub(crate) fn configure_command(&self, command: &mut Command) -> io::Result<()> {
-        command.stdin(Stdio::from(self.slave.try_clone()?))
+        command
+            .stdin(Stdio::from(self.slave.try_clone()?))
             .stdout(Stdio::from(self.slave.try_clone()?))
             .stderr(Stdio::from(self.slave.try_clone()?));
         // Only async-signal-safe syscalls are used between fork and exec. Do not
@@ -84,7 +94,9 @@ impl TerminalSession {
 pub(crate) struct TerminalReader(File);
 
 impl AsRawFd for TerminalReader {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd { self.0.as_raw_fd() }
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
 }
 
 impl Read for TerminalReader {
@@ -93,7 +105,9 @@ impl Read for TerminalReader {
             match self.0.read(bytes) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let mut descriptors = [libc::pollfd {
-                        fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0,
+                        fd: self.0.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
                     }];
                     wait_ready(&mut descriptors)?;
                 }
@@ -113,7 +127,9 @@ pub(crate) struct TerminalWriter {
 
 impl TerminalWriter {
     pub(crate) fn take_cancellation(&mut self) -> OwnedFd {
-        self.cancel.take().expect("terminal writer cancellation taken once")
+        self.cancel
+            .take()
+            .expect("terminal writer cancellation taken once")
     }
 
     pub(crate) fn resize(&mut self, size: TerminalSize) -> io::Result<()> {
@@ -127,12 +143,23 @@ impl Write for TerminalWriter {
             match self.master.write(bytes) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let mut descriptors = [
-                        libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLOUT, revents: 0 },
-                        libc::pollfd { fd: self.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                        libc::pollfd {
+                            fd: self.master.as_raw_fd(),
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: self.wake.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
                     ];
                     wait_ready(&mut descriptors)?;
                     if descriptors[1].revents != 0 {
-                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "terminal input is closed"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "terminal input is closed",
+                        ));
                     }
                 }
                 result => return result.map_err(terminal_error),
@@ -147,7 +174,14 @@ impl Write for TerminalWriter {
 
 fn wait_ready(descriptors: &mut [libc::pollfd]) -> io::Result<()> {
     loop {
-        if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as libc::nfds_t, -1) } >= 0 {
+        if unsafe {
+            libc::poll(
+                descriptors.as_mut_ptr(),
+                descriptors.len() as libc::nfds_t,
+                -1,
+            )
+        } >= 0
+        {
             return Ok(());
         }
         let error = io::Error::last_os_error();
@@ -188,10 +222,16 @@ pub(crate) fn cancel_session(session: u32) -> io::Result<()> {
         let mut signalled = false;
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
-            let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
                 continue;
             };
-            if pid == session || unsafe { libc::getsid(pid as libc::pid_t) } != session as libc::pid_t {
+            if pid == session
+                || unsafe { libc::getsid(pid as libc::pid_t) } != session as libc::pid_t
+            {
                 continue;
             }
             let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
@@ -208,18 +248,35 @@ pub(crate) fn cancel_session(session: u32) -> io::Result<()> {
             if unsafe { libc::getsid(pid as libc::pid_t) } != session as libc::pid_t {
                 continue;
             }
-            let mut poll = libc::pollfd { fd: identity.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut poll = libc::pollfd {
+                fd: identity.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             loop {
                 let result = unsafe { libc::poll(&mut poll, 1, 0) };
-                if result > 0 { break; }
-                if result == 0 { break; }
+                if result > 0 {
+                    break;
+                }
+                if result == 0 {
+                    break;
+                }
                 let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
             }
-            if poll.revents != 0 { continue; }
+            if poll.revents != 0 {
+                continue;
+            }
             let result = unsafe {
-                libc::syscall(libc::SYS_pidfd_send_signal, identity.as_raw_fd(), libc::SIGKILL,
-                    std::ptr::null::<libc::siginfo_t>(), 0)
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    identity.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
             };
             if result < 0 {
                 let error = io::Error::last_os_error();
@@ -232,14 +289,19 @@ pub(crate) fn cancel_session(session: u32) -> io::Result<()> {
             // are already readable and do not keep the terminal open.
             loop {
                 let result = unsafe { libc::poll(&mut poll, 1, -1) };
-                if result >= 0 { break; }
+                if result >= 0 {
+                    break;
+                }
                 let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
             }
             // A live member may have forked before receiving SIGKILL; rescan.
             signalled = true;
         }
-        if !signalled { return Ok(()); }
+        if !signalled {
+            return Ok(());
+        }
     }
 }
-

@@ -1,4 +1,4 @@
-//! Wire format: codecs, the codec registry, node identity, and hex helpers.
+//! Wire format: codecs and the codec registry.
 //!
 //! This is the serialization half of the transport stack. A [`Codec<M>`]
 //! defines HOW a message type turns into bytes; a [`CodecRegistry`] collects
@@ -7,72 +7,11 @@
 
 use rustc_hash::FxHashMap;
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use std::fmt;
-use swactor::actor::{ActorAddress, Message};
 use swactor::Error;
-
-// ─── NodeId ─────────────────────────────────────────────────────────────────
-
-/// A node's identity — 32 opaque bytes.
-///
-/// Typically the raw bytes of an ed25519 public key, but this type
-/// carries no cryptographic semantics.
-#[derive(
-    Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub struct NodeId(pub [u8; 32]);
-
-impl core::fmt::Debug for NodeId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "NodeId(")?;
-        for b in &self.0[..4] {
-            write!(f, "{:02x}", b)?;
-        }
-        write!(f, "\u{2026})")
-    }
-}
-
-impl core::fmt::Display for NodeId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for b in &self.0[..8] {
-            write!(f, "{:02x}", b)?;
-        }
-        write!(f, "\u{2026}")
-    }
-}
-
-// ─── Hex encoding ───────────────────────────────────────────────────────────
-
-/// Hex-encode a byte slice.
-pub fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Hex-decode a string into bytes. Returns `None` on invalid input.
-pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for chunk in hex.as_bytes().chunks(2) {
-        let hi = hex_digit(chunk[0])?;
-        let lo = hex_digit(chunk[1])?;
-        bytes.push((hi << 4) | lo);
-    }
-    Some(bytes)
-}
-
-fn hex_digit(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
+use swactor::actor::{ActorAddress, Message};
 
 // ─── Codec ──────────────────────────────────────────────────────────────────
 
@@ -152,7 +91,7 @@ type DecodeFn = Box<dyn Fn(&[u8]) -> Result<Box<dyn Any + Send>, Error> + Send +
 /// fan-in decode), then shared read-only via `Arc`.
 pub struct CodecRegistry {
     encoders: FxHashMap<TypeId, EncodeFn>,
-    decoders: HashMap<String, DecodeFn>,
+    decoders: FxHashMap<String, DecodeFn>,
 }
 
 impl Default for CodecRegistry {
@@ -165,7 +104,7 @@ impl CodecRegistry {
     pub fn new() -> Self {
         Self {
             encoders: FxHashMap::default(),
-            decoders: HashMap::new(),
+            decoders: FxHashMap::default(),
         }
     }
 

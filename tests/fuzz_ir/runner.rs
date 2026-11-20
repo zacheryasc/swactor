@@ -969,10 +969,10 @@ impl Executor {
             Ok(admin) => match admin_call(&mut self.world, admin) {
                 Ok(GetActorStateResponse { state }) => {
                     let child = state.actor_instance.child;
-                    if let Some(child) = child {
-                        if !self.bindings.children.iter().any(|(id, _)| *id == parent) {
-                            self.bindings.children.push((parent, child.0));
-                        }
+                    if let Some(child) = child
+                        && !self.bindings.children.iter().any(|(id, _)| *id == parent)
+                    {
+                        self.bindings.children.push((parent, child.0));
                     }
                     Outcome::ParentState {
                         child: child.map(|child| child.0),

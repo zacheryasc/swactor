@@ -35,8 +35,12 @@ pub(crate) struct OutputBuffer {
 impl OutputBuffer {
     fn new() -> Self {
         Self {
-            state: Mutex::new(State { chunks: VecDeque::with_capacity(OUTPUT_CHUNKS), ..State::default() }),
-            space: Condvar::new(), changed: Notify::new(),
+            state: Mutex::new(State {
+                chunks: VecDeque::with_capacity(OUTPUT_CHUNKS),
+                ..State::default()
+            }),
+            space: Condvar::new(),
+            changed: Notify::new(),
         }
     }
 
@@ -44,10 +48,19 @@ impl OutputBuffer {
         debug_assert!(bytes.len() <= OUTPUT_CHUNK_BYTES);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         while state.chunks.len() == OUTPUT_CHUNKS && !state.cancelled {
-            state = self.space.wait(state).unwrap_or_else(|error| error.into_inner());
+            state = self
+                .space
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
         }
-        if state.cancelled { return false; }
-        state.chunks.push_back(if stderr { ProcessOutput::Stderr(bytes) } else { ProcessOutput::Stdout(bytes) });
+        if state.cancelled {
+            return false;
+        }
+        state.chunks.push_back(if stderr {
+            ProcessOutput::Stderr(bytes)
+        } else {
+            ProcessOutput::Stdout(bytes)
+        });
         drop(state);
         self.changed.notify_one();
         true
@@ -57,7 +70,9 @@ impl OutputBuffer {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         match event {
             ThreadEvent::Started { pid } => state.started = Some(ProcessOutput::Started { pid }),
-            ThreadEvent::SpawnFailed { error } => state.terminal = Some(ProcessOutput::SpawnFailed { error }),
+            ThreadEvent::SpawnFailed { error } => {
+                state.terminal = Some(ProcessOutput::SpawnFailed { error })
+            }
             ThreadEvent::Exited { status } if state.terminal.is_none() => {
                 state.terminal = Some(ProcessOutput::Exited { status });
             }
@@ -67,7 +82,9 @@ impl OutputBuffer {
             ThreadEvent::ThreadFinished => {
                 state.finished = true;
                 if state.terminal.is_none() {
-                    state.terminal = Some(ProcessOutput::Error { error: "process supervisor ended without a terminal status".to_owned() });
+                    state.terminal = Some(ProcessOutput::Error {
+                        error: "process supervisor ended without a terminal status".to_owned(),
+                    });
                 }
             }
             ThreadEvent::Output { .. } => unreachable!("output uses bounded admission"),
@@ -78,7 +95,10 @@ impl OutputBuffer {
     }
 
     pub(crate) fn cancel(&self) {
-        self.state.lock().unwrap_or_else(|error| error.into_inner()).cancelled = true;
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .cancelled = true;
         self.space.notify_all();
     }
 
@@ -89,12 +109,16 @@ impl OutputBuffer {
             let changed = self.changed.notified();
             {
                 let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-                if let Some(started) = state.started.take() { return Some(started); }
+                if let Some(started) = state.started.take() {
+                    return Some(started);
+                }
                 if let Some(chunk) = state.chunks.pop_front() {
                     self.space.notify_one();
                     return Some(chunk);
                 }
-                if state.finished { return state.terminal.take(); }
+                if state.finished {
+                    return state.terminal.take();
+                }
             }
             changed.await;
         }
@@ -153,7 +177,8 @@ pub fn spawn_terminal_stream(
     spec: ProcessSpec,
     size: TerminalSize,
 ) -> Result<(ProcessOutputStream, TerminalInput), swactor::Error> {
-    size.validate().map_err(|error| swactor::Error::from(error.to_string()))?;
+    size.validate()
+        .map_err(|error| swactor::Error::from(error.to_string()))?;
     let (terminal, input) = terminal_input_channel(size);
     Ok((spawn_stream(blocking, spec, input)?, terminal))
 }
@@ -165,10 +190,12 @@ fn spawn_stream(
 ) -> Result<ProcessOutputStream, swactor::Error> {
     let buffer = Arc::new(OutputBuffer::new());
     let supervisor = ProcessSupervisorThread::start(
-        blocking, spec,
+        blocking,
+        spec,
         #[cfg(unix)]
         crate::resources::ProcessSpawnResources::new(),
-        Some(input), ThreadEventSink::stream(Arc::clone(&buffer)),
+        Some(input),
+        ThreadEventSink::stream(Arc::clone(&buffer)),
     )?;
     Ok(ProcessOutputStream { buffer, supervisor })
 }
@@ -185,7 +212,9 @@ mod tests {
         for index in 0..OUTPUT_CHUNKS {
             assert!(buffer.output(false, vec![index as u8]));
         }
-        buffer.event(ThreadEvent::Exited { status: ExitStatus::Code(23) });
+        buffer.event(ThreadEvent::Exited {
+            status: ExitStatus::Code(23),
+        });
         buffer.event(ThreadEvent::ThreadFinished);
         // One retained notification for all events. Extra stale wakeups carry no
         // data or state, just as unordered/coalesced actor notifications must not.
@@ -193,11 +222,18 @@ mod tests {
         let receive = |expected| {
             let mut future = std::pin::pin!(buffer.recv());
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            assert_eq!(future.as_mut().poll(&mut context), std::task::Poll::Ready(expected));
+            assert_eq!(
+                future.as_mut().poll(&mut context),
+                std::task::Poll::Ready(expected)
+            );
         };
         receive(Some(ProcessOutput::Started { pid: 42 }));
-        for index in 0..OUTPUT_CHUNKS { receive(Some(ProcessOutput::Stdout(vec![index as u8]))); }
-        receive(Some(ProcessOutput::Exited { status: ExitStatus::Code(23) }));
+        for index in 0..OUTPUT_CHUNKS {
+            receive(Some(ProcessOutput::Stdout(vec![index as u8])));
+        }
+        receive(Some(ProcessOutput::Exited {
+            status: ExitStatus::Code(23),
+        }));
         receive(None);
     }
 }

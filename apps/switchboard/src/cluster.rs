@@ -24,10 +24,12 @@ pub fn runtime_parts() -> (RuntimeParts, Arc<CodecRegistry>, Arc<TransportRouter
     let parts = RuntimeParts::new(RuntimeConfig::default());
     let codec = Arc::new(actor_codec_registry());
     let router = Arc::new(TransportRouter::new());
-    parts.runtime().set_remote_sink(Arc::new(CodecRemoteSink::new(
-        codec.clone(),
-        router.clone(),
-    )));
+    parts
+        .runtime()
+        .set_remote_sink(Arc::new(CodecRemoteSink::new(
+            codec.clone(),
+            router.clone(),
+        )));
     (parts, codec, router)
 }
 
@@ -48,8 +50,13 @@ pub fn install(
         RegistryActor::new(node_id, config.registry, peers.clone()).with_event_dissemination(),
     )?;
     let metadata = runtime.spawn(
-        MetadataActor::new(node_id, config.metadata_lambda, peers.clone(), relay_mirror.clone())
-            .with_event_dissemination(),
+        MetadataActor::new(
+            node_id,
+            config.metadata_lambda,
+            peers.clone(),
+            relay_mirror.clone(),
+        )
+        .with_event_dissemination(),
     )?;
     let binder = Arc::new(OutboxRouteBinder::new(
         router,
@@ -95,9 +102,12 @@ pub fn install(
         outbox,
     });
     runtime.send_to(metadata, MetadataIn::SetNodeName { name })?;
-    runtime.send_to(metadata, MetadataIn::SetRelayUrl {
-        url: driver.relay_url().map(str::to_owned),
-    })?;
+    runtime.send_to(
+        metadata,
+        MetadataIn::SetRelayUrl {
+            url: driver.relay_url().map(str::to_owned),
+        },
+    )?;
     driver.install_actor_bridge();
     Ok(membership)
 }

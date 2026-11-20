@@ -8,11 +8,11 @@ mod platform;
 #[cfg(windows)]
 #[path = "terminal_windows.rs"]
 mod platform;
-pub(crate) use platform::{TerminalSession, TerminalWriter};
-#[cfg(target_os = "linux")]
-pub(crate) use platform::cancel_session;
 #[cfg(windows)]
 pub(crate) use platform::TerminalChild;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::cancel_session;
+pub(crate) use platform::{TerminalSession, TerminalWriter};
 
 /// The visible terminal dimensions, in character cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,11 +24,17 @@ pub struct TerminalSize {
 impl TerminalSize {
     pub(crate) fn validate(self) -> io::Result<()> {
         if self.rows == 0 || self.cols == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "terminal dimensions must be nonzero"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "terminal dimensions must be nonzero",
+            ));
         }
         #[cfg(windows)]
         if self.rows > i16::MAX as u16 || self.cols > i16::MAX as u16 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "terminal dimensions exceed ConPTY limits"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "terminal dimensions exceed ConPTY limits",
+            ));
         }
         Ok(())
     }

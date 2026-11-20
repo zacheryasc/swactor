@@ -131,16 +131,24 @@ pub(super) async fn open_reader(
     }
 }
 
+pub(super) struct StreamFrameOptions<'a> {
+    pub(super) relayed: Option<&'a [u8]>,
+    pub(super) frame_limit: usize,
+}
+
 pub(super) async fn write_frames(
     writer: &mut StreamWriter,
     frames: &[Vec<u8>],
-    relayed: Option<&[u8]>,
-    frame_limit: usize,
+    options: StreamFrameOptions<'_>,
     gate: Option<(&DataPlane, &str, Budget<'_>)>,
     record: &ActionObservation,
     evidence: &mut Evidence,
     emit: &Emitter<'_>,
 ) -> Result<()> {
+    let StreamFrameOptions {
+        relayed,
+        frame_limit,
+    } = options;
     let incarnation = writer.incarnation().revision;
     let mut offset = 0;
     for (index, frame) in frames.iter().enumerate() {

@@ -144,46 +144,41 @@ pub struct ProviderContext {
     pub bootstrap_env: BootstrapEnvSource,
 }
 
+type DashboardPluginFactory =
+    dyn Fn(BlockingWorkSender) -> dashboard::DashboardPlugin + Send + Sync;
+type ProvisionPluginFactory =
+    dyn Fn(ProviderContext) -> Result<Box<dyn ProvisionPlugin>, String> + Send + Sync;
+type SpecPreparer = dyn Fn(&mut NodeProvisionSpec) -> Result<(), String> + Send + Sync;
+type ProviderConfigurer = dyn Fn(myelin_control_contract::ProviderConfigurationRequest) -> Result<(), String>
+    + Send
+    + Sync;
+type OfferSearchFactory = dyn Fn(
+        myelin_control_contract::OfferSearchRequest,
+    ) -> Result<Vec<myelin_control_contract::Offer>, String>
+    + Send
+    + Sync;
+
+/// Runtime parts plus the continuation that runs once task authority exists.
+pub type RuntimeContinuation = Box<dyn FnOnce(Engine, TaskSpawner) -> Result<(), String>>;
+
 /// An application composition entry; fixture policy belongs to its caller.
 #[derive(Clone)]
 pub struct ProviderComposition {
     pub kind: ProviderKind,
     pub readiness: myelin_control_contract::ProviderReadiness,
     pub remote: bool,
-    pub http_plugin:
-        Option<Arc<dyn Fn(BlockingWorkSender) -> dashboard::DashboardPlugin + Send + Sync>>,
-    pub build:
-        Arc<dyn Fn(ProviderContext) -> Result<Box<dyn ProvisionPlugin>, String> + Send + Sync>,
-    pub prepare_spec: Arc<dyn Fn(&mut NodeProvisionSpec) -> Result<(), String> + Send + Sync>,
-    pub configure: Option<
-        Arc<
-            dyn Fn(myelin_control_contract::ProviderConfigurationRequest) -> Result<(), String>
-                + Send
-                + Sync,
-        >,
-    >,
-    pub search_offers: Option<
-        Arc<
-            dyn Fn(
-                    myelin_control_contract::OfferSearchRequest,
-                ) -> Result<Vec<myelin_control_contract::Offer>, String>
-                + Send
-                + Sync,
-        >,
-    >,
+    pub http_plugin: Option<Arc<DashboardPluginFactory>>,
+    pub build: Arc<ProvisionPluginFactory>,
+    pub prepare_spec: Arc<SpecPreparer>,
+    pub configure: Option<Arc<ProviderConfigurer>>,
+    pub search_offers: Option<Arc<OfferSearchFactory>>,
 }
 
 pub fn prepare_with_options<I>(
     args: I,
     capture_stdio: bool,
     stop_rx: Option<mpsc::Receiver<()>>,
-) -> Result<
-    (
-        RuntimeParts,
-        impl FnOnce(Engine, TaskSpawner) -> Result<(), String>,
-    ),
-    String,
->
+) -> Result<(RuntimeParts, RuntimeContinuation), String>
 where
     I: IntoIterator<Item = String>,
 {
@@ -195,13 +190,7 @@ pub fn prepare_with_providers<I>(
     capture_stdio: bool,
     providers: Vec<ProviderComposition>,
     stop_rx: Option<mpsc::Receiver<()>>,
-) -> Result<
-    (
-        RuntimeParts,
-        impl FnOnce(Engine, TaskSpawner) -> Result<(), String>,
-    ),
-    String,
->
+) -> Result<(RuntimeParts, RuntimeContinuation), String>
 where
     I: IntoIterator<Item = String>,
 {
@@ -328,288 +317,329 @@ where
         },
         Some(orch_stats_hook),
     );
-    Ok((parts, move |engine: Engine, tasks: TaskSpawner| {
-        bootstrap(
-            &mut orch_telemetry,
-            "engine",
-            "ready",
-            json!({"backend":"tokio","owns":"core+substrate"}),
-        );
-        let hardware_samples =
-            spawn_orchestrator_hardware_samplers(&tasks, &engine.handle(), &mut orch_telemetry);
-        let mut driver = match IrohDriver::with_engine(
-            tasks.clone(),
-            engine.handle(),
-            IrohDriverConfig {
-                secret_key: Some(identity),
-                relay_mode: config.relay.mode.clone(),
-                bind_port: config.endpoint_bind_port,
-                node: DistributedNodeConfig::default(),
-                peer_auth: None,
-                additional_alpns: vec![EDGE_ALPN.to_vec(), TELEMETRY_ALPN.to_vec()],
-            },
-        ) {
-            Ok(driver) => driver,
-            Err(error) => {
+    Ok((
+        parts,
+        Box::new(move |engine: Engine, tasks: TaskSpawner| {
+            bootstrap(
+                &mut orch_telemetry,
+                "engine",
+                "ready",
+                json!({"backend":"tokio","owns":"core+substrate"}),
+            );
+            let hardware_samples =
+                spawn_orchestrator_hardware_samplers(&tasks, &engine.handle(), &mut orch_telemetry);
+            let mut driver = match IrohDriver::with_engine(
+                tasks.clone(),
+                engine.handle(),
+                IrohDriverConfig {
+                    secret_key: Some(identity),
+                    relay_mode: config.relay.mode.clone(),
+                    bind_port: config.endpoint_bind_port,
+                    node: DistributedNodeConfig::default(),
+                    peer_auth: None,
+                    additional_alpns: vec![EDGE_ALPN.to_vec(), TELEMETRY_ALPN.to_vec()],
+                },
+            ) {
+                Ok(driver) => driver,
+                Err(error) => {
+                    bootstrap(
+                        &mut orch_telemetry,
+                        "iroh_driver",
+                        "failed",
+                        json!({"error":error.to_string()}),
+                    );
+                    return Err(format!("create iroh driver: {error}"));
+                }
+            };
+            driver.retain_telemetry_connections();
+            let remote_vast_relay_required = config
+                .provider_composition
+                .as_ref()
+                .map_or(config.provider.as_str() == "vastai", |provider| {
+                    provider.remote
+                })
+                && !matches!(config.relay.mode, RelayMode::Disabled);
+            if remote_vast_relay_required {
                 bootstrap(
                     &mut orch_telemetry,
-                    "iroh_driver",
-                    "failed",
-                    json!({"error":error.to_string()}),
+                    "iroh_relay",
+                    "waiting",
+                    json!({"relay_mode":format!("{:?}", config.relay.mode)}),
                 );
-                return Err(format!("create iroh driver: {error}"));
+                let endpoint = driver.wait_for_relay_endpoint()?;
+                bootstrap(
+                    &mut orch_telemetry,
+                    "iroh_relay",
+                    "ready",
+                    json!({"relay_url":endpoint.relay_urls().next().map(ToString::to_string)}),
+                );
             }
-        };
-        driver.retain_telemetry_connections();
-        let remote_vast_relay_required = config
-            .provider_composition
-            .as_ref()
-            .map_or(config.provider.as_str() == "vastai", |provider| {
-                provider.remote
-            })
-            && !matches!(config.relay.mode, RelayMode::Disabled);
-        if remote_vast_relay_required {
+            let live_coordinator_endpoint = driver.endpoint_addr_supplier();
+            let coordinator_endpoint =
+                advertised_endpoint(driver.endpoint_addr(), config.endpoint_addr_mask)?;
             bootstrap(
                 &mut orch_telemetry,
-                "iroh_relay",
-                "waiting",
-                json!({"relay_mode":format!("{:?}", config.relay.mode)}),
-            );
-            let endpoint = driver.wait_for_relay_endpoint()?;
-            bootstrap(
-                &mut orch_telemetry,
-                "iroh_relay",
+                "iroh_driver",
                 "ready",
-                json!({"relay_url":endpoint.relay_urls().next().map(ToString::to_string)}),
+                json!({"endpoint":coordinator_endpoint.clone(),"has_relay":coordinator_endpoint.relay_urls().next().is_some(),"direct_addr_count":coordinator_endpoint.ip_addrs().count(),"relay_mode":format!("{:?}", config.relay.mode),"endpoint_addr_mask":config.endpoint_addr_mask.as_str()}),
             );
-        }
-        let live_coordinator_endpoint = driver.endpoint_addr_supplier();
-        let coordinator_endpoint =
-            advertised_endpoint(driver.endpoint_addr(), config.endpoint_addr_mask)?;
-        bootstrap(
-            &mut orch_telemetry,
-            "iroh_driver",
-            "ready",
-            json!({"endpoint":coordinator_endpoint.clone(),"has_relay":coordinator_endpoint.relay_urls().next().is_some(),"direct_addr_count":coordinator_endpoint.ip_addrs().count(),"relay_mode":format!("{:?}", config.relay.mode),"endpoint_addr_mask":config.endpoint_addr_mask.as_str()}),
-        );
-        bootstrap(
-            &mut orch_telemetry,
-            "endpoint_config_snapshot",
-            "ready",
-            json!({
-                "producer":"myelin-orchestrator",
-                "coordinator_endpoint":coordinator_endpoint.clone(),
-                "has_relay":coordinator_endpoint.relay_urls().next().is_some(),
-                "direct_addr_count":coordinator_endpoint.ip_addrs().count(),
-                "relay_mode":format!("{:?}", config.relay.mode),
-                "endpoint_addr_mask":config.endpoint_addr_mask.as_str(),
-                "connectivity_preflight":"ready",
-            }),
-        );
-        let stack = DistributionRuntimeStack::new_from_runtime(
-            runtime,
-            codec,
-            transport_router,
-            driver.node_id(),
-            DistributedNodeConfig::default(),
-            engine.handle(),
-        );
-        let ingress = ServeClusterIngress::new(stack.runtime.create_sender());
-        let _ingress_lifetime = ServeClusterIngressLifetime(&ingress);
-        let orch_stdio_actor = orch_stdio_capture
-            .map(|capture| {
-                capture.start(
-                    &engine.handle().blocking_work_sender(),
-                    &stack.runtime,
-                    ingress.clone(),
-                )
-            })
-            .transpose()?;
-        bootstrap(
-            &mut orch_telemetry,
-            "distribution_stack",
-            "ready",
-            json!({"actors":"initialized","route_view":"initialized","membership":"transport-events"}),
-        );
-        bootstrap(
-            &mut orch_telemetry,
-            "codecs",
-            "ready",
-            json!({"registered":["node_agent","orchestrator","provisioner","prompt_rpc","telemetry"]}),
-        );
-        driver.enable_actor_bridge(iroh_driver::ActorBridgeConfig {
-            runtime: stack.runtime.clone(),
-            codec: stack.codec.clone(),
-            routes: stack.actor_bridge_routes(),
-            swim: stack.actors.swim,
-            relay_mirror: stack.relay_mirror.clone(),
-            route_view: stack.route_view.clone(),
-            outbox: stack.outbox.clone(),
-        });
-        let snapshot = manual_core.snapshot();
-        let recovery_run_id = snapshot.run_id;
-        let recovery_swim_peers = snapshot
-            .nodes
-            .iter()
-            .filter(|node| !matches!(node.phase, NodePhase::Stopped))
-            .filter_map(|node| node.runtime.as_ref().map(|runtime| runtime.swim_node_id))
-            .collect::<Vec<_>>();
-        let data_namespace = crate::data_namespace::DataNamespaceAuthority::start(
-            &stack,
-            &driver,
-            data_namespace_path,
-            recovery_swim_peers.clone(),
-        )?;
-        let recovery_nodes = snapshot
-            .nodes
-            .iter()
-            .filter(|node| !matches!(node.phase, NodePhase::Stopped))
-            .filter_map(|node| {
-                node.runtime
-                    .as_ref()
-                    .map(|runtime| (node.logical_node_id, runtime))
-            })
-            .map(|(node_id, runtime)| {
-                serde_json::from_str::<EndpointAddr>(&runtime.endpoint)
-                    .map(|endpoint| {
-                        (
-                            node_id,
-                            endpoint,
-                            (runtime.node_actor, runtime.swim_node_id),
-                        )
-                    })
-                    .map_err(|error| {
-                        format!("parse persisted endpoint for node {node_id}: {error}")
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for (_, _, (node_actor, swim_node_id)) in &recovery_nodes {
-            if let Ok(mut pinned) = stack.pinned_routes.write() {
-                pinned.insert(*node_actor, *swim_node_id);
-            }
-            if let Ok(mut routes) = stack.route_view.write() {
-                routes.insert(*node_actor, *swim_node_id);
-            }
-            stack.route_binder.ensure_routable(*node_actor);
-        }
-        if !recovery_nodes.is_empty() {
-            driver.join(
-                &recovery_nodes
-                    .iter()
-                    .map(|(_, endpoint, _)| endpoint.clone())
-                    .collect::<Vec<_>>(),
+            bootstrap(
+                &mut orch_telemetry,
+                "endpoint_config_snapshot",
+                "ready",
+                json!({
+                    "producer":"myelin-orchestrator",
+                    "coordinator_endpoint":coordinator_endpoint.clone(),
+                    "has_relay":coordinator_endpoint.relay_urls().next().is_some(),
+                    "direct_addr_count":coordinator_endpoint.ip_addrs().count(),
+                    "relay_mode":format!("{:?}", config.relay.mode),
+                    "endpoint_addr_mask":config.endpoint_addr_mask.as_str(),
+                    "connectivity_preflight":"ready",
+                }),
             );
-            for (node_id, _, (node_actor, _)) in &recovery_nodes {
-                // Dial each worker directly (fresh endpoint) in addition to the
-                // join above: a restarted orchestrator has new direct addresses,
-                // while every worker still caches the pre-restart endpoint for
-                // redials. Without this push, worker egress to the orchestrator
-                // black-holes until endpoint gossip rediscovers the fresh
-                // addresses, stranding namespace clients during recovery.
-                let mut dial_targets = vec![coordinator_endpoint.clone()];
-                dial_targets.extend(
-                    recovery_nodes
-                        .iter()
-                        .filter(|(peer_id, _, _)| peer_id != node_id)
-                        .map(|(_, endpoint, _)| endpoint.clone()),
-                );
-                let _ = stack.runtime.send_to(
-                    *node_actor,
-                    NodeAgentMsg::JoinPeers {
-                        endpoints: dial_targets,
-                    },
-                );
-                let _ = stack
-                    .runtime
-                    .send_to(*node_actor, NodeAgentMsg::ResyncRoutes);
-            }
-        }
-        driver.install_actor_bridge();
-        bootstrap(
-            &mut orch_telemetry,
-            "actor_bridge",
-            "ready",
-            json!({"transport":"iroh","routes":"attached","actor_bridge":"event-driven"}),
-        );
-
-        let dashboard: Option<DashboardSupport>;
-
-        let orchestrator_report_actor = stack
-            .runtime
-            .spawn(OrchestratorReportForwarder {
-                ingress: ingress.clone(),
-            })
-            .map_err(|error| format!("spawn orchestrator report actor: {error}"))?;
-        stack.register_local_actor(driver.register_actor(orchestrator_report_actor, 1));
-
-        let sink = PluginSink::new(Arc::new(ChannelObservationSink {
-            ingress: ingress.clone(),
-        }));
-        let shared_config = Arc::new(Mutex::new(config.clone()));
-        let live_orchestrator_actor = Arc::new(Mutex::new(None::<ActorAddress>));
-        let bootstrap_route_config = Arc::clone(&shared_config);
-        let bootstrap_route_actor = Arc::clone(&live_orchestrator_actor);
-        let bootstrap_env_source: BootstrapEnvSource = Arc::new(move || {
-            let config = bootstrap_route_config.lock();
-            let endpoint =
-                advertised_endpoint(live_coordinator_endpoint(), config.endpoint_addr_mask)?;
-            let actor = (*bootstrap_route_actor.lock()).ok_or_else(|| {
-                "current orchestrator actor is unavailable before SSH bootstrap".to_owned()
-            })?;
-            Ok(vec![
-                (
-                    "MYELIN_COORDINATOR_ENDPOINT".to_owned(),
-                    serde_json::to_string(&endpoint)
-                        .map_err(|error| format!("serialize live coordinator endpoint: {error}"))?,
-                ),
-                (
-                    "MYELIN_ORCHESTRATOR_ACTOR".to_owned(),
-                    serde_json::to_string(&actor)
-                        .map_err(|error| format!("serialize live orchestrator actor: {error}"))?,
-                ),
-            ])
-        });
-        let provider_runtime = stack.runtime.clone();
-        let provider_engine = engine.handle();
-        let provider_config = Arc::clone(&shared_config);
-        let provider_registry = state_dir.process_registry_path();
-        let provider_bootstrap_env = Arc::clone(&bootstrap_env_source);
-        let provider_tasks = VastAiTaskPort::new(&tasks, engine.handle().blocking_work_sender());
-        let validation_tasks = provider_tasks.clone();
-        let provider_factory: ProviderFactory = Arc::new(move || {
-            provider_config.lock().clone().build_provisioner(
-                provider_runtime.clone(),
-                provider_engine.clone(),
-                provider_tasks.clone(),
-                provider_registry.clone(),
-                Arc::clone(&provider_bootstrap_env),
-            )
-        });
-        let spec_config = Arc::clone(&shared_config);
-        let spec_coordinator = coordinator_endpoint.clone();
-        let spec_route_actor = Arc::clone(&live_orchestrator_actor);
-        let spec_builder: SpecBuilder = Arc::new(move |node_id, orchestrator_actor| {
-            *spec_route_actor.lock() = Some(orchestrator_actor);
-            let config = spec_config.lock();
-            let spec = config.node_spec_for_stage(
-                spec_coordinator.clone(),
-                orchestrator_actor,
-                node_id,
-                0,
+            let stack = DistributionRuntimeStack::new_from_runtime(
+                runtime,
+                codec,
+                transport_router,
+                driver.node_id(),
+                DistributedNodeConfig::default(),
+                engine.handle(),
+            );
+            let ingress = ServeClusterIngress::new(stack.runtime.create_sender());
+            let _ingress_lifetime = ServeClusterIngressLifetime(&ingress);
+            let orch_stdio_actor = orch_stdio_capture
+                .map(|capture| {
+                    capture.start(
+                        &engine.handle().blocking_work_sender(),
+                        &stack.runtime,
+                        ingress.clone(),
+                    )
+                })
+                .transpose()?;
+            bootstrap(
+                &mut orch_telemetry,
+                "distribution_stack",
+                "ready",
+                json!({"actors":"initialized","route_view":"initialized","membership":"transport-events"}),
+            );
+            bootstrap(
+                &mut orch_telemetry,
+                "codecs",
+                "ready",
+                json!({"registered":["node_agent","orchestrator","provisioner","prompt_rpc","telemetry"]}),
+            );
+            driver.enable_actor_bridge(iroh_driver::ActorBridgeConfig {
+                runtime: stack.runtime.clone(),
+                codec: stack.codec.clone(),
+                routes: stack.actor_bridge_routes(),
+                swim: stack.actors.swim,
+                relay_mirror: stack.relay_mirror.clone(),
+                route_view: stack.route_view.clone(),
+                outbox: stack.outbox.clone(),
+            });
+            let snapshot = manual_core.snapshot();
+            let recovery_run_id = snapshot.run_id;
+            let recovery_swim_peers = snapshot
+                .nodes
+                .iter()
+                .filter(|node| !matches!(node.phase, NodePhase::Stopped))
+                .filter_map(|node| node.runtime.as_ref().map(|runtime| runtime.swim_node_id))
+                .collect::<Vec<_>>();
+            let data_namespace = crate::data_namespace::DataNamespaceAuthority::start(
+                &stack,
+                &driver,
+                data_namespace_path,
+                recovery_swim_peers.clone(),
             )?;
-            Ok(spec)
-        });
-        let validation_config = Arc::clone(&shared_config);
-        let validation_runtime = stack.runtime.clone();
-        let validation_engine = engine.handle();
-        let validation_registry = state_dir.process_registry_path();
-        let validation_bootstrap_env = Arc::clone(&bootstrap_env_source);
-        let config_validator: ConfigValidator = Arc::new(move |request| {
-            let mut candidate = validation_config.lock().clone();
-            if let Some(provider) = &candidate.provider_composition {
-                if let Some(configure) = &provider.configure {
-                    configure(request)?;
+            let recovery_nodes = snapshot
+                .nodes
+                .iter()
+                .filter(|node| !matches!(node.phase, NodePhase::Stopped))
+                .filter_map(|node| {
+                    node.runtime
+                        .as_ref()
+                        .map(|runtime| (node.logical_node_id, runtime))
+                })
+                .map(|(node_id, runtime)| {
+                    serde_json::from_str::<EndpointAddr>(&runtime.endpoint)
+                        .map(|endpoint| {
+                            (
+                                node_id,
+                                endpoint,
+                                (runtime.node_actor, runtime.swim_node_id),
+                            )
+                        })
+                        .map_err(|error| {
+                            format!("parse persisted endpoint for node {node_id}: {error}")
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for (_, _, (node_actor, swim_node_id)) in &recovery_nodes {
+                if let Ok(mut pinned) = stack.pinned_routes.write() {
+                    pinned.insert(*node_actor, *swim_node_id);
                 }
+                if let Ok(mut routes) = stack.route_view.write() {
+                    routes.insert(*node_actor, *swim_node_id);
+                }
+                stack.route_binder.ensure_routable(*node_actor);
+            }
+            if !recovery_nodes.is_empty() {
+                driver.join(
+                    &recovery_nodes
+                        .iter()
+                        .map(|(_, endpoint, _)| endpoint.clone())
+                        .collect::<Vec<_>>(),
+                );
+                for (node_id, _, (node_actor, _)) in &recovery_nodes {
+                    // Dial each worker directly (fresh endpoint) in addition to the
+                    // join above: a restarted orchestrator has new direct addresses,
+                    // while every worker still caches the pre-restart endpoint for
+                    // redials. Without this push, worker egress to the orchestrator
+                    // black-holes until endpoint gossip rediscovers the fresh
+                    // addresses, stranding namespace clients during recovery.
+                    let mut dial_targets = vec![coordinator_endpoint.clone()];
+                    dial_targets.extend(
+                        recovery_nodes
+                            .iter()
+                            .filter(|(peer_id, _, _)| peer_id != node_id)
+                            .map(|(_, endpoint, _)| endpoint.clone()),
+                    );
+                    let _ = stack.runtime.send_to(
+                        *node_actor,
+                        NodeAgentMsg::JoinPeers {
+                            endpoints: dial_targets,
+                        },
+                    );
+                    let _ = stack
+                        .runtime
+                        .send_to(*node_actor, NodeAgentMsg::ResyncRoutes);
+                }
+            }
+            driver.install_actor_bridge();
+            bootstrap(
+                &mut orch_telemetry,
+                "actor_bridge",
+                "ready",
+                json!({"transport":"iroh","routes":"attached","actor_bridge":"event-driven"}),
+            );
+
+            let dashboard: Option<DashboardSupport>;
+
+            let orchestrator_report_actor = stack
+                .runtime
+                .spawn(OrchestratorReportForwarder {
+                    ingress: ingress.clone(),
+                })
+                .map_err(|error| format!("spawn orchestrator report actor: {error}"))?;
+            stack.register_local_actor(driver.register_actor(orchestrator_report_actor, 1));
+
+            let sink = PluginSink::new(Arc::new(ChannelObservationSink {
+                ingress: ingress.clone(),
+            }));
+            let shared_config = Arc::new(Mutex::new(config.clone()));
+            let live_orchestrator_actor = Arc::new(Mutex::new(None::<ActorAddress>));
+            let bootstrap_route_config = Arc::clone(&shared_config);
+            let bootstrap_route_actor = Arc::clone(&live_orchestrator_actor);
+            let bootstrap_env_source: BootstrapEnvSource = Arc::new(move || {
+                let config = bootstrap_route_config.lock();
+                let endpoint =
+                    advertised_endpoint(live_coordinator_endpoint(), config.endpoint_addr_mask)?;
+                let actor = (*bootstrap_route_actor.lock()).ok_or_else(|| {
+                    "current orchestrator actor is unavailable before SSH bootstrap".to_owned()
+                })?;
+                Ok(vec![
+                    (
+                        "MYELIN_COORDINATOR_ENDPOINT".to_owned(),
+                        serde_json::to_string(&endpoint).map_err(|error| {
+                            format!("serialize live coordinator endpoint: {error}")
+                        })?,
+                    ),
+                    (
+                        "MYELIN_ORCHESTRATOR_ACTOR".to_owned(),
+                        serde_json::to_string(&actor).map_err(|error| {
+                            format!("serialize live orchestrator actor: {error}")
+                        })?,
+                    ),
+                ])
+            });
+            let provider_runtime = stack.runtime.clone();
+            let provider_engine = engine.handle();
+            let provider_config = Arc::clone(&shared_config);
+            let provider_registry = state_dir.process_registry_path();
+            let provider_bootstrap_env = Arc::clone(&bootstrap_env_source);
+            let provider_tasks =
+                VastAiTaskPort::new(&tasks, engine.handle().blocking_work_sender());
+            let validation_tasks = provider_tasks.clone();
+            let provider_factory: ProviderFactory = Arc::new(move || {
+                provider_config.lock().clone().build_provisioner(
+                    provider_runtime.clone(),
+                    provider_engine.clone(),
+                    provider_tasks.clone(),
+                    provider_registry.clone(),
+                    Arc::clone(&provider_bootstrap_env),
+                )
+            });
+            let spec_config = Arc::clone(&shared_config);
+            let spec_coordinator = coordinator_endpoint.clone();
+            let spec_route_actor = Arc::clone(&live_orchestrator_actor);
+            let spec_builder: SpecBuilder = Arc::new(move |node_id, orchestrator_actor| {
+                *spec_route_actor.lock() = Some(orchestrator_actor);
+                let config = spec_config.lock();
+                let spec = config.node_spec_for_stage(
+                    spec_coordinator.clone(),
+                    orchestrator_actor,
+                    node_id,
+                    0,
+                )?;
+                Ok(spec)
+            });
+            let validation_config = Arc::clone(&shared_config);
+            let validation_runtime = stack.runtime.clone();
+            let validation_engine = engine.handle();
+            let validation_registry = state_dir.process_registry_path();
+            let validation_bootstrap_env = Arc::clone(&bootstrap_env_source);
+            let config_validator: ConfigValidator = Arc::new(move |request| {
+                let mut candidate = validation_config.lock().clone();
+                if let Some(provider) = &candidate.provider_composition {
+                    if let Some(configure) = &provider.configure {
+                        configure(request)?;
+                    }
+                    let _ = candidate.build_provisioner(
+                        validation_runtime.clone(),
+                        validation_engine.clone(),
+                        validation_tasks.clone(),
+                        validation_registry.clone(),
+                        Arc::clone(&validation_bootstrap_env),
+                    )?;
+                    return Ok(());
+                }
+                if candidate.provider.as_str() != "vastai" {
+                    return Ok(());
+                }
+                let vastai = candidate
+                    .vastai
+                    .as_mut()
+                    .ok_or_else(|| "Vast.ai configuration is unavailable".to_owned())?;
+                if let Some(api_key) = request.api_key
+                    && vastai.api_key.as_deref() != Some(api_key.as_str())
+                {
+                    if vastai.webhooks.is_some() {
+                        return Err("changing the Vast.ai API key requires restarting with matching webhook credentials".to_owned());
+                    }
+                    vastai.client = Some(swactor_vastai::VastClient::new(&api_key));
+                    vastai.api_key = Some(api_key);
+                }
+                if let Some(path) = request.ssh_identity {
+                    vastai.ssh_identity = Some(expand_home_path(&path)?);
+                }
+                if let Some(command) = request.bootstrap_command {
+                    vastai.bootstrap_command = Some(command);
+                }
+
+                if vastai.api_key.as_deref().is_none_or(str::is_empty) {
+                    return Err("Vast.ai API key is required for live offer search".to_owned());
+                }
+                candidate.prepare_vastai_ssh_key()?;
                 let _ = candidate.build_provisioner(
                     validation_runtime.clone(),
                     validation_engine.clone(),
@@ -617,281 +647,246 @@ where
                     validation_registry.clone(),
                     Arc::clone(&validation_bootstrap_env),
                 )?;
-                return Ok(());
-            }
-            if candidate.provider.as_str() != "vastai" {
-                return Ok(());
-            }
-            let vastai = candidate
-                .vastai
-                .as_mut()
-                .ok_or_else(|| "Vast.ai configuration is unavailable".to_owned())?;
-            if let Some(api_key) = request.api_key
-                && vastai.api_key.as_deref() != Some(api_key.as_str())
-            {
-                if vastai.webhooks.is_some() {
-                    return Err("changing the Vast.ai API key requires restarting with matching webhook credentials".to_owned());
-                }
-                vastai.client = Some(swactor_vastai::VastClient::new(&api_key));
-                vastai.api_key = Some(api_key);
-            }
-            if let Some(path) = request.ssh_identity {
-                vastai.ssh_identity = Some(expand_home_path(&path)?);
-            }
-            if let Some(command) = request.bootstrap_command {
-                vastai.bootstrap_command = Some(command);
-            }
-
-            if vastai.api_key.as_deref().is_none_or(str::is_empty) {
-                return Err("Vast.ai API key is required for live offer search".to_owned());
-            }
-            candidate.prepare_vastai_ssh_key()?;
-            let _ = candidate.build_provisioner(
-                validation_runtime.clone(),
-                validation_engine.clone(),
-                validation_tasks.clone(),
-                validation_registry.clone(),
-                Arc::clone(&validation_bootstrap_env),
-            )?;
-            *validation_config.lock() = candidate;
-            Ok(())
-        });
-        let offer_searcher: Option<OfferSearcher> =
-            if let Some(provider) = &config.provider_composition {
-                provider.search_offers.clone()
-            } else if config.provider.as_str() == "vastai" {
-                let search_config = Arc::clone(&shared_config);
-                Some(Arc::new(move |request: OfferSearchRequest| {
-                    request.validate()?;
-                    let criteria = request.browse_criteria();
-                    let config = search_config.lock().clone();
-                    let vastai = config
-                        .vastai
-                        .ok_or_else(|| "Vast.ai configuration is unavailable".to_owned())?;
-                    let api_key = vastai
-                        .api_key
-                        .ok_or_else(|| "Vast.ai API key is not configured".to_owned())?;
-                    let mut client = ToolsVastAiLeaseClient::from_api_key(api_key)?;
-                    Ok(client
-                        .browse_offers(&criteria)?
-                        .into_iter()
-                        .map(|offer| OfferDto {
-                            offer_id: offer.id,
-                            host_id: offer.host_id,
-                            gpu_model: offer.gpu_name,
-                            gpu_ram_mb: offer.gpu_ram,
-                            compute_cap: offer.compute_cap,
-                            verification: offer.verification,
-                            reliability: offer.reliability2,
-                            download_mbps: offer.inet_down,
-                            upload_mbps: offer.inet_up,
-                            location: offer.geolocation,
-                            hourly_price: offer.dph_total,
-                            download_cost_per_tb: offer.inet_down_cost_per_tb,
-                            upload_cost_per_tb: offer.inet_up_cost_per_tb,
-                        })
-                        .collect())
-                }) as OfferSearcher)
-            } else {
-                None
-            };
-        let initial_configuration = config
-            .vastai
-            .as_ref()
-            .map(|vastai| ProviderConfigurationRequest {
-                api_key: vastai.api_key.clone(),
-                ssh_identity: vastai
-                    .ssh_identity
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().into_owned()),
-                bootstrap_command: vastai.bootstrap_command.clone(),
-            })
-            .or_else(|| {
-                config
-                    .provider_composition
-                    .as_ref()
-                    .filter(|provider| provider.http_plugin.is_some())
-                    .map(|_| ProviderConfigurationRequest {
-                        api_key: None,
-                        ssh_identity: None,
-                        bootstrap_command: None,
-                    })
+                *validation_config.lock() = candidate;
+                Ok(())
             });
-        let control_generation = state_dir.allocate_control_generation()?;
-        let manual = ManualActorControl::new(
-            manual_core,
-            stack.runtime.clone(),
-            stack.engine.blocking_work_sender(),
-            ManualActorControlConfig {
-                state_dir: state_dir.clone(),
-                sink,
-                provider_factory,
-                spec_builder,
-                config_validator: Some(config_validator),
-                offer_searcher,
-                control_generation,
-            },
-        );
-        let orchestrator_actor = match stack.runtime.spawn(
-            OrchestratorActor::new(
-                RunConfig {
-                    run_id: RunId(config.run_id),
-                    max_tokens: u64::from(config.default_max_tokens),
-                    prompt: Vec::new(),
+            let offer_searcher: Option<OfferSearcher> =
+                if let Some(provider) = &config.provider_composition {
+                    provider.search_offers.clone()
+                } else if config.provider.as_str() == "vastai" {
+                    let search_config = Arc::clone(&shared_config);
+                    Some(Arc::new(move |request: OfferSearchRequest| {
+                        request.validate()?;
+                        let criteria = request.browse_criteria();
+                        let config = search_config.lock().clone();
+                        let vastai = config
+                            .vastai
+                            .ok_or_else(|| "Vast.ai configuration is unavailable".to_owned())?;
+                        let api_key = vastai
+                            .api_key
+                            .ok_or_else(|| "Vast.ai API key is not configured".to_owned())?;
+                        let mut client = ToolsVastAiLeaseClient::from_api_key(api_key)?;
+                        Ok(client
+                            .browse_offers(&criteria)?
+                            .into_iter()
+                            .map(|offer| OfferDto {
+                                offer_id: offer.id,
+                                host_id: offer.host_id,
+                                gpu_model: offer.gpu_name,
+                                gpu_ram_mb: offer.gpu_ram,
+                                compute_cap: offer.compute_cap,
+                                verification: offer.verification,
+                                reliability: offer.reliability2,
+                                download_mbps: offer.inet_down,
+                                upload_mbps: offer.inet_up,
+                                location: offer.geolocation,
+                                hourly_price: offer.dph_total,
+                                download_cost_per_tb: offer.inet_down_cost_per_tb,
+                                upload_cost_per_tb: offer.inet_up_cost_per_tb,
+                            })
+                            .collect())
+                    }) as OfferSearcher)
+                } else {
+                    None
+                };
+            let initial_configuration = config
+                .vastai
+                .as_ref()
+                .map(|vastai| ProviderConfigurationRequest {
+                    api_key: vastai.api_key.clone(),
+                    ssh_identity: vastai
+                        .ssh_identity
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned()),
+                    bootstrap_command: vastai.bootstrap_command.clone(),
+                })
+                .or_else(|| {
+                    config
+                        .provider_composition
+                        .as_ref()
+                        .filter(|provider| provider.http_plugin.is_some())
+                        .map(|_| ProviderConfigurationRequest {
+                            api_key: None,
+                            ssh_identity: None,
+                            bootstrap_command: None,
+                        })
+                });
+            let control_generation = state_dir.allocate_control_generation()?;
+            let manual = ManualActorControl::new(
+                manual_core,
+                stack.runtime.clone(),
+                stack.engine.blocking_work_sender(),
+                ManualActorControlConfig {
+                    state_dir: state_dir.clone(),
+                    sink,
+                    provider_factory,
+                    spec_builder,
+                    config_validator: Some(config_validator),
+                    offer_searcher,
+                    control_generation,
                 },
-                Some(orchestrator_report_actor),
-            )
-            .with_manual_control(manual)
-            .with_contextual_artifact_cleanup(ContextualArtifactCleanup::new(
-                data_namespace.directory(),
-            )),
-        ) {
-            Ok(actor) => actor,
-            Err(error) => return Err(format!("spawn orchestrator actor: {error}")),
-        };
-        stack.register_local_actor(driver.register_actor(orchestrator_actor, 1));
-        // The live actor handle is a static fact from spawn time; recovery
-        // tooling (the control endpoint route) needs it before any SSH
-        // bootstrap has driven the spec builder.
-        *live_orchestrator_actor.lock() = Some(orchestrator_actor);
-        let _control_publication =
-            crate::orchestration::distribution_stack::RegistryServicePublication::start(
-                &stack,
-                &driver,
-                CONTROL_REGISTRY_NAME,
-                orchestrator_actor,
-                control_generation,
-                recovery_swim_peers,
-            )?;
+            );
+            let orchestrator_actor = match stack.runtime.spawn(
+                OrchestratorActor::new(
+                    RunConfig {
+                        run_id: RunId(config.run_id),
+                        max_tokens: u64::from(config.default_max_tokens),
+                        prompt: Vec::new(),
+                    },
+                    Some(orchestrator_report_actor),
+                )
+                .with_manual_control(manual)
+                .with_contextual_artifact_cleanup(ContextualArtifactCleanup::new(
+                    data_namespace.directory(),
+                )),
+            ) {
+                Ok(actor) => actor,
+                Err(error) => return Err(format!("spawn orchestrator actor: {error}")),
+            };
+            stack.register_local_actor(driver.register_actor(orchestrator_actor, 1));
+            // The live actor handle is a static fact from spawn time; recovery
+            // tooling (the control endpoint route) needs it before any SSH
+            // bootstrap has driven the spec builder.
+            *live_orchestrator_actor.lock() = Some(orchestrator_actor);
+            let _control_publication =
+                crate::orchestration::distribution_stack::RegistryServicePublication::start(
+                    &stack,
+                    &driver,
+                    CONTROL_REGISTRY_NAME,
+                    orchestrator_actor,
+                    control_generation,
+                    recovery_swim_peers,
+                )?;
 
-        let control_plugin = control::plugin(
-            stack.runtime.clone(),
-            orchestrator_actor,
-            data_namespace.control(),
-            Arc::clone(&bootstrap_env_source),
-        );
-        let mut plugins = vec![control_plugin];
-        if let Some(webhooks) = config
-            .vastai
-            .as_ref()
-            .and_then(|vastai| vastai.webhooks.as_ref())
-        {
-            plugins.push(dashboard::DashboardPlugin::new(
-                webhooks.router(engine.handle().blocking_work_sender()),
-            ));
-        }
-        if let Some(plugin) = config
-            .provider_composition
-            .as_ref()
-            .and_then(|provider| provider.http_plugin.as_ref())
-        {
-            plugins.push(plugin(engine.handle().blocking_work_sender()));
-        }
-        dashboard = DashboardSupport::start_with_plugins(
-            config.dashboard,
-            &tasks,
-            &engine.handle(),
-            driver.endpoint(),
-            plugins,
-        )?;
-        if let Some(request) = initial_configuration {
+            let control_plugin = control::plugin(
+                stack.runtime.clone(),
+                orchestrator_actor,
+                data_namespace.control(),
+                Arc::clone(&bootstrap_env_source),
+            );
+            let mut plugins = vec![control_plugin];
+            if let Some(webhooks) = config
+                .vastai
+                .as_ref()
+                .and_then(|vastai| vastai.webhooks.as_ref())
+            {
+                plugins.push(dashboard::DashboardPlugin::new(
+                    webhooks.router(engine.handle().blocking_work_sender()),
+                ));
+            }
+            if let Some(plugin) = config
+                .provider_composition
+                .as_ref()
+                .and_then(|provider| provider.http_plugin.as_ref())
+            {
+                plugins.push(plugin(engine.handle().blocking_work_sender()));
+            }
+            dashboard = DashboardSupport::start_with_plugins(
+                config.dashboard,
+                &tasks,
+                &engine.handle(),
+                driver.endpoint(),
+                plugins,
+            )?;
+            if let Some(request) = initial_configuration {
+                stack
+                    .runtime
+                    .send_to(
+                        orchestrator_actor,
+                        OrchestratorMsg::Manual(ManualControlMsg::Configure {
+                            request,
+                            reply_to: None,
+                        }),
+                    )
+                    .map_err(|error| format!("route initial provider validation: {error}"))?;
+            }
+            if let Some(dashboard) = &dashboard {
+                dashboard.observe_local(orch_telemetry.endpoint());
+                for (node_id, endpoint, _) in &recovery_nodes {
+                    dashboard.subscribe_node(endpoint.clone(), recovery_run_id, *node_id);
+                }
+            }
+            let peers = driver.peer_connector();
+            let route_ingress = ingress.clone();
+            let distribution_wake: Arc<dyn Fn() + Send + Sync> =
+                Arc::new(move || route_ingress.send(ServeClusterMsg::DistributionChanged));
+            stack.watch_membership(Arc::downgrade(&distribution_wake));
             stack
                 .runtime
                 .send_to(
-                    orchestrator_actor,
-                    OrchestratorMsg::Manual(ManualControlMsg::Configure {
-                        request,
-                        reply_to: None,
-                    }),
+                    stack.actors.directory,
+                    DirectoryIn::WatchRoutes {
+                        changed: Arc::downgrade(&distribution_wake),
+                    },
                 )
-                .map_err(|error| format!("route initial provider validation: {error}"))?;
-        }
-        if let Some(dashboard) = &dashboard {
-            dashboard.observe_local(orch_telemetry.endpoint());
-            for (node_id, endpoint, _) in &recovery_nodes {
-                dashboard.subscribe_node(endpoint.clone(), recovery_run_id, *node_id);
-            }
-        }
-        let peers = driver.peer_connector();
-        let route_ingress = ingress.clone();
-        let distribution_wake: Arc<dyn Fn() + Send + Sync> =
-            Arc::new(move || route_ingress.send(ServeClusterMsg::DistributionChanged));
-        stack.watch_membership(Arc::downgrade(&distribution_wake));
-        stack
-            .runtime
-            .send_to(
-                stack.actors.directory,
-                DirectoryIn::WatchRoutes {
-                    changed: Arc::downgrade(&distribution_wake),
-                },
-            )
-            .map_err(|error| format!("subscribe daemon route changes: {error}"))?;
-        let connection_watch = driver
-            .connection_observer()
-            .watch_connections(Arc::clone(&distribution_wake));
-        orch_telemetry.serve(&tasks, driver);
-        bootstrap(
-            &mut orch_telemetry,
-            "fleet_control",
-            "started",
-            json!({
-                "mode":"manual",
-                "commands":["provision","kill"],
-                "transport":"direct_actor_message",
-            }),
-        );
-        bootstrap(
-            &mut orch_telemetry,
-            "serve_cluster",
-            "started",
-            json!({"mode":"daemon","ingress":"actor-events"}),
-        );
+                .map_err(|error| format!("subscribe daemon route changes: {error}"))?;
+            let connection_watch = driver
+                .connection_observer()
+                .watch_connections(Arc::clone(&distribution_wake));
+            orch_telemetry.serve(&tasks, driver);
+            bootstrap(
+                &mut orch_telemetry,
+                "fleet_control",
+                "started",
+                json!({
+                    "mode":"manual",
+                    "commands":["provision","kill"],
+                    "transport":"direct_actor_message",
+                }),
+            );
+            bootstrap(
+                &mut orch_telemetry,
+                "serve_cluster",
+                "started",
+                json!({"mode":"daemon","ingress":"actor-events"}),
+            );
 
-        let runtime = stack.runtime.clone();
-        let completion = ActorCompletion::new();
-        let serve_actor = runtime
-            .spawn(ServeClusterActor {
-                peers,
-                stack,
-                ingress: ingress.clone(),
-                _distribution_wake: distribution_wake,
-                _connection_watch: connection_watch,
-                orchestrator_report_actor,
-                dashboard,
-                orch_telemetry,
-                orch_stdio_actor,
-                hardware_samples,
-                run_id: config.run_id,
-                orchestrator_node_id: config.node_id,
-                provider: config.provider.clone(),
-                orchestrator_actor,
-                sender: runtime.create_sender(),
-                lifecycle: ServeClusterLifecycle::new(),
-                ready_peers: BTreeMap::new(),
-                dispatched_deployments: BTreeMap::new(),
-                requires_deployment_receipt: config.deployment.is_some(),
-                pending_undispatched_readies: BTreeMap::new(),
-                flush_reply_actor: None,
-                completion: Some(completion.clone()),
-            })
-            .map_err(|error| format!("spawn daemon lifecycle actor: {error}"))?;
-        ingress.bind(serve_actor);
-        ingress.send(ServeClusterMsg::DistributionChanged);
-        if let Err(error) = spawn_stop_listener(
-            &engine.handle().blocking_work_sender(),
-            &runtime,
-            stop_rx,
-            serve_actor,
-        ) {
-            let _ = runtime.send_to(serve_actor, ServeClusterMsg::Abort(error));
-        }
-        let result = completion.wait();
-        if result.is_ok() {
-            let snapshot = state_dir.load_snapshot()?;
-            state_dir.cleanup_recovery_checkpoint(&snapshot)?;
-        }
-        result
-    }))
+            let runtime = stack.runtime.clone();
+            let completion = ActorCompletion::new();
+            let serve_actor = runtime
+                .spawn(ServeClusterActor {
+                    peers,
+                    stack,
+                    ingress: ingress.clone(),
+                    _distribution_wake: distribution_wake,
+                    _connection_watch: connection_watch,
+                    orchestrator_report_actor,
+                    dashboard,
+                    orch_telemetry,
+                    orch_stdio_actor,
+                    hardware_samples,
+                    run_id: config.run_id,
+                    orchestrator_node_id: config.node_id,
+                    provider: config.provider.clone(),
+                    orchestrator_actor,
+                    sender: runtime.create_sender(),
+                    lifecycle: ServeClusterLifecycle::new(),
+                    ready_peers: BTreeMap::new(),
+                    dispatched_deployments: BTreeMap::new(),
+                    requires_deployment_receipt: config.deployment.is_some(),
+                    pending_undispatched_readies: BTreeMap::new(),
+                    flush_reply_actor: None,
+                    completion: Some(completion.clone()),
+                })
+                .map_err(|error| format!("spawn daemon lifecycle actor: {error}"))?;
+            ingress.bind(serve_actor);
+            ingress.send(ServeClusterMsg::DistributionChanged);
+            if let Err(error) = spawn_stop_listener(
+                &engine.handle().blocking_work_sender(),
+                &runtime,
+                stop_rx,
+                serve_actor,
+            ) {
+                let _ = runtime.send_to(serve_actor, ServeClusterMsg::Abort(error));
+            }
+            let result = completion.wait();
+            if result.is_ok() {
+                let snapshot = state_dir.load_snapshot()?;
+                state_dir.cleanup_recovery_checkpoint(&snapshot)?;
+            }
+            result
+        }),
+    ))
 }
 
 #[derive(Clone)]

@@ -29,13 +29,19 @@ pub struct Failure {
 
 impl Failure {
     pub fn new(invariant: impl Into<String>, detail: impl Into<String>) -> Self {
-        Self { invariant: invariant.into(), detail: detail.into(), observation: None }
+        Self {
+            invariant: invariant.into(),
+            detail: detail.into(),
+            observation: None,
+        }
     }
 
     pub fn with_observation(mut self, observation: &impl Serialize) -> Self {
         match serde_json::to_value(observation) {
             Ok(value) => self.observation = Some(value),
-            Err(error) => self.detail.push_str(&format!("; encoding failure evidence: {error}")),
+            Err(error) => self
+                .detail
+                .push_str(&format!("; encoding failure evidence: {error}")),
         }
         self
     }
@@ -89,7 +95,8 @@ impl SavedCase {
     }
 
     fn execute(&self) -> Result<Observation, Failure> {
-        self.validate().map_err(|detail| Failure::new("invalid_case", detail))?;
+        self.validate()
+            .map_err(|detail| Failure::new("invalid_case", detail))?;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.program {
             Program::Admission(case) => case.execute().map(Observation::Admission),
             Program::Event(case) => case.execute().map(Observation::Event),
@@ -98,7 +105,9 @@ impl SavedCase {
         })) {
             Ok(result) => result,
             Err(payload) => {
-                let message = payload.downcast_ref::<String>().map(String::as_str)
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
                     .or_else(|| payload.downcast_ref::<&str>().copied())
                     .unwrap_or("non-string execution panic");
                 Err(Failure::new("execution_panic", message))
@@ -114,14 +123,26 @@ impl SavedCase {
             program,
         };
         match &self.program {
-            Program::Admission(case) => case.reductions().into_iter()
-                .map(|case| wrap(Program::Admission(case))).collect(),
-            Program::Event(case) => case.reductions().into_iter()
-                .map(|case| wrap(Program::Event(case))).collect(),
-            Program::Swim(case) => case.reductions().into_iter()
-                .map(|case| wrap(Program::Swim(case))).collect(),
-            Program::Wire(case) => case.reductions().into_iter()
-                .map(|case| wrap(Program::Wire(case))).collect(),
+            Program::Admission(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Admission(case)))
+                .collect(),
+            Program::Event(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Event(case)))
+                .collect(),
+            Program::Swim(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Swim(case)))
+                .collect(),
+            Program::Wire(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Wire(case)))
+                .collect(),
         }
     }
 }
@@ -160,7 +181,9 @@ fn minimize(
 
 fn number(name: &str, default: u64, maximum: u64) -> u64 {
     let value = match std::env::var(name) {
-        Ok(value) => value.parse::<u64>().unwrap_or_else(|_| panic!("{name} must be a decimal u64")),
+        Ok(value) => value
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("{name} must be a decimal u64")),
         Err(std::env::VarError::NotPresent) => default,
         Err(error) => panic!("{name}: {error}"),
     };
@@ -169,28 +192,42 @@ fn number(name: &str, default: u64, maximum: u64) -> u64 {
 }
 
 fn load_case(path: &Path) -> SavedCase {
-    let file = File::open(path).unwrap_or_else(|error| panic!("opening {}: {error}", path.display()));
+    let file =
+        File::open(path).unwrap_or_else(|error| panic!("opening {}: {error}", path.display()));
     let mut bytes = Vec::new();
-    file.take(MAX_CASE_BYTES + 1).read_to_end(&mut bytes).expect("read replay case");
-    assert!(bytes.len() as u64 <= MAX_CASE_BYTES, "replay case exceeds {MAX_CASE_BYTES} bytes");
+    file.take(MAX_CASE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .expect("read replay case");
+    assert!(
+        bytes.len() as u64 <= MAX_CASE_BYTES,
+        "replay case exceeds {MAX_CASE_BYTES} bytes"
+    );
     let case: SavedCase = serde_json::from_slice(&bytes).expect("decode distribution replay case");
     case.validate().expect("validate distribution replay case");
     case
 }
 
 fn run_directory(root: PathBuf) -> PathBuf {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock after epoch").as_nanos();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos();
     let directory = root.join(format!("distribution-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(&directory).unwrap_or_else(|error| panic!("creating {}: {error}", directory.display()));
+    fs::create_dir_all(&directory)
+        .unwrap_or_else(|error| panic!("creating {}: {error}", directory.display()));
     directory
 }
 
 fn save(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let mut file = OpenOptions::new().create_new(true).write(true).open(path)
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
         .map_err(|error| format!("creating {}: {error}", path.display()))?;
     serde_json::to_writer_pretty(&mut file, value)
         .map_err(|error| format!("encoding {}: {error}", path.display()))?;
-    file.write_all(b"\n").and_then(|()| file.sync_all())
+    file.write_all(b"\n")
+        .and_then(|()| file.sync_all())
         .map_err(|error| format!("syncing {}: {error}", path.display()))
 }
 
@@ -212,12 +249,18 @@ fn build_metadata() -> serde_json::Value {
 
 fn failed_case(case: &SavedCase, failure: &Failure) -> ! {
     let root = std::env::var_os("DISTRIBUTION_FUZZ_ARTIFACT_DIR")
-        .map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("swactor-fuzz-failures"));
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("swactor-fuzz-failures"));
     let directory = run_directory(root);
     save(&directory.join("original.json"), case).expect("persist original failing program");
     save(&directory.join("failure.json"), failure).expect("persist failure evidence");
     save(&directory.join("revisions.json"), &build_metadata()).expect("persist build evidence");
-    eprintln!("distribution fuzz violation={} seed={} evidence={}", failure.invariant, case.seed, directory.display());
+    eprintln!(
+        "distribution fuzz violation={} seed={} evidence={}",
+        failure.invariant,
+        case.seed,
+        directory.display()
+    );
     let reduced = minimize(case, failure, |candidate| candidate.execute().map(|_| ()));
     save(&directory.join("minimal.json"), &reduced).expect("persist reduced failing program");
     // Preserve the actual evidence for the reduced program too. A flaky native
@@ -225,14 +268,23 @@ fn failed_case(case: &SavedCase, failure: &Failure) -> ! {
     let replay = reduced.execute();
     match &replay {
         Err(reduced_failure) if failure.same_violation(reduced_failure) => {
-            save(&directory.join("minimal-failure.json"), reduced_failure).expect("persist reduced evidence");
+            save(&directory.join("minimal-failure.json"), reduced_failure)
+                .expect("persist reduced evidence");
         }
         _ => {
-            save(&directory.join("minimal-replay.json"), &format!("{replay:?}"))
-                .expect("persist non-reproducing reduction evidence");
+            save(
+                &directory.join("minimal-replay.json"),
+                &format!("{replay:?}"),
+            )
+            .expect("persist non-reproducing reduction evidence");
         }
     }
-    panic!("{}: {}; replay with DISTRIBUTION_FUZZ_REPLAY={}", failure.invariant, failure.detail, directory.join("original.json").display());
+    panic!(
+        "{}: {}; replay with DISTRIBUTION_FUZZ_REPLAY={}",
+        failure.invariant,
+        failure.detail,
+        directory.join("original.json").display()
+    );
 }
 
 #[test]
@@ -243,14 +295,24 @@ fn programs() {
     let cases = if let Some(path) = std::env::var_os("DISTRIBUTION_FUZZ_REPLAY") {
         vec![load_case(Path::new(&path))]
     } else {
-        admission::generate(seed, count).into_iter().map(Program::Admission)
+        admission::generate(seed, count)
+            .into_iter()
+            .map(Program::Admission)
             .chain(event::generate(seed, count).into_iter().map(Program::Event))
             .chain(swim::generate(seed, count).into_iter().map(Program::Swim))
             .chain(wire::generate(seed, count).into_iter().map(Program::Wire))
-            .map(|program| SavedCase { schema_version: SCHEMA_VERSION, generator_version: GENERATOR_VERSION, seed, program })
+            .map(|program| SavedCase {
+                schema_version: SCHEMA_VERSION,
+                generator_version: GENERATOR_VERSION,
+                seed,
+                program,
+            })
             .collect::<Vec<_>>()
     };
-    assert!(!cases.is_empty(), "campaign must contain behavioral programs");
+    assert!(
+        !cases.is_empty(),
+        "campaign must contain behavioral programs"
+    );
     let corpus = std::env::var_os("DISTRIBUTION_FUZZ_CORPUS_DIR")
         .map(|path| run_directory(PathBuf::from(path)));
     if let Some(directory) = &corpus {
@@ -258,18 +320,27 @@ fn programs() {
         eprintln!("distribution fuzz corpus={}", directory.display());
     }
     for (index, case) in cases.iter().enumerate() {
-        case.validate().unwrap_or_else(|error| panic!("invalid generated case {index}: {error}"));
+        case.validate()
+            .unwrap_or_else(|error| panic!("invalid generated case {index}: {error}"));
         if let Some(directory) = &corpus {
-            save(&directory.join(format!("{index:04}-case.json")), case).expect("save campaign case");
+            save(&directory.join(format!("{index:04}-case.json")), case)
+                .expect("save campaign case");
         }
         match case.execute() {
             Ok(observation) => {
                 if let Some(directory) = &corpus {
-                    save(&directory.join(format!("{index:04}-observation.json")), &observation).expect("save observed behavior");
+                    save(
+                        &directory.join(format!("{index:04}-observation.json")),
+                        &observation,
+                    )
+                    .expect("save observed behavior");
                 }
             }
             Err(failure) => failed_case(case, &failure),
         }
     }
-    eprintln!("distribution fuzz passed {} programs; seed={seed}", cases.len());
+    eprintln!(
+        "distribution fuzz passed {} programs; seed={seed}",
+        cases.len()
+    );
 }

@@ -1574,24 +1574,24 @@ fn build_backend_image(
         "{backend:?}/{source}/{}",
         base.as_deref().unwrap_or("unresolved")
     );
-    if let Some(identity) = cache.get(&key) {
-        if docker_image_identity(identity, budget).as_ref() == Ok(identity) {
-            run_checked(
-                Command::new("docker").args(["tag", identity, image]),
-                "tag cached workload image",
-                budget,
-            )?;
-            record_execution_identity(
-                &format!("image:{identity}"),
-                json!({
-                    "schema_version": 1, "source_build_input_digest": source,
-                    "workload_backend": backend,
-                    "image_digest": identity, "base_image_digest": base, "cache_state": "invocation_hit",
-                }),
-            );
-            record_execution_stage("build.image.cache_hit", started.elapsed(), 0, 1);
-            return Ok(());
-        }
+    if let Some(identity) = cache.get(&key)
+        && docker_image_identity(identity, budget).as_ref() == Ok(identity)
+    {
+        run_checked(
+            Command::new("docker").args(["tag", identity, image]),
+            "tag cached workload image",
+            budget,
+        )?;
+        record_execution_identity(
+            &format!("image:{identity}"),
+            json!({
+                "schema_version": 1, "source_build_input_digest": source,
+                "workload_backend": backend,
+                "image_digest": identity, "base_image_digest": base, "cache_state": "invocation_hit",
+            }),
+        );
+        record_execution_stage("build.image.cache_hit", started.elapsed(), 0, 1);
+        return Ok(());
     }
     let native_image = format!("myelin-e2e-native:{source}");
     let native_tag = match backend {
@@ -1655,10 +1655,10 @@ fn build_backend_image(
             &format!("build Myelin {role} image"),
             budget,
         )?;
-        if let (Some(parent), Some(tag)) = (&parent, &parent_tag) {
-            if docker_image_identity(tag, budget)? != *parent {
-                return Err("runtime image parent changed during build".to_owned());
-            }
+        if let (Some(parent), Some(tag)) = (&parent, &parent_tag)
+            && docker_image_identity(tag, budget)? != *parent
+        {
+            return Err("runtime image parent changed during build".to_owned());
         }
         parent = Some(docker_image_identity(name, budget)?);
     }
@@ -1924,7 +1924,7 @@ fn http_json_once(
                 "{predicate}: status code {status}: {}",
                 String::from_utf8_lossy(&body)
             ),
-            matches!(status, 502 | 503 | 504),
+            matches!(status, 502..=504),
         ));
     }
     if body.is_empty() {
@@ -2099,9 +2099,8 @@ impl TelemetryResourceCensus {
                 self.telemetry_gaps.push(message.clone());
                 message
             })?;
-            self.ingest(text).map_err(|error| {
+            self.ingest(text).inspect_err(|error| {
                 self.telemetry_gaps.push(error.clone());
-                error
             })?;
             line.clear();
         }
@@ -2433,12 +2432,11 @@ impl TelemetryResourceCensus {
             for actor in snapshot["actors"].as_array().into_iter().flatten() {
                 if let (Some(address), Some(actor_type)) =
                     (actor["address"].as_str(), actor["actor_type"].as_str())
+                    && transient(actor_type)
                 {
-                    if transient(actor_type) {
-                        active_actors.push(
-                            json!({"identity": format!("{stream}/{address}"), "type": actor_type}),
-                        );
-                    }
+                    active_actors.push(
+                        json!({"identity": format!("{stream}/{address}"), "type": actor_type}),
+                    );
                 }
             }
         }
@@ -2446,12 +2444,11 @@ impl TelemetryResourceCensus {
             for actor in snapshot["actors"].as_array().into_iter().flatten() {
                 if let (Some(address), Some(actor_type)) =
                     (actor["address"].as_str(), actor["actor_type"].as_str())
+                    && transient(actor_type)
                 {
-                    if transient(actor_type) {
-                        active_actors.push(
-                            json!({"identity": format!("{stream}/{address}"), "type": actor_type}),
-                        );
-                    }
+                    active_actors.push(
+                        json!({"identity": format!("{stream}/{address}"), "type": actor_type}),
+                    );
                 }
             }
         }

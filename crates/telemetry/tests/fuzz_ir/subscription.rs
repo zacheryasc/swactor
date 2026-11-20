@@ -722,7 +722,7 @@ impl Case {
                             "instruction {index}: subscription capacity outside 1..=4"
                         ));
                     }
-                    let _ = Self::validate_request(*request, index)?;
+                    Self::validate_request(*request, index)?;
                     model.subscribe(*slot, *request, *capacity, *retained);
                 }
                 Op::Drain { slot } => {
@@ -1307,8 +1307,8 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
             let limit = 30 + random.pick(70);
             for _ in 0..limit {
                 let op = match random.pick(12) {
-                    0 | 1 | 2 => {
-                        let name = Name((random.byte() % 2) as u8);
+                    0..=2 => {
+                        let name = Name(random.byte() % 2);
                         let existing = builder.model.channel(name).map(|channel| channel.content);
                         let content = match random.pick(4) {
                             0 => ContentSpec::Bytes,
@@ -1330,7 +1330,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                         }
                     }
                     3 | 4 => {
-                        let name = Name((random.byte() % 2) as u8);
+                        let name = Name(random.byte() % 2);
                         Op::Submit {
                             name,
                             payload: PayloadSpec(random.byte() % PAYLOAD_COUNT),
@@ -1348,7 +1348,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                                 ][random.pick(5)],
                                 channel: match random.pick(6) {
                                     0 => ChanSpec::All,
-                                    1 => ChanSpec::Name(Name((random.byte() % 2) as u8)),
+                                    1 => ChanSpec::Name(Name(random.byte() % 2)),
                                     2 => ChanSpec::Prefix(random.byte()),
                                     3 => ChanSpec::Content(ContentClass::Text),
                                     4 => ChanSpec::Content(ContentClass::Json),

@@ -405,7 +405,6 @@ pub(crate) fn install_namespace_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swactor::actor::{ActorInterface, Ctx};
     use data_plane::namespace::{
         DataDirectoryActor, DataDirectoryOut, NamespaceError, NamespaceRequest,
         register_namespace_codecs,
@@ -416,6 +415,7 @@ mod tests {
     use distribution::swim::actor::MembershipChanged;
     use distribution::transport_bridge::OutFrame;
     use distribution::types::{MemberState, NodeId};
+    use swactor::actor::{ActorInterface, Ctx};
     use swactor_engine::{Engine, SteppingBackend};
 
     fn node(id: NodeId) -> (Engine, SteppingBackend, DistributionRuntimeStack) {

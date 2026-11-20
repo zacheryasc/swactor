@@ -15,9 +15,9 @@ pub(crate) fn generate(seed: u64, count: usize) -> Vec<Case> {
         let base = seed
             .wrapping_add((index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
             .wrapping_add(1);
-        cases.push(generate_codec(base ^ 0x0c0d_ec));
-        cases.push(generate_routing(base ^ 0x7007_1a6));
-        cases.push(generate_crypto(base ^ 0xc17f_70));
+        cases.push(generate_codec(base ^ 0x000c_0dec));
+        cases.push(generate_routing(base ^ 0x0700_71a6));
+        cases.push(generate_crypto(base ^ 0x00c1_7f70));
     }
     cases
 }
@@ -822,10 +822,6 @@ impl Rng {
     }
 
     fn below(&mut self, bound: u64) -> u64 {
-        if bound == 0 {
-            0
-        } else {
-            self.next() % bound
-        }
+        if bound == 0 { 0 } else { self.next() % bound }
     }
 }

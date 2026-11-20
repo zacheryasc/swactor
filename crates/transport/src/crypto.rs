@@ -1,6 +1,6 @@
 //! Ed25519 keypair, signing, and verification.
 
-use crate::NodeId;
+use crate::identity::NodeId;
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use serde::de::{SeqAccess, Visitor};
 use serde::ser::SerializeTuple;

@@ -220,10 +220,18 @@ fn assert_no_spawn_failed(outputs: &[ProcessOutput]) {
 }
 
 fn assert_lifecycle_present(outputs: &[ProcessOutput]) {
-    assert!(outputs.iter().any(|output| matches!(output, ProcessOutput::Started { pid } if *pid > 0)),
-        "missing Started output: {outputs:?}");
-    assert!(outputs.iter().any(|output| matches!(output, ProcessOutput::Exited { .. })),
-        "missing Exited output: {outputs:?}");
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, ProcessOutput::Started { pid } if *pid > 0)),
+        "missing Started output: {outputs:?}"
+    );
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, ProcessOutput::Exited { .. })),
+        "missing Exited output: {outputs:?}"
+    );
 }
 
 fn channel_names(endpoint: &TelemetryEndpoint) -> Vec<String> {
@@ -280,8 +288,12 @@ fn lifecycle_outputs_are_sent_upstream_and_mirrored_to_telemetry() {
         Some(&endpoint),
         &upstream,
         &mut outputs,
-        |outputs| has_exited(outputs, ExitStatus::Code(0))
-            && outputs.iter().any(|output| matches!(output, ProcessOutput::Started { .. })),
+        |outputs| {
+            has_exited(outputs, ExitStatus::Code(0))
+                && outputs
+                    .iter()
+                    .any(|output| matches!(output, ProcessOutput::Started { .. }))
+        },
     );
     for _ in 0..5 {
         drive_once(&mut host, Some(&endpoint), &upstream, &mut outputs);
@@ -442,8 +454,12 @@ fn command_basename_is_default_lifecycle_label_source() {
         Some(&endpoint),
         &upstream,
         &mut outputs,
-        |outputs| has_exited(outputs, ExitStatus::Code(0))
-            && outputs.iter().any(|output| matches!(output, ProcessOutput::Started { .. })),
+        |outputs| {
+            has_exited(outputs, ExitStatus::Code(0))
+                && outputs
+                    .iter()
+                    .any(|output| matches!(output, ProcessOutput::Started { .. }))
+        },
     );
 
     let names = channel_names(&endpoint);
@@ -573,8 +589,12 @@ fn stop_before_spawn_success_reports_started_and_exited() {
     )
     .unwrap();
     drive_until(&mut host, None, &upstream, &mut outputs, |outputs| {
-        outputs.iter().any(|output| matches!(output, ProcessOutput::Started { .. }))
-            && outputs.iter().any(|output| matches!(output, ProcessOutput::Exited { .. }))
+        outputs
+            .iter()
+            .any(|output| matches!(output, ProcessOutput::Started { .. }))
+            && outputs
+                .iter()
+                .any(|output| matches!(output, ProcessOutput::Exited { .. }))
     });
 
     assert_lifecycle_present(&outputs);
@@ -1071,15 +1091,29 @@ fn stdout_and_stderr_are_delivered_without_affecting_lifecycle() {
     ));
     drive_until(&mut host, None, &upstream, &mut outputs, |outputs| {
         has_exited(outputs, ExitStatus::Code(0))
-            && outputs.iter().any(|output| matches!(output, ProcessOutput::Started { .. }))
-            && outputs.iter().filter_map(|output| match output {
-                ProcessOutput::Stdout(bytes) => Some(bytes.iter().filter(|byte| **byte == b'\n').count()),
-                _ => None,
-            }).sum::<usize>() == 1_000
-            && outputs.iter().filter_map(|output| match output {
-                ProcessOutput::Stderr(bytes) => Some(bytes.iter().filter(|byte| **byte == b'\n').count()),
-                _ => None,
-            }).sum::<usize>() == 1_000
+            && outputs
+                .iter()
+                .any(|output| matches!(output, ProcessOutput::Started { .. }))
+            && outputs
+                .iter()
+                .filter_map(|output| match output {
+                    ProcessOutput::Stdout(bytes) => {
+                        Some(bytes.iter().filter(|byte| **byte == b'\n').count())
+                    }
+                    _ => None,
+                })
+                .sum::<usize>()
+                == 1_000
+            && outputs
+                .iter()
+                .filter_map(|output| match output {
+                    ProcessOutput::Stderr(bytes) => {
+                        Some(bytes.iter().filter(|byte| **byte == b'\n').count())
+                    }
+                    _ => None,
+                })
+                .sum::<usize>()
+                == 1_000
     });
 
     let stdout = outputs

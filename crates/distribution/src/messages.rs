@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use swactor::Error;
 use swactor::actor::ActorAddress;
-use swactor_transport::{CodecRegistry, JsonCodec, NetworkMessage};
+use swactor_transport::{CodecRegistry, NetworkMessage};
 
 use crate::node_metadata::NodeMetadataEntry;
 use crate::registry::RegistryEntry;
@@ -234,32 +234,32 @@ impl NetworkMessage for DirectoryRouteAck {
 /// Build a `CodecRegistry` with all distribution protocol messages registered.
 pub fn distribution_codec_registry() -> CodecRegistry {
     let mut cr = CodecRegistry::new();
-    cr.register::<Ping, _>(JsonCodec::<Ping>::default())
+    cr.register_json::<Ping>()
         .expect("unique codec registration");
-    cr.register::<Ack, _>(JsonCodec::<Ack>::default())
+    cr.register_json::<Ack>()
         .expect("unique codec registration");
-    cr.register::<PingReq, _>(JsonCodec::<PingReq>::default())
+    cr.register_json::<PingReq>()
         .expect("unique codec registration");
     // §6.1 / §14.5: `IndirectAck` is folded into the shared registry so all six
     // SWIM message types decode through one uniform path; concrete drivers no
     // longer need to hand-dispatch it by tag.
-    cr.register::<IndirectAck, _>(JsonCodec::<IndirectAck>::default())
+    cr.register_json::<IndirectAck>()
         .expect("unique codec registration");
-    cr.register::<JoinRequest, _>(JsonCodec::<JoinRequest>::default())
+    cr.register_json::<JoinRequest>()
         .expect("unique codec registration");
-    cr.register::<JoinResponse, _>(JsonCodec::<JoinResponse>::default())
+    cr.register_json::<JoinResponse>()
         .expect("unique codec registration");
-    cr.register::<MembershipGossip, _>(JsonCodec::<MembershipGossip>::default())
+    cr.register_json::<MembershipGossip>()
         .expect("unique codec registration");
-    cr.register::<RegistryGossip, _>(JsonCodec::<RegistryGossip>::default())
+    cr.register_json::<RegistryGossip>()
         .expect("unique codec registration");
-    cr.register::<MetadataGossip, _>(JsonCodec::<MetadataGossip>::default())
+    cr.register_json::<MetadataGossip>()
         .expect("unique codec registration");
-    cr.register::<DirectoryGossip, _>(JsonCodec::<DirectoryGossip>::default())
+    cr.register_json::<DirectoryGossip>()
         .expect("unique codec registration");
-    cr.register::<DirectoryRouteOffer, _>(JsonCodec::<DirectoryRouteOffer>::default())
+    cr.register_json::<DirectoryRouteOffer>()
         .expect("unique codec registration");
-    cr.register::<DirectoryRouteAck, _>(JsonCodec::<DirectoryRouteAck>::default())
+    cr.register_json::<DirectoryRouteAck>()
         .expect("unique codec registration");
     cr
 }

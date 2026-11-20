@@ -843,24 +843,42 @@ impl<'a> Fleet<'a> {
                 let mut observed = BTreeMap::new();
                 let mut expected = 0;
                 for (id, node) in &self.nodes {
-                    if node.process.is_none() { continue; }
+                    if node.process.is_none() {
+                        continue;
+                    }
                     expected += 5;
-                    let Some(card) = live.iter().find(|card| {
-                        card["stream"]["node"].as_str() == Some(node.public.as_str())
-                    }) else { continue; };
+                    let Some(card) = live
+                        .iter()
+                        .find(|card| card["stream"]["node"].as_str() == Some(node.public.as_str()))
+                    else {
+                        continue;
+                    };
                     let cpu = &card["cpu"];
                     let memory = &card["memory"];
                     let filesystem = &card["storage"]["filesystems"][0];
-                    let valid = cpu["host"]["total_percent"].as_f64()
+                    let valid = cpu["host"]["total_percent"]
+                        .as_f64()
                         .is_some_and(|value| (0.0..=100.0).contains(&value))
-                        && cpu["cores"].as_array().is_some_and(|cores| !cores.is_empty())
-                        && memory["total_bytes"].as_u64().is_some_and(|bytes| bytes > 0)
-                        && filesystem["total_bytes"].as_u64().is_some_and(|bytes| bytes > 0)
-                        && card["net"]["interfaces"].as_array().is_some_and(|interfaces| {
-                            interfaces.iter().any(|nic| nic["rx_bps"].is_number())
-                        })
-                        && card["roster"].as_array().is_some_and(|actors| !actors.is_empty());
-                    if !valid { continue; }
+                        && cpu["cores"]
+                            .as_array()
+                            .is_some_and(|cores| !cores.is_empty())
+                        && memory["total_bytes"]
+                            .as_u64()
+                            .is_some_and(|bytes| bytes > 0)
+                        && filesystem["total_bytes"]
+                            .as_u64()
+                            .is_some_and(|bytes| bytes > 0)
+                        && card["net"]["interfaces"]
+                            .as_array()
+                            .is_some_and(|interfaces| {
+                                interfaces.iter().any(|nic| nic["rx_bps"].is_number())
+                            })
+                        && card["roster"]
+                            .as_array()
+                            .is_some_and(|actors| !actors.is_empty());
+                    if !valid {
+                        continue;
+                    }
                     // GPU-less machines still publish an explicit probe result.
                     for channel in ["cpu", "gpu", "memory", "net", "storage"] {
                         if let Some(seq) = card[channel]["seq"].as_u64() {
@@ -870,7 +888,9 @@ impl<'a> Fleet<'a> {
                 }
                 if expected > 0 && observed.len() == expected {
                     if previous.as_ref().is_some_and(|before| {
-                        observed.iter().all(|(key, seq)| before.get(key).is_some_and(|old| seq > old))
+                        observed
+                            .iter()
+                            .all(|(key, seq)| before.get(key).is_some_and(|old| seq > old))
                     }) {
                         self.evidence.record("fleet-hardware", &snapshot)?;
                         return Ok(());
@@ -1271,7 +1291,10 @@ fn dashboard_snapshot(address: SocketAddr, view: &str) -> io::Result<serde_json:
     let mut socket = TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
     socket.set_read_timeout(Some(Duration::from_millis(500)))?;
     socket.set_write_timeout(Some(Duration::from_millis(500)))?;
-    write!(socket, "GET /api/view/{view} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    write!(
+        socket,
+        "GET /api/view/{view} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )?;
     let mut response = Vec::new();
     socket.take(2 * 1024 * 1024).read_to_end(&mut response)?;
     let split = response

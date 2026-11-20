@@ -65,7 +65,8 @@ impl BlockingVastClient {
         &self,
         request: &CreateInstanceRequest,
     ) -> Result<InstanceInfo, crate::CreateInstanceError> {
-        self.runtime().block_on(self.client.create_instance(request))
+        self.runtime()
+            .block_on(self.client.create_instance(request))
     }
 
     pub fn instance_status(&self, contract_id: u64) -> Result<ProviderInstanceStatus, String> {
@@ -73,7 +74,8 @@ impl BlockingVastClient {
             .block_on(self.client.instance_status(contract_id))
     }
     pub fn request_logs(&self, contract_id: u64) -> Result<String, String> {
-        self.runtime().block_on(self.client.request_logs(contract_id))
+        self.runtime()
+            .block_on(self.client.request_logs(contract_id))
     }
 
     pub fn fetch_logs(&self, log_url: &str) -> Result<String, String> {
@@ -167,13 +169,14 @@ impl BlockingVastClient {
         deadline: Duration,
         record_discovery: &mut crate::teardown::DiscoveryRecorder<'_>,
     ) -> Result<crate::OwnedCensus, crate::teardown::CleanupFailure> {
-        self.runtime().block_on(self.client.cleanup_owned_reconciled(
-            labels,
-            known_ids,
-            unresolved_labels,
-            deadline,
-            record_discovery,
-        ))
+        self.runtime()
+            .block_on(self.client.cleanup_owned_reconciled(
+                labels,
+                known_ids,
+                unresolved_labels,
+                deadline,
+                record_discovery,
+            ))
     }
 
     pub fn cleanup_owned_labels(
@@ -208,11 +211,9 @@ mod tests {
 
     #[tokio::test]
     async fn blocking_client_drop_is_safe_inside_async_context() {
-        let client = BlockingVastClient::new(VastClient::with_base_url(
-            "http://127.0.0.1:1",
-            "unused",
-        ))
-        .unwrap();
+        let client =
+            BlockingVastClient::new(VastClient::with_base_url("http://127.0.0.1:1", "unused"))
+                .unwrap();
         let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         socket.set_nonblocking(true).unwrap();
         let owned_listener = {

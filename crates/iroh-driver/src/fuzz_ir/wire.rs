@@ -172,20 +172,27 @@ impl Case {
                         .iter()
                         .any(|record| matches!(record, RecordSpec::Frames { compress: true, .. }))
                     {
-                        return Err("bad-compressed mutation requires a compressed record".to_owned());
+                        return Err(
+                            "bad-compressed mutation requires a compressed record".to_owned()
+                        );
                     }
                 }
                 MutationSpec::DeclaredLonger => {
-                    if !self
-                        .records
-                        .iter()
-                        .any(|record| matches!(record, RecordSpec::Frames { compress: false, .. }))
-                    {
-                        return Err("declared-longer mutation requires a raw frame record".to_owned());
+                    if !self.records.iter().any(|record| {
+                        matches!(
+                            record,
+                            RecordSpec::Frames {
+                                compress: false,
+                                ..
+                            }
+                        )
+                    }) {
+                        return Err(
+                            "declared-longer mutation requires a raw frame record".to_owned()
+                        );
                     }
                 }
-                MutationSpec::UnknownTag
-                | MutationSpec::TrailingGarbage => {}
+                MutationSpec::UnknownTag | MutationSpec::TrailingGarbage => {}
             }
         }
         if self.stream.node == 0 && self.stream.life == 0 && self.channels.is_empty() {
@@ -265,7 +272,9 @@ impl Case {
                         events.push(TelemetryEvent::Frame(FrameDelivery {
                             channel: ChannelRef {
                                 stream: self.stream_id(),
-                                channel: telemetry::frame::ChannelId(self.channel(*channel).unwrap().id),
+                                channel: telemetry::frame::ChannelId(
+                                    self.channel(*channel).unwrap().id,
+                                ),
                             },
                             position: Position(first + offset as u64),
                             payload: payload_bytes(*payload),
@@ -355,15 +364,18 @@ impl Case {
         let expected_layout = self.expected_layout();
 
         let mut encoded = Vec::new();
-        crate::telemetry_transport::encode_event_batch(&expected_events, &mut encoded)
-            .map_err(|error| Failure::model("driver.telemetry-frame", "encode", error.to_string()))?;
+        crate::telemetry_transport::encode_event_batch(&expected_events, &mut encoded).map_err(
+            |error| Failure::model("driver.telemetry-frame", "encode", error.to_string()),
+        )?;
 
         let layout_exact = check_layout(&expected_layout, &encoded).is_ok();
         let tags = expected_layout
             .iter()
             .map(|record| match record {
                 ExpectedRecord::Declare(_) => 0x01,
-                ExpectedRecord::Frames { compress: false, .. } => 0x02,
+                ExpectedRecord::Frames {
+                    compress: false, ..
+                } => 0x02,
                 ExpectedRecord::Frames { compress: true, .. } => 0x05,
                 ExpectedRecord::End => 0x03,
             })
@@ -378,14 +390,20 @@ impl Case {
         let alternate = self.alternate_stream_descriptor();
         let cross_flow = crate::telemetry_transport::decode_event_records(&encoded, &alternate)
             .map_err(|error| {
-                Failure::model("driver.telemetry-frame", "cross-flow-decode", error.to_string())
+                Failure::model(
+                    "driver.telemetry-frame",
+                    "cross-flow-decode",
+                    error.to_string(),
+                )
             })?;
         let cross_flow_exact = cross_flow.iter().all(|event| match event {
             // Catalog declarations carry their producer stream by contract;
             // frame delivery is the cross-flow boundary this program tests.
             telemetry::frame::TelemetryEvent::ChannelDeclared(_)
             | telemetry::frame::TelemetryEvent::StreamDeclared(_) => true,
-            telemetry::frame::TelemetryEvent::Frame(frame) => frame.channel.stream == alternate.stream,
+            telemetry::frame::TelemetryEvent::Frame(frame) => {
+                frame.channel.stream == alternate.stream
+            }
             telemetry::frame::TelemetryEvent::StreamEnded(stream) => *stream == alternate.stream,
         });
 
@@ -420,11 +438,7 @@ impl Case {
     }
 
     pub fn check(&self, observation: &Observation) -> Result<(), Failure> {
-        let expected_views = self
-            .expected_events()
-            .iter()
-            .map(view)
-            .collect::<Vec<_>>();
+        let expected_views = self.expected_events().iter().map(view).collect::<Vec<_>>();
         if !observation.layout_exact {
             return Err(Failure::model(
                 "driver.telemetry-frame",
@@ -440,7 +454,9 @@ impl Case {
             .iter()
             .map(|record| match record {
                 ExpectedRecord::Declare(_) => 0x01,
-                ExpectedRecord::Frames { compress: false, .. } => 0x02,
+                ExpectedRecord::Frames {
+                    compress: false, ..
+                } => 0x02,
                 ExpectedRecord::Frames { compress: true, .. } => 0x05,
                 ExpectedRecord::End => 0x03,
             })
@@ -572,7 +588,9 @@ fn check_layout(expected: &[ExpectedRecord], actual: &[u8]) -> Result<(), String
                         let decompressed = zstd::bulk::decompress(compressed, raw_len)
                             .map_err(|error| format!("zstd decompression failed: {error}"))?;
                         if decompressed != *raw {
-                            return Err("zstd batch content differs from independent layout".to_owned());
+                            return Err(
+                                "zstd batch content differs from independent layout".to_owned()
+                            );
                         }
                     }
                     0x02 => {
@@ -597,11 +615,7 @@ fn check_layout(expected: &[ExpectedRecord], actual: &[u8]) -> Result<(), String
     Ok(())
 }
 
-fn mutate(
-    mutation: &MutationSpec,
-    encoded: &[u8],
-    expected: &[ExpectedRecord],
-) -> Option<Vec<u8>> {
+fn mutate(mutation: &MutationSpec, encoded: &[u8], expected: &[ExpectedRecord]) -> Option<Vec<u8>> {
     let mut bytes = encoded.to_vec();
     match mutation {
         MutationSpec::TruncateLast { bytes: remove } => {
@@ -658,7 +672,9 @@ fn raw_batch_length_offset(encoded: &[u8], expected: &[ExpectedRecord]) -> Optio
                 cursor += used + length as usize;
                 let _ = bytes;
             }
-            ExpectedRecord::Frames { compress: false, .. } => {
+            ExpectedRecord::Frames {
+                compress: false, ..
+            } => {
                 cursor += 1;
                 return Some(cursor);
             }
@@ -685,7 +701,9 @@ fn compressed_payload_offset(encoded: &[u8], expected: &[ExpectedRecord]) -> Opt
                 let (length, used) = read_varint_at(encoded, cursor)?;
                 cursor += used + length as usize;
             }
-            ExpectedRecord::Frames { compress: false, .. } => {
+            ExpectedRecord::Frames {
+                compress: false, ..
+            } => {
                 cursor += 1;
                 let (length, used) = read_varint_at(encoded, cursor)?;
                 cursor += used + length as usize;
@@ -1032,9 +1050,7 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
 }
 
 fn payloads(count: u8, byte: u8, len: u16) -> Vec<PayloadSpec> {
-    (0..count)
-        .map(|_| PayloadSpec { byte, len })
-        .collect()
+    (0..count).map(|_| PayloadSpec { byte, len }).collect()
 }
 
 #[cfg(test)]
@@ -1044,10 +1060,9 @@ mod tests {
     #[test]
     fn corrupted_frame_payload_is_rejected_and_minimized_with_dependencies() {
         crate::fuzz_ir::support::install_factory(|| {
-            let parts = swactor::runtime::RuntimeParts::new(
-                swactor::runtime::RuntimeConfig::default(),
-            )
-            .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
+            let parts =
+                swactor::runtime::RuntimeParts::new(swactor::runtime::RuntimeConfig::default())
+                    .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
             let runtime = parts.runtime().clone();
             let engine = swactor_engine::Engine::new(
                 parts,

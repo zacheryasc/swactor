@@ -152,9 +152,11 @@ impl ActorInterface for CapturePulse {
 /// Owns transport, subscriptions, and the writer until the fixture is torn down.
 /// Reopening the same archive restores exact stream cursors; a new producer
 /// lifetime remains distinct even when its positions restart at zero.
+type Collectors = Mutex<BTreeMap<(String, u64, u64), (EndpointAddr, PullCollectorHandle)>>;
+
 pub(super) struct TelemetryCapture {
     state: Arc<Mutex<CaptureState>>,
-    collectors: Mutex<BTreeMap<(String, u64, u64), (EndpointAddr, PullCollectorHandle)>>,
+    collectors: Collectors,
     fanout: Arc<DeliveryFanout>,
     headers: mpsc::Sender<TelemetryQuicHeader>,
     pulse: ActorAddress,

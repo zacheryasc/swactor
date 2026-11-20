@@ -62,7 +62,6 @@ pub struct NodeAnnounce {
 /// connections.
 const PULL_POLL_PERIOD: Duration = Duration::from_millis(200);
 
-
 /// Number of beat actors on the node — real actors whose message flow keeps
 /// the `runtime.actors` roster visibly alive.
 const BEAT_ACTORS: u64 = 2;
@@ -215,11 +214,8 @@ pub fn run_node_role(
     // Serve telemetry pulls: accepted TELEMETRY_ALPN connections answer with
     // this endpoint's subscription stream.
     let telemetry_endpoint = Arc::new(endpoint);
-    let telemetry_wake = start_telemetry_server(
-        &tasks,
-        Arc::clone(&driver),
-        Arc::clone(&telemetry_endpoint),
-    );
+    let telemetry_wake =
+        start_telemetry_server(&tasks, Arc::clone(&driver), Arc::clone(&telemetry_endpoint));
     let completion = ActorCompletion::new();
     let runtime_actor = NodeRuntimeActor {
         engine: engine.handle(),
@@ -277,11 +273,7 @@ fn start_telemetry_server(
     tasks.spawn(async move {
         while requests.recv().await.is_some() {
             for (_node, connection) in driver.drain_accepted_for_alpn(TELEMETRY_ALPN) {
-                spawn_pull_server(
-                    &owner_tasks,
-                    connection,
-                    Arc::clone(&endpoint),
-                );
+                spawn_pull_server(&owner_tasks, connection, Arc::clone(&endpoint));
             }
         }
     });

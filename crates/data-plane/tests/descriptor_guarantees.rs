@@ -769,11 +769,11 @@ mod accumulated_session_lifecycle {
             for _ in 0..=schedule % 3 {
                 self.host.step();
             }
-            if index % (schedule + 1) == 0 {
-                self.ready.release(schedule % 2 != 0);
+            if index.is_multiple_of(schedule + 1) {
+                self.ready.release(!schedule.is_multiple_of(2));
             }
             self.child.step();
-            if index % (schedule * 3 + 1) == 0 {
+            if index.is_multiple_of(schedule * 3 + 1) {
                 self.forwarding.release();
             }
         }
@@ -818,6 +818,12 @@ mod accumulated_session_lifecycle {
         (actor, NamespaceClient::new(runtime.clone(), actor))
     }
 
+    struct SessionTelemetry<'a> {
+        generation: u64,
+        transitions: &'a TransitionEmitter,
+        observer: Option<Arc<dyn HostSessionRouteObserver>>,
+    }
+
     fn session(
         host: &Runtime,
         child: &Runtime,
@@ -825,10 +831,13 @@ mod accumulated_session_lifecycle {
         steps: &Steps,
         namespace: NamespaceClient,
         transport: Arc<dyn StreamTransport>,
-        generation: u64,
-        transitions: &TransitionEmitter,
-        observer: Option<Arc<dyn HostSessionRouteObserver>>,
+        telemetry: SessionTelemetry<'_>,
     ) -> (ActorAddress, DataPlaneBootstrap) {
+        let SessionTelemetry {
+            generation,
+            transitions,
+            observer,
+        } = telemetry;
         let mut arena = ArenaManager::boot(ArenaConfig {
             node_id: NodeId(generation),
             reservation_ceiling: 2 << 20,
@@ -1032,9 +1041,11 @@ mod accumulated_session_lifecycle {
             &steps,
             namespace.clone(),
             transport.clone(),
-            1,
-            &transitions,
-            None,
+            SessionTelemetry {
+                generation: 1,
+                transitions: &transitions,
+                observer: None,
+            },
         );
         let (_, old_writer) = session(
             &host,
@@ -1043,9 +1054,11 @@ mod accumulated_session_lifecycle {
             &steps,
             namespace,
             transport.clone(),
-            2,
-            &transitions,
-            None,
+            SessionTelemetry {
+                generation: 2,
+                transitions: &transitions,
+                observer: None,
+            },
         );
         let persisted_stream = path("/cases/recovery-pre-002/persisted-stream");
         let (before_restart, bytes) = steps.run(
@@ -1079,9 +1092,11 @@ mod accumulated_session_lifecycle {
             &steps,
             namespace.clone(),
             transport.clone(),
-            3,
-            &transitions,
-            None,
+            SessionTelemetry {
+                generation: 3,
+                transitions: &transitions,
+                observer: None,
+            },
         );
         let (_, writer) = session(
             &host,
@@ -1090,9 +1105,11 @@ mod accumulated_session_lifecycle {
             &steps,
             namespace,
             transport,
-            4,
-            &transitions,
-            None,
+            SessionTelemetry {
+                generation: 4,
+                transitions: &transitions,
+                observer: None,
+            },
         );
         let persisted = steps
             .run(writer.data_plane.lookup(&persisted_stream), 0)
@@ -1267,9 +1284,11 @@ mod accumulated_session_lifecycle {
             &steps,
             namespace,
             Arc::new(LocalStreamTransport::new()),
-            1,
-            &transitions,
-            None,
+            SessionTelemetry {
+                generation: 1,
+                transitions: &transitions,
+                observer: None,
+            },
         );
         let logical = path("/cases/close/open");
         let mut opening = pin!(attached.data_plane.read_stream(&logical));
@@ -1362,9 +1381,11 @@ mod accumulated_session_lifecycle {
             &steps,
             namespace,
             Arc::new(LocalStreamTransport::new()),
-            1,
-            &transitions,
-            Some(observer.clone()),
+            SessionTelemetry {
+                generation: 1,
+                transitions: &transitions,
+                observer: Some(observer.clone()),
+            },
         );
         let logical = path("/cases/terminal/descriptor");
         let mut opening = Box::pin(attached.data_plane.read_stream(&logical));

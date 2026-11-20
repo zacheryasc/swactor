@@ -445,10 +445,10 @@ impl SteppedModel {
 
     fn step(&mut self) {
         if self.pending_actor_messages > 0 {
-            if let Some(actor) = self.actors.keys().next().copied() {
-                if let Some(state) = self.actors.get_mut(&actor) {
-                    state.handled += self.pending_actor_messages;
-                }
+            if let Some(actor) = self.actors.keys().next().copied()
+                && let Some(state) = self.actors.get_mut(&actor)
+            {
+                state.handled += self.pending_actor_messages;
             }
             self.pending_actor_messages = 0;
         }
@@ -644,7 +644,7 @@ impl OwnershipModel {
                         return Err(mismatch(
                             "engine.join-result",
                             "owned blocking work was rejected while the engine was live",
-                            &format!("returned {returned}"),
+                            format!("returned {returned}"),
                         ));
                     }
                     _ => {
@@ -714,7 +714,7 @@ impl OwnershipModel {
                     return Err(mismatch(
                         "engine.join-result",
                         "blocking ownership did not settle at the expected count",
-                        &format!("expected {blocking}, observed {actual:?}"),
+                        format!("expected {blocking}, observed {actual:?}"),
                     ));
                 }
                 self.blocking = *blocking;
@@ -730,11 +730,11 @@ impl OwnershipModel {
                 };
                 match actual {
                     Outcome::Joined { outcome } => {
-                        let matches = match (expected, outcome) {
-                            (JoinOutcome::Panicked, JoinOutcome::Panicked) => true,
-                            (JoinOutcome::Value(_), JoinOutcome::Value(_)) => true,
-                            _ => false,
-                        };
+                        let matches = matches!(
+                            (expected, outcome),
+                            (JoinOutcome::Panicked, JoinOutcome::Panicked)
+                                | (JoinOutcome::Value(_), JoinOutcome::Value(_))
+                        );
                         if !matches {
                             return Err(product(
                                 "engine.join-result",
@@ -1156,7 +1156,7 @@ fn replay_discard(_case: &Case, observation: &Observation) -> Result<Coverage, F
                 return Err(mismatch(
                     "engine.join-result",
                     "discarding substrate observation was malformed",
-                    &format!("{step:?}"),
+                    format!("{step:?}"),
                 ));
             }
         }
@@ -1189,7 +1189,7 @@ fn expect_eq(
         Err(mismatch(
             invariant,
             detail,
-            &format!("expected {expected:?}, observed {actual:?}"),
+            format!("expected {expected:?}, observed {actual:?}"),
         ))
     }
 }

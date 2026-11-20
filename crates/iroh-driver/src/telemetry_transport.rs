@@ -236,8 +236,16 @@ fn spawn_pull_collector_with_sink(
             let result = tokio::select! {
                 _ = cancellation_rx.changed() => return,
                 result = collect_pull_once(
-                    &endpoint, &peer, flow_id, &token, &request, &fanout, &on_header,
-                    &mut cursor,
+                    &endpoint,
+                    &peer,
+                    flow_id,
+                    PullSession {
+                        token: &token,
+                        request: &request,
+                        fanout: &fanout,
+                        on_header: &on_header,
+                        cursor: &mut cursor,
+                    },
                 ) => result,
             };
             match result {
@@ -265,16 +273,27 @@ fn spawn_pull_collector_with_sink(
     }
 }
 
+struct PullSession<'a> {
+    token: &'a [u8],
+    request: &'a telemetry::SubscriptionRequest,
+    fanout: &'a telemetry::DeliveryFanout,
+    on_header: &'a PullHeaderSink,
+    cursor: &'a mut Option<(StreamId, Position)>,
+}
+
 async fn collect_pull_once(
     endpoint: &Endpoint,
     peer: &EndpointAddr,
     flow_id: [u8; 16],
-    token: &[u8],
-    request: &telemetry::SubscriptionRequest,
-    fanout: &telemetry::DeliveryFanout,
-    on_header: &PullHeaderSink,
-    cursor: &mut Option<(StreamId, Position)>,
+    session: PullSession<'_>,
 ) -> Result<(), String> {
+    let PullSession {
+        token,
+        request,
+        fanout,
+        on_header,
+        cursor,
+    } = session;
     let conn = endpoint
         .connect(peer.clone(), TELEMETRY_ALPN)
         .await
@@ -661,7 +680,7 @@ fn encode_frame_batch(
     } else {
         out.push(TAG_FRAME_BATCH);
         put_varint(out, raw.len() as u64);
-        out.extend_from_slice(&raw);
+        out.extend_from_slice(raw);
     }
     Ok(())
 }

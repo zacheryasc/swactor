@@ -1672,13 +1672,10 @@ fn publish_bootstrap_exec(config: &DeploymentConfig) -> Result<(), String> {
 ///
 /// The returned continuation receives task authority explicitly; it never mints
 /// a capability and keeps the engine alive through terminal runtime completion.
-pub fn prepare_worker_node() -> Result<
-    (
-        RuntimeParts,
-        impl FnOnce(Engine, TaskSpawner) -> Result<(), String>,
-    ),
-    String,
-> {
+/// Runtime parts plus the continuation that runs once task authority exists.
+pub type WorkerContinuation = Box<dyn FnOnce(Engine, TaskSpawner) -> Result<(), String>>;
+
+pub fn prepare_worker_node() -> Result<(RuntimeParts, WorkerContinuation), String> {
     let config = DeploymentConfig::from_env()?;
     publish_bootstrap_exec(&config)?;
     let boot = |phase: &str, status: &str, detail: Value| {
@@ -1730,420 +1727,562 @@ pub fn prepare_worker_node() -> Result<
         },
         Some(worker_stats_hook),
     );
-    Ok((parts, move |engine: Engine, tasks: TaskSpawner| {
-        let boot = |phase: &str, status: &str, detail: Value| {
-            emit_stdio_node_event(&config, NODE_BOOTSTRAP_CHANNEL, phase, status, detail)
-        };
-        let worker_evt = |phase: &str, status: &str, detail: Value| {
-            emit_stdio_node_event(&config, NODE_WORKER_CHANNEL, phase, status, detail)
-        };
-        boot(
-            "engine",
-            "ready",
-            json!({"backend":"tokio","owns":"core+substrate"}),
-        )?;
-        let mut driver = match IrohDriver::with_engine(
-            tasks.clone(),
-            engine.handle(),
-            IrohDriverConfig {
-                secret_key: None,
-                relay_mode: config.relay_mode.clone(),
-                bind_port: None,
-                node: DistributedNodeConfig::default(),
-                peer_auth: None,
-                additional_alpns: vec![EDGE_ALPN.to_vec(), TELEMETRY_ALPN.to_vec()],
-            },
-        ) {
-            Ok(driver) => driver,
-            Err(error) => {
-                boot("iroh_driver", "failed", json!({"error":error.to_string()}))?;
-                return Err(format!("create iroh driver: {error}"));
-            }
-        };
-        // Bootstrap supervisors pull telemetry from the node endpoint. Keep these
-        // ALPN connections available to the node loop instead of the legacy push
-        // reader path.
-        driver.retain_telemetry_connections();
-        let coordinator_uses_relay = config
-            .coordinator_endpoint
-            .as_ref()
-            .is_some_and(|endpoint| endpoint.relay_urls().next().is_some());
-        if coordinator_uses_relay && !matches!(config.relay_mode, RelayMode::Disabled) {
+    Ok((
+        parts,
+        Box::new(move |engine: Engine, tasks: TaskSpawner| {
+            let boot = |phase: &str, status: &str, detail: Value| {
+                emit_stdio_node_event(&config, NODE_BOOTSTRAP_CHANNEL, phase, status, detail)
+            };
+            let worker_evt = |phase: &str, status: &str, detail: Value| {
+                emit_stdio_node_event(&config, NODE_WORKER_CHANNEL, phase, status, detail)
+            };
             boot(
-                "iroh_relay",
-                "waiting",
-                json!({"relay_mode":format!("{:?}", config.relay_mode)}),
-            )?;
-            let endpoint = driver.wait_for_relay_endpoint()?;
-            boot(
-                "iroh_relay",
+                "engine",
                 "ready",
-                json!({"relay_url":endpoint.relay_urls().next().map(ToString::to_string)}),
+                json!({"backend":"tokio","owns":"core+substrate"}),
             )?;
-        }
-        let advertised_self_endpoint =
-            advertised_endpoint(driver.endpoint_addr(), config.endpoint_addr_mask)?;
-        boot(
-            "iroh_driver",
-            "ready",
-            json!({"endpoint":advertised_self_endpoint.clone(),"has_relay":advertised_self_endpoint.relay_urls().next().is_some(),"direct_addr_count":advertised_self_endpoint.ip_addrs().count(),"relay_mode":format!("{:?}", config.relay_mode),"endpoint_addr_mask":config.endpoint_addr_mask.as_str()}),
-        )?;
-        if let Some(coordinator) = &config.coordinator_endpoint {
-            driver.join(std::slice::from_ref(coordinator));
-            boot(
-                "coordinator_join",
-                "started",
-                json!({"endpoint":coordinator,"has_relay":coordinator.relay_urls().next().is_some(),"direct_addr_count":coordinator.ip_addrs().count()}),
-            )?;
-        } else {
-            boot(
-                "coordinator_join",
-                "skipped",
-                json!({"reason":"MYELIN_COORDINATOR_ENDPOINT not set","mode":"standalone"}),
-            )?;
-        }
-
-        let stack = DistributionRuntimeStack::new_from_runtime(
-            runtime.clone(),
-            codec,
-            transport_router,
-            driver.node_id(),
-            DistributedNodeConfig::default(),
-            engine.handle(),
-        );
-        boot(
-            "distribution_stack",
-            "ready",
-            json!({"actors":"initialized","route_view":"initialized","membership":"initialized","outbox":"initialized"}),
-        )?;
-        boot(
-            "codecs",
-            "ready",
-            json!({"registered":["node_agent","orchestrator","provisioner","prompt_rpc","telemetry"]}),
-        )?;
-        driver.enable_actor_bridge(iroh_driver::ActorBridgeConfig {
-            runtime: stack.runtime.clone(),
-            codec: stack.codec.clone(),
-            routes: stack.actor_bridge_routes(),
-            swim: stack.actors.swim,
-            relay_mirror: stack.relay_mirror.clone(),
-            route_view: stack.route_view.clone(),
-            outbox: stack.outbox.clone(),
-        });
-        // Distribution protocols own their progression; Myelin supplies no cadence.
-        driver.install_actor_bridge();
-        boot(
-            "actor_bridge",
-            "ready",
-            json!({"transport":"iroh","routes":"attached","progress":"transport_observations"}),
-        )?;
-
-        let arena_manager = match arena::ArenaManager::boot(arena::ArenaConfig {
-            node_id: arena::NodeId(config.logical_node_id),
-            reservation_ceiling: config.arena_bytes,
-            base_alignment: config.arena_alignment,
-        }) {
-            Ok(manager) => {
-                boot(
-                    "arena_manager",
-                    "ready",
-                    json!({
-                        "arena_bytes":config.arena_bytes,
-                        "arena_alignment":config.arena_alignment,
-                    }),
-                )?;
-                Arc::new(Mutex::new(manager))
-            }
-            Err(error) => {
-                boot(
-                    "arena_manager",
-                    "failed",
-                    json!({"error":format!("{error:?}")}),
-                )?;
-                return Err(format!("boot arena manager: {error:?}"));
-            }
-        };
-        let arena_fd = arena_manager.lock().arena_fd();
-
-        let node_runtime = |ds: &mut NodeTelemetry, phase: &str, status: &str, detail: Value| {
-            emit_node_event(ds, &config, NODE_RUNTIME_CHANNEL, phase, status, detail)
-        };
-        // Telemetry leaves this node exclusively through pull subscriptions served
-        // by the external transport owner on `TELEMETRY_ALPN`; no publisher actor.
-        let sampler_health_channel = telemetry.channel_by_name(NODE_SAMPLER_CHANNEL);
-        let sampler_health_context = SamplerHealthContext::from_config(&config);
-        let report_wake_target = Arc::new(Mutex::new(None));
-        let runtime_wake = RuntimeWake {
-            sender: stack.runtime.create_sender(),
-            target: Arc::clone(&report_wake_target),
-        };
-        telemetry
-            .resource_samples
-            .lock()
-            .push(spawn_host_gpu_sampler(
+            let mut driver = match IrohDriver::with_engine(
                 tasks.clone(),
                 engine.handle(),
-                Arc::clone(&telemetry.endpoint),
-                telemetry.channels.host_gpu,
-                sampler_health_channel,
-                sampler_health_context,
-            ));
-        telemetry
-            .resource_samples
-            .lock()
-            .push(spawn_host_memory_sampler(
-                tasks.clone(),
-                engine.handle(),
-                Arc::clone(&telemetry.endpoint),
-                telemetry.channels.host_memory,
-                sampler_health_channel,
-                sampler_health_context,
-            ));
-        telemetry
-            .resource_samples
-            .lock()
-            .push(spawn_host_net_sampler(
-                tasks.clone(),
-                engine.handle(),
-                Arc::clone(&telemetry.endpoint),
-                telemetry.channels.host_net,
-                sampler_health_channel,
-                sampler_health_context,
-            ));
-        telemetry
-            .resource_samples
-            .lock()
-            .push(spawn_host_storage_sampler(
-                tasks.clone(),
-                engine.handle(),
-                Arc::clone(&telemetry.endpoint),
-                telemetry.channels.host_storage,
-                sampler_health_channel,
-                sampler_health_context,
-            ));
-        telemetry.arena_sampler = Some(ArenaSampler {
-            producer: telemetry.producer.clone(),
-            channel: telemetry.channels.arena,
-            arena_manager: Arc::clone(&arena_manager),
-            seq: 0,
-        });
-        telemetry.observe_work();
-        let debug_join_rx = match &config.debug_join_socket {
-            Some(path) => match spawn_debug_join_listener(
-                tasks.clone(),
-                PathBuf::from(path),
-                runtime_wake.clone(),
+                IrohDriverConfig {
+                    secret_key: None,
+                    relay_mode: config.relay_mode.clone(),
+                    bind_port: None,
+                    node: DistributedNodeConfig::default(),
+                    peer_auth: None,
+                    additional_alpns: vec![EDGE_ALPN.to_vec(), TELEMETRY_ALPN.to_vec()],
+                },
             ) {
-                Ok(rx) => {
-                    node_runtime(
-                        &mut telemetry,
-                        "debug_join_socket",
+                Ok(driver) => driver,
+                Err(error) => {
+                    boot("iroh_driver", "failed", json!({"error":error.to_string()}))?;
+                    return Err(format!("create iroh driver: {error}"));
+                }
+            };
+            // Bootstrap supervisors pull telemetry from the node endpoint. Keep these
+            // ALPN connections available to the node loop instead of the legacy push
+            // reader path.
+            driver.retain_telemetry_connections();
+            let coordinator_uses_relay = config
+                .coordinator_endpoint
+                .as_ref()
+                .is_some_and(|endpoint| endpoint.relay_urls().next().is_some());
+            if coordinator_uses_relay && !matches!(config.relay_mode, RelayMode::Disabled) {
+                boot(
+                    "iroh_relay",
+                    "waiting",
+                    json!({"relay_mode":format!("{:?}", config.relay_mode)}),
+                )?;
+                let endpoint = driver.wait_for_relay_endpoint()?;
+                boot(
+                    "iroh_relay",
+                    "ready",
+                    json!({"relay_url":endpoint.relay_urls().next().map(ToString::to_string)}),
+                )?;
+            }
+            let advertised_self_endpoint =
+                advertised_endpoint(driver.endpoint_addr(), config.endpoint_addr_mask)?;
+            boot(
+                "iroh_driver",
+                "ready",
+                json!({"endpoint":advertised_self_endpoint.clone(),"has_relay":advertised_self_endpoint.relay_urls().next().is_some(),"direct_addr_count":advertised_self_endpoint.ip_addrs().count(),"relay_mode":format!("{:?}", config.relay_mode),"endpoint_addr_mask":config.endpoint_addr_mask.as_str()}),
+            )?;
+            if let Some(coordinator) = &config.coordinator_endpoint {
+                driver.join(std::slice::from_ref(coordinator));
+                boot(
+                    "coordinator_join",
+                    "started",
+                    json!({"endpoint":coordinator,"has_relay":coordinator.relay_urls().next().is_some(),"direct_addr_count":coordinator.ip_addrs().count()}),
+                )?;
+            } else {
+                boot(
+                    "coordinator_join",
+                    "skipped",
+                    json!({"reason":"MYELIN_COORDINATOR_ENDPOINT not set","mode":"standalone"}),
+                )?;
+            }
+
+            let stack = DistributionRuntimeStack::new_from_runtime(
+                runtime.clone(),
+                codec,
+                transport_router,
+                driver.node_id(),
+                DistributedNodeConfig::default(),
+                engine.handle(),
+            );
+            boot(
+                "distribution_stack",
+                "ready",
+                json!({"actors":"initialized","route_view":"initialized","membership":"initialized","outbox":"initialized"}),
+            )?;
+            boot(
+                "codecs",
+                "ready",
+                json!({"registered":["node_agent","orchestrator","provisioner","prompt_rpc","telemetry"]}),
+            )?;
+            driver.enable_actor_bridge(iroh_driver::ActorBridgeConfig {
+                runtime: stack.runtime.clone(),
+                codec: stack.codec.clone(),
+                routes: stack.actor_bridge_routes(),
+                swim: stack.actors.swim,
+                relay_mirror: stack.relay_mirror.clone(),
+                route_view: stack.route_view.clone(),
+                outbox: stack.outbox.clone(),
+            });
+            // Distribution protocols own their progression; Myelin supplies no cadence.
+            driver.install_actor_bridge();
+            boot(
+                "actor_bridge",
+                "ready",
+                json!({"transport":"iroh","routes":"attached","progress":"transport_observations"}),
+            )?;
+
+            let arena_manager = match arena::ArenaManager::boot(arena::ArenaConfig {
+                node_id: arena::NodeId(config.logical_node_id),
+                reservation_ceiling: config.arena_bytes,
+                base_alignment: config.arena_alignment,
+            }) {
+                Ok(manager) => {
+                    boot(
+                        "arena_manager",
                         "ready",
-                        json!({"socket":path}),
-                    );
-                    Some(rx)
+                        json!({
+                            "arena_bytes":config.arena_bytes,
+                            "arena_alignment":config.arena_alignment,
+                        }),
+                    )?;
+                    Arc::new(Mutex::new(manager))
                 }
                 Err(error) => {
+                    boot(
+                        "arena_manager",
+                        "failed",
+                        json!({"error":format!("{error:?}")}),
+                    )?;
+                    return Err(format!("boot arena manager: {error:?}"));
+                }
+            };
+            let arena_fd = arena_manager.lock().arena_fd();
+
+            let node_runtime =
+                |ds: &mut NodeTelemetry, phase: &str, status: &str, detail: Value| {
+                    emit_node_event(ds, &config, NODE_RUNTIME_CHANNEL, phase, status, detail)
+                };
+            // Telemetry leaves this node exclusively through pull subscriptions served
+            // by the external transport owner on `TELEMETRY_ALPN`; no publisher actor.
+            let sampler_health_channel = telemetry.channel_by_name(NODE_SAMPLER_CHANNEL);
+            let sampler_health_context = SamplerHealthContext::from_config(&config);
+            let report_wake_target = Arc::new(Mutex::new(None));
+            let runtime_wake = RuntimeWake {
+                sender: stack.runtime.create_sender(),
+                target: Arc::clone(&report_wake_target),
+            };
+            telemetry
+                .resource_samples
+                .lock()
+                .push(spawn_host_gpu_sampler(
+                    tasks.clone(),
+                    engine.handle(),
+                    Arc::clone(&telemetry.endpoint),
+                    telemetry.channels.host_gpu,
+                    sampler_health_channel,
+                    sampler_health_context,
+                ));
+            telemetry
+                .resource_samples
+                .lock()
+                .push(spawn_host_memory_sampler(
+                    tasks.clone(),
+                    engine.handle(),
+                    Arc::clone(&telemetry.endpoint),
+                    telemetry.channels.host_memory,
+                    sampler_health_channel,
+                    sampler_health_context,
+                ));
+            telemetry
+                .resource_samples
+                .lock()
+                .push(spawn_host_net_sampler(
+                    tasks.clone(),
+                    engine.handle(),
+                    Arc::clone(&telemetry.endpoint),
+                    telemetry.channels.host_net,
+                    sampler_health_channel,
+                    sampler_health_context,
+                ));
+            telemetry
+                .resource_samples
+                .lock()
+                .push(spawn_host_storage_sampler(
+                    tasks.clone(),
+                    engine.handle(),
+                    Arc::clone(&telemetry.endpoint),
+                    telemetry.channels.host_storage,
+                    sampler_health_channel,
+                    sampler_health_context,
+                ));
+            telemetry.arena_sampler = Some(ArenaSampler {
+                producer: telemetry.producer.clone(),
+                channel: telemetry.channels.arena,
+                arena_manager: Arc::clone(&arena_manager),
+                seq: 0,
+            });
+            telemetry.observe_work();
+            let debug_join_rx = match &config.debug_join_socket {
+                Some(path) => match spawn_debug_join_listener(
+                    tasks.clone(),
+                    PathBuf::from(path),
+                    runtime_wake.clone(),
+                ) {
+                    Ok(rx) => {
+                        node_runtime(
+                            &mut telemetry,
+                            "debug_join_socket",
+                            "ready",
+                            json!({"socket":path}),
+                        );
+                        Some(rx)
+                    }
+                    Err(error) => {
+                        node_runtime(
+                            &mut telemetry,
+                            "debug_join_socket",
+                            "failed",
+                            json!({"socket":path,"error":error}),
+                        );
+                        return Err(format!("bind debug join socket {}: {error}", path));
+                    }
+                },
+                None => {
                     node_runtime(
                         &mut telemetry,
                         "debug_join_socket",
-                        "failed",
-                        json!({"socket":path,"error":error}),
+                        "skipped",
+                        json!({"reason":"MYELIN_DEBUG_JOIN_SOCKET=disabled"}),
                     );
-                    return Err(format!("bind debug join socket {}: {error}", path));
+                    None
                 }
-            },
-            None => {
+            };
+
+            let reports = match stack.runtime.new_inbox::<NodeAgentReport>() {
+                Ok(inbox) => {
+                    boot("node_report_inbox", "ready", json!({"actor":inbox.addr()}))?;
+                    inbox
+                }
+                Err(error) => {
+                    boot(
+                        "node_report_inbox",
+                        "failed",
+                        json!({"error":error.to_string()}),
+                    )?;
+                    return Err(format!("node report inbox: {error}"));
+                }
+            };
+            let report_forwarder = stack
+                .runtime
+                .spawn(NodeReportWakeForwarder {
+                    destination: *reports.addr(),
+                    target: Arc::clone(&report_wake_target),
+                })
+                .map_err(|error| format!("spawn node report wake forwarder: {error}"))?;
+            let route_target = Arc::clone(&report_wake_target);
+            let route_sender = stack.runtime.create_sender();
+            let route_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Some(target) = *route_target.lock() {
+                    let _ = route_sender.send_to(target, NodeRuntimeMsg::RoutingChanged);
+                }
+            });
+            stack
+                .runtime
+                .send_to(
+                    stack.actors.directory,
+                    distribution::directory_actor::DirectoryIn::WatchRoutes {
+                        changed: Arc::downgrade(&route_wake),
+                    },
+                )
+                .map_err(|error| format!("watch runtime ready routes: {error}"))?;
+            stack
+                .runtime
+                .send_to(
+                    stack.actors.registry,
+                    distribution::registry_actor::RegistryIn::WatchName {
+                        name: CONTROL_REGISTRY_NAME.to_owned(),
+                        changed: Arc::downgrade(&route_wake),
+                    },
+                )
+                .map_err(|error| format!("watch control registry: {error}"))?;
+            stack.watch_membership(Arc::downgrade(&route_wake));
+            // The synchronous entrypoint retains the transport watch until its runtime
+            // actor completes; teardown cancels the watch even on startup failure.
+            let _route_watch = driver.connection_observer().watch_connections(route_wake);
+            let rejoin_replies = stack
+                .runtime
+                .new_inbox::<ManualControlReply>()
+                .map_err(|error| format!("rejoin reply inbox: {error}"))?;
+            let rejoin_forwarder = stack
+                .runtime
+                .spawn(RejoinReplyForwarder {
+                    destination: *rejoin_replies.addr(),
+                    wake: runtime_wake.clone(),
+                })
+                .map_err(|error| format!("spawn rejoin reply observer: {error}"))?;
+            let orchestrator = config.orchestrator_actor.ok_or_else(|| {
+                "MYELIN_ORCHESTRATOR_ACTOR is required for runtime readiness signaling".to_owned()
+            })?;
+            let orchestrator_source = "env";
+            boot(
+                "orchestrator_actor",
+                "ready",
+                json!({"actor":orchestrator,"source":orchestrator_source}),
+            )?;
+            let mut contextual_blob_receiver = None;
+            let contextual_services = if config.agent_only {
+                let namespace = install_namespace_client(&stack, &driver)?;
+                let blob_receiver = Arc::new(IrohBlobTransferReceiver::new(
+                    driver.endpoint_addr(),
+                    driver.edge_events_handle(),
+                ));
+                contextual_blob_receiver = Some(Arc::clone(&blob_receiver));
+                let transfer_receiver: Arc<dyn BlobTransferReceiver> = blob_receiver;
+                let source_sender: Arc<dyn BlobTransferSender> =
+                    Arc::new(IrohBlobTransferSender::new(
+                        driver.edge_connector(),
+                        &engine.handle(),
+                        stack.runtime.clone(),
+                    ));
+                let routes: Arc<dyn HostRouteRegistrar> = Arc::new(MyelinChildRouteRegistrar::new(
+                    stack.route_view.clone(),
+                    stack.pinned_routes.clone(),
+                    stack.route_binder.clone(),
+                    stack.runtime.clone(),
+                    stack.actors.directory,
+                    driver.connection_observer(),
+                ));
+                let spawner = Arc::new(build_contextual_process_spawner(
+                    MyelinContextualProcessConfig {
+                        runtime: stack.runtime.clone(),
+                        engine: engine.handle(),
+                        arena_bytes: config.arena_bytes,
+                        arena_alignment: config.arena_alignment,
+                        namespace: Some(namespace.client.clone()),
+                        transfer_receiver: Some(Arc::clone(&transfer_receiver)),
+                        source_sender: Some(source_sender),
+                        source_publisher: Some(namespace.source_publisher),
+                        route_registrar: Arc::clone(&routes),
+                        stream_transport: Some(driver.stream_transport()),
+                        host_endpoint: driver.endpoint_addr(),
+                    },
+                )?);
+                let materializer = ContextualProgramMaterializer {
+                    namespace_proxy: namespace.client.proxy(),
+                    receiver: transfer_receiver,
+                    routes,
+                    sender: stack.runtime.create_sender(),
+                    root: std::env::temp_dir().join("myelin-contextual"),
+                };
+                Some((spawner, materializer))
+            } else {
+                None
+            };
+            let contextual_controller = contextual_services
+                .as_ref()
+                .map(|(spawner, materializer)| {
+                    stack.runtime.spawn(
+                        ContextualProcessController::new(
+                            stack.runtime.clone(),
+                            config.logical_node_id,
+                            Arc::clone(spawner),
+                            stack.runtime.create_sender(),
+                            Arc::clone(&materializer.routes),
+                        )?
+                        .with_telemetry(telemetry.producer.clone())
+                        .with_program_materializer(materializer.clone())
+                        .with_resource_probe(
+                            crate::contextual_process::ContextualResourceProbe {
+                                runtime: stack.runtime.clone(),
+                                engine: engine.handle(),
+                                arena: Arc::clone(&arena_manager),
+                                stream_transport: driver.stream_transport().resource_probe(),
+                                generation: telemetry.producer.stream_id().life.0,
+                                iroh_node_id: driver.node_id().to_string(),
+                                deployment: config.deployment.clone(),
+                            },
+                        ),
+                    )
+                })
+                .transpose()
+                .map_err(|error| format!("spawn contextual process controller: {error}"))?;
+            let mut node_agent = NodeAgentActor::new(
+                stage::NodeId(config.logical_node_id),
+                orchestrator,
+                Some(report_forwarder),
+            )
+            .with_directory_actor(stack.actors.directory)
+            .with_peer_connector(driver.peer_connector());
+            if let Some(controller) = contextual_controller {
+                node_agent = node_agent.with_contextual_controller(controller);
+            }
+            let node_actor = match stack.runtime.spawn(node_agent) {
+                Ok(actor) => {
+                    boot(
+                        "node_agent",
+                        "ready",
+                        json!({"node_actor":actor,"source":"generated"}),
+                    )?;
+                    actor
+                }
+                Err(error) => {
+                    boot(
+                        "node_agent",
+                        "failed",
+                        json!({"error":error.to_string(),"source":"generated"}),
+                    )?;
+                    return Err(format!("spawn node agent: {error}"));
+                }
+            };
+            stack.register_local_actor(driver.register_actor(node_actor, 1));
+            // Agent-only nodes do not launch the legacy Tinygrad child, but they still
+            // need host CPU telemetry. The sampler's host totals are independent of
+            // the watched process list; watch the node process itself for process detail.
+            if config.agent_only {
+                telemetry
+                    .resource_samples
+                    .lock()
+                    .push(spawn_host_cpu_sampler(
+                        tasks.clone(),
+                        engine.handle(),
+                        Arc::clone(&telemetry.endpoint),
+                        telemetry.channels.host_cpu,
+                        sampler_health_channel,
+                        sampler_health_context,
+                        vec![std::process::id()],
+                    ));
+            }
+            stack.register_local_actor(driver.register_actor(rejoin_forwarder, 1));
+            let pending_control_rejoin = PendingControlRejoin::new(
+                &config,
+                &advertised_self_endpoint,
+                driver.node_id(),
+                node_actor,
+                orchestrator,
+                rejoin_forwarder,
+            )?;
+            boot(
+                "network_registration",
+                "ready",
+                json!({"node_actor":node_actor,"network_reachable":true}),
+            )?;
+            let peers = driver.peer_connector();
+            let mut edge_port = driver.edge_port();
+            let _transport = spawn_worker_transport(
+                tasks.clone(),
+                driver,
+                Arc::clone(&telemetry.endpoint),
+                runtime_wake.clone(),
+                contextual_blob_receiver,
+                stack.runtime.clone(),
+            );
+
+            if config.agent_only {
+                boot(
+                    "agent_mode",
+                    "ready",
+                    json!({"framework":"none","workloads":"contextual_processes"}),
+                )?;
+                let pending_runtime_ready =
+                    PendingRuntimeReady::new(&config, advertised_self_endpoint.clone(), node_actor);
+                let ready = json!({
+                    "type":"ready",
+                    "endpoint":advertised_self_endpoint,
+                    "node_actor":node_actor,
+                    "logical_node_id":config.logical_node_id,
+                    "stage_index":config.stage_index,
+                });
+                boot(
+                    "runtime_ready_local",
+                    "ready",
+                    json!({
+                        "endpoint":advertised_self_endpoint,
+                        "node_actor":node_actor,
+                        "logical_node_id":config.logical_node_id,
+                        "stage_index":config.stage_index,
+                        "readiness_id":pending_runtime_ready.readiness_id,
+                    }),
+                )?;
                 node_runtime(
                     &mut telemetry,
-                    "debug_join_socket",
-                    "skipped",
-                    json!({"reason":"MYELIN_DEBUG_JOIN_SOCKET=disabled"}),
+                    "main_loop",
+                    "started",
+                    json!({
+                        "mode":"agent_only",
+                        "checks":["network","telemetry","node_reports","stdin_shutdown"],
+                    }),
                 );
-                None
-            }
-        };
-
-        let reports = match stack.runtime.new_inbox::<NodeAgentReport>() {
-            Ok(inbox) => {
-                boot("node_report_inbox", "ready", json!({"actor":inbox.addr()}))?;
-                inbox
-            }
-            Err(error) => {
-                boot(
-                    "node_report_inbox",
-                    "failed",
-                    json!({"error":error.to_string()}),
-                )?;
-                return Err(format!("node report inbox: {error}"));
-            }
-        };
-        let report_forwarder = stack
-            .runtime
-            .spawn(NodeReportWakeForwarder {
-                destination: *reports.addr(),
-                target: Arc::clone(&report_wake_target),
-            })
-            .map_err(|error| format!("spawn node report wake forwarder: {error}"))?;
-        let route_target = Arc::clone(&report_wake_target);
-        let route_sender = stack.runtime.create_sender();
-        let route_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(target) = *route_target.lock() {
-                let _ = route_sender.send_to(target, NodeRuntimeMsg::RoutingChanged);
-            }
-        });
-        stack
-            .runtime
-            .send_to(
-                stack.actors.directory,
-                distribution::directory_actor::DirectoryIn::WatchRoutes {
-                    changed: Arc::downgrade(&route_wake),
-                },
-            )
-            .map_err(|error| format!("watch runtime ready routes: {error}"))?;
-        stack
-            .runtime
-            .send_to(
-                stack.actors.registry,
-                distribution::registry_actor::RegistryIn::WatchName {
-                    name: CONTROL_REGISTRY_NAME.to_owned(),
-                    changed: Arc::downgrade(&route_wake),
-                },
-            )
-            .map_err(|error| format!("watch control registry: {error}"))?;
-        stack.watch_membership(Arc::downgrade(&route_wake));
-        // The synchronous entrypoint retains the transport watch until its runtime
-        // actor completes; teardown cancels the watch even on startup failure.
-        let _route_watch = driver.connection_observer().watch_connections(route_wake);
-        let rejoin_replies = stack
-            .runtime
-            .new_inbox::<ManualControlReply>()
-            .map_err(|error| format!("rejoin reply inbox: {error}"))?;
-        let rejoin_forwarder = stack
-            .runtime
-            .spawn(RejoinReplyForwarder {
-                destination: *rejoin_replies.addr(),
-                wake: runtime_wake.clone(),
-            })
-            .map_err(|error| format!("spawn rejoin reply observer: {error}"))?;
-        let orchestrator = config.orchestrator_actor.ok_or_else(|| {
-            "MYELIN_ORCHESTRATOR_ACTOR is required for runtime readiness signaling".to_owned()
-        })?;
-        let orchestrator_source = "env";
-        boot(
-            "orchestrator_actor",
-            "ready",
-            json!({"actor":orchestrator,"source":orchestrator_source}),
-        )?;
-        let mut contextual_blob_receiver = None;
-        let contextual_services = if config.agent_only {
-            let namespace = install_namespace_client(&stack, &driver)?;
-            let blob_receiver = Arc::new(IrohBlobTransferReceiver::new(
-                driver.endpoint_addr(),
-                driver.edge_events_handle(),
-            ));
-            contextual_blob_receiver = Some(Arc::clone(&blob_receiver));
-            let transfer_receiver: Arc<dyn BlobTransferReceiver> = blob_receiver;
-            let source_sender: Arc<dyn BlobTransferSender> = Arc::new(IrohBlobTransferSender::new(
-                driver.edge_connector(),
-                &engine.handle(),
-                stack.runtime.clone(),
-            ));
-            let routes: Arc<dyn HostRouteRegistrar> = Arc::new(MyelinChildRouteRegistrar::new(
-                stack.route_view.clone(),
-                stack.pinned_routes.clone(),
-                stack.route_binder.clone(),
-                stack.runtime.clone(),
-                stack.actors.directory,
-                driver.connection_observer(),
-            ));
-            let spawner = Arc::new(build_contextual_process_spawner(
-                MyelinContextualProcessConfig {
-                    runtime: stack.runtime.clone(),
-                    engine: engine.handle(),
-                    arena_bytes: config.arena_bytes,
-                    arena_alignment: config.arena_alignment,
-                    namespace: Some(namespace.client.clone()),
-                    transfer_receiver: Some(Arc::clone(&transfer_receiver)),
-                    source_sender: Some(source_sender),
-                    source_publisher: Some(namespace.source_publisher),
-                    route_registrar: Arc::clone(&routes),
-                    stream_transport: Some(driver.stream_transport()),
-                    host_endpoint: driver.endpoint_addr(),
-                },
-            )?);
-            let materializer = ContextualProgramMaterializer {
-                namespace_proxy: namespace.client.proxy(),
-                receiver: transfer_receiver,
-                routes,
-                sender: stack.runtime.create_sender(),
-                root: std::env::temp_dir().join("myelin-contextual"),
-            };
-            Some((spawner, materializer))
-        } else {
-            None
-        };
-        let contextual_controller = contextual_services
-            .as_ref()
-            .map(|(spawner, materializer)| {
-                stack.runtime.spawn(
-                    ContextualProcessController::new(
-                        stack.runtime.clone(),
-                        config.logical_node_id,
-                        Arc::clone(spawner),
-                        stack.runtime.create_sender(),
-                        Arc::clone(&materializer.routes),
-                    )?
-                    .with_telemetry(telemetry.producer.clone())
-                    .with_program_materializer(materializer.clone())
-                    .with_resource_probe(
-                        crate::contextual_process::ContextualResourceProbe {
-                            runtime: stack.runtime.clone(),
-                            engine: engine.handle(),
-                            arena: Arc::clone(&arena_manager),
-                            stream_transport: driver.stream_transport().resource_probe(),
-                            generation: telemetry.producer.stream_id().life.0,
-                            iroh_node_id: driver.node_id().to_string(),
-                            deployment: config.deployment.clone(),
+                let actor_runtime = stack.runtime.clone();
+                let sender = actor_runtime.create_sender();
+                let exit_on_stdin_eof = config.exit_on_stdin_eof;
+                let completion = ActorCompletion::new();
+                let runtime_actor = actor_runtime
+                    .spawn(AgentNodeRuntimeActor {
+                        effects: AgentNodeRuntimeLive {
+                            config,
+                            telemetry,
+                            peers,
+                            stack,
+                            debug_join_rx,
+                            runtime_stats: runtime_stats.clone(),
+                            pending_control_rejoin,
+                            rejoin_replies,
                         },
-                    ),
-                )
-            })
-            .transpose()
-            .map_err(|error| format!("spawn contextual process controller: {error}"))?;
-        let mut node_agent = NodeAgentActor::new(
-            stage::NodeId(config.logical_node_id),
-            orchestrator,
-            Some(report_forwarder),
-        )
-        .with_directory_actor(stack.actors.directory)
-        .with_peer_connector(driver.peer_connector());
-        if let Some(controller) = contextual_controller {
-            node_agent = node_agent.with_contextual_controller(controller);
-        }
-        let node_actor = match stack.runtime.spawn(node_agent) {
-            Ok(actor) => {
-                boot(
-                    "node_agent",
-                    "ready",
-                    json!({"node_actor":actor,"source":"generated"}),
-                )?;
-                actor
+                        reports,
+                        pending_runtime_ready,
+                        ready,
+                        node_actor,
+                        completion: completion.clone(),
+                    })
+                    .map_err(|error| format!("spawn agent node runtime actor: {error}"))?;
+                *report_wake_target.lock() = Some(runtime_actor);
+                let _ = sender.send_to(runtime_actor, NodeRuntimeMsg::RoutingChanged);
+                let stop_actor = actor_runtime
+                    .spawn(StdinStopForwarder {
+                        sender: sender.clone(),
+                        target: runtime_actor,
+                    })
+                    .map_err(|error| format!("spawn stdin stop forwarder: {error}"))?;
+                spawn_stdin_shutdown_listener(
+                    &engine.handle().blocking_work_sender(),
+                    exit_on_stdin_eof,
+                    sender,
+                    stop_actor,
+                );
+                return completion.wait();
             }
-            Err(error) => {
-                boot(
-                    "node_agent",
-                    "failed",
-                    json!({"error":error.to_string(),"source":"generated"}),
-                )?;
-                return Err(format!("spawn node agent: {error}"));
-            }
-        };
-        stack.register_local_actor(driver.register_actor(node_actor, 1));
-        // Agent-only nodes do not launch the legacy Tinygrad child, but they still
-        // need host CPU telemetry. The sampler's host totals are independent of
-        // the watched process list; watch the node process itself for process detail.
-        if config.agent_only {
+
+            worker_evt(
+                "worker_process",
+                "started",
+                json!({
+                    "program":"python3",
+                    "script":&config.worker_script,
+                    "device":&config.device,
+                    "stdin":"piped",
+                    "stdout":"piped",
+                    "stderr":"piped",
+                }),
+            )?;
+            let mut worker = match TinygradWorker::spawn(
+                &config,
+                arena_fd,
+                runtime.clone(),
+                engine.handle(),
+                runtime_wake.clone(),
+            ) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    worker_evt("worker_process", "failed", json!({"error":error}))?;
+                    return Err(error);
+                }
+            };
             telemetry
                 .resource_samples
                 .lock()
@@ -2154,67 +2293,71 @@ pub fn prepare_worker_node() -> Result<
                     telemetry.channels.host_cpu,
                     sampler_health_channel,
                     sampler_health_context,
-                    vec![std::process::id()],
+                    vec![std::process::id(), worker.child.id()],
                 ));
-        }
-        stack.register_local_actor(driver.register_actor(rejoin_forwarder, 1));
-        let pending_control_rejoin = PendingControlRejoin::new(
-            &config,
-            &advertised_self_endpoint,
-            driver.node_id(),
-            node_actor,
-            orchestrator,
-            rejoin_forwarder,
-        )?;
-        boot(
-            "network_registration",
-            "ready",
-            json!({"node_actor":node_actor,"network_reachable":true}),
-        )?;
-        let peers = driver.peer_connector();
-        let mut edge_port = driver.edge_port();
-        let _transport = spawn_worker_transport(
-            tasks.clone(),
-            driver,
-            Arc::clone(&telemetry.endpoint),
-            runtime_wake.clone(),
-            contextual_blob_receiver,
-            stack.runtime.clone(),
-        );
-
-        if config.agent_only {
-            boot(
-                "agent_mode",
-                "ready",
-                json!({"framework":"none","workloads":"contextual_processes"}),
+            worker_evt(
+                "worker_initialize",
+                "started",
+                json!({"command":"InitializeWorker","helper_abi_version":1,"device":&config.device}),
             )?;
+            match worker.initialize(&config.device, &config, &mut telemetry) {
+                Ok(()) => worker_evt(
+                    "worker_initialize",
+                    "ready",
+                    json!({"worker_event_type":"WorkerReady"}),
+                )?,
+                Err(error) => {
+                    worker_evt("worker_initialize", "failed", json!({"error":error}))?;
+                    return Err(error);
+                }
+            }
+            let edge_runtime = WorkerEdgeRuntime::new(config.logical_node_id);
             let pending_runtime_ready =
                 PendingRuntimeReady::new(&config, advertised_self_endpoint.clone(), node_actor);
+
             let ready = json!({
                 "type":"ready",
-                "endpoint":advertised_self_endpoint,
-                "node_actor":node_actor,
-                "logical_node_id":config.logical_node_id,
-                "stage_index":config.stage_index,
+                "role":"node",
+                "endpoint": advertised_self_endpoint.clone(),
+                "node_actor": node_actor,
+                "logical_node_id": config.logical_node_id,
+                "stage_index": config.stage_index,
             });
             boot(
                 "runtime_ready_local",
                 "ready",
                 json!({
-                    "endpoint":advertised_self_endpoint,
+                    "endpoint":advertised_self_endpoint.clone(),
                     "node_actor":node_actor,
                     "logical_node_id":config.logical_node_id,
                     "stage_index":config.stage_index,
                     "readiness_id":pending_runtime_ready.readiness_id,
                 }),
             )?;
+
+            if let Some(prompt) = &config.self_test_prompt {
+                run_self_test(
+                    &mut worker,
+                    &config,
+                    prompt,
+                    &mut telemetry,
+                    &mut edge_port,
+                    &stack,
+                )?;
+            }
+
+            node_runtime(
+                &mut telemetry,
+                "stdin_shutdown_listener",
+                "ready",
+                json!({"command":"shutdown"}),
+            );
             node_runtime(
                 &mut telemetry,
                 "main_loop",
                 "started",
                 json!({
-                    "mode":"agent_only",
-                    "checks":["network","telemetry","node_reports","stdin_shutdown"],
+                    "checks":["network","edge_streams","telemetry","node_reports","stdin_shutdown","worker_health"],
                 }),
             );
             let actor_runtime = stack.runtime.clone();
@@ -2222,16 +2365,20 @@ pub fn prepare_worker_node() -> Result<
             let exit_on_stdin_eof = config.exit_on_stdin_eof;
             let completion = ActorCompletion::new();
             let runtime_actor = actor_runtime
-                .spawn(AgentNodeRuntimeActor {
-                    effects: AgentNodeRuntimeLive {
+                .spawn(WorkerNodeRuntimeActor {
+                    effects: WorkerNodeRuntimeLive {
                         config,
                         telemetry,
+                        driver: edge_port,
                         peers,
                         stack,
                         debug_join_rx,
                         runtime_stats: runtime_stats.clone(),
                         pending_control_rejoin,
                         rejoin_replies,
+                        worker,
+                        edge_runtime,
+                        arena_manager,
                     },
                     reports,
                     pending_runtime_ready,
@@ -2239,7 +2386,7 @@ pub fn prepare_worker_node() -> Result<
                     node_actor,
                     completion: completion.clone(),
                 })
-                .map_err(|error| format!("spawn agent node runtime actor: {error}"))?;
+                .map_err(|error| format!("spawn worker node runtime actor: {error}"))?;
             *report_wake_target.lock() = Some(runtime_actor);
             let _ = sender.send_to(runtime_actor, NodeRuntimeMsg::RoutingChanged);
             let stop_actor = actor_runtime
@@ -2254,154 +2401,9 @@ pub fn prepare_worker_node() -> Result<
                 sender,
                 stop_actor,
             );
-            return completion.wait();
-        }
-
-        worker_evt(
-            "worker_process",
-            "started",
-            json!({
-                "program":"python3",
-                "script":&config.worker_script,
-                "device":&config.device,
-                "stdin":"piped",
-                "stdout":"piped",
-                "stderr":"piped",
-            }),
-        )?;
-        let mut worker = match TinygradWorker::spawn(
-            &config,
-            arena_fd,
-            runtime.clone(),
-            engine.handle(),
-            runtime_wake.clone(),
-        ) {
-            Ok(worker) => worker,
-            Err(error) => {
-                worker_evt("worker_process", "failed", json!({"error":error}))?;
-                return Err(error);
-            }
-        };
-        telemetry
-            .resource_samples
-            .lock()
-            .push(spawn_host_cpu_sampler(
-                tasks.clone(),
-                engine.handle(),
-                Arc::clone(&telemetry.endpoint),
-                telemetry.channels.host_cpu,
-                sampler_health_channel,
-                sampler_health_context,
-                vec![std::process::id(), worker.child.id()],
-            ));
-        worker_evt(
-            "worker_initialize",
-            "started",
-            json!({"command":"InitializeWorker","helper_abi_version":1,"device":&config.device}),
-        )?;
-        match worker.initialize(&config.device, &config, &mut telemetry) {
-            Ok(()) => worker_evt(
-                "worker_initialize",
-                "ready",
-                json!({"worker_event_type":"WorkerReady"}),
-            )?,
-            Err(error) => {
-                worker_evt("worker_initialize", "failed", json!({"error":error}))?;
-                return Err(error);
-            }
-        }
-        let edge_runtime = WorkerEdgeRuntime::new(config.logical_node_id);
-        let pending_runtime_ready =
-            PendingRuntimeReady::new(&config, advertised_self_endpoint.clone(), node_actor);
-
-        let ready = json!({
-            "type":"ready",
-            "role":"node",
-            "endpoint": advertised_self_endpoint.clone(),
-            "node_actor": node_actor,
-            "logical_node_id": config.logical_node_id,
-            "stage_index": config.stage_index,
-        });
-        boot(
-            "runtime_ready_local",
-            "ready",
-            json!({
-                "endpoint":advertised_self_endpoint.clone(),
-                "node_actor":node_actor,
-                "logical_node_id":config.logical_node_id,
-                "stage_index":config.stage_index,
-                "readiness_id":pending_runtime_ready.readiness_id,
-            }),
-        )?;
-
-        if let Some(prompt) = &config.self_test_prompt {
-            run_self_test(
-                &mut worker,
-                &config,
-                prompt,
-                &mut telemetry,
-                &mut edge_port,
-                &stack,
-            )?;
-        }
-
-        node_runtime(
-            &mut telemetry,
-            "stdin_shutdown_listener",
-            "ready",
-            json!({"command":"shutdown"}),
-        );
-        node_runtime(
-            &mut telemetry,
-            "main_loop",
-            "started",
-            json!({
-                "checks":["network","edge_streams","telemetry","node_reports","stdin_shutdown","worker_health"],
-            }),
-        );
-        let actor_runtime = stack.runtime.clone();
-        let sender = actor_runtime.create_sender();
-        let exit_on_stdin_eof = config.exit_on_stdin_eof;
-        let completion = ActorCompletion::new();
-        let runtime_actor = actor_runtime
-            .spawn(WorkerNodeRuntimeActor {
-                effects: WorkerNodeRuntimeLive {
-                    config,
-                    telemetry,
-                    driver: edge_port,
-                    peers,
-                    stack,
-                    debug_join_rx,
-                    runtime_stats: runtime_stats.clone(),
-                    pending_control_rejoin,
-                    rejoin_replies,
-                    worker,
-                    edge_runtime,
-                    arena_manager,
-                },
-                reports,
-                pending_runtime_ready,
-                ready,
-                node_actor,
-                completion: completion.clone(),
-            })
-            .map_err(|error| format!("spawn worker node runtime actor: {error}"))?;
-        *report_wake_target.lock() = Some(runtime_actor);
-        let _ = sender.send_to(runtime_actor, NodeRuntimeMsg::RoutingChanged);
-        let stop_actor = actor_runtime
-            .spawn(StdinStopForwarder {
-                sender: sender.clone(),
-                target: runtime_actor,
-            })
-            .map_err(|error| format!("spawn stdin stop forwarder: {error}"))?;
-        spawn_stdin_shutdown_listener(
-            &engine.handle().blocking_work_sender(),
-            exit_on_stdin_eof,
-            sender,
-            stop_actor,
-        );
-        completion.wait()
-    }))
+            completion.wait()
+        }),
+    ))
 }
 #[derive(Clone)]
 struct RuntimeWake {

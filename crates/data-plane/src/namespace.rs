@@ -12,7 +12,7 @@ use swactor::actor::{ActorAddress, ActorExited, ActorInterface, Ctx};
 use swactor::runtime::{ExternalSender, Runtime};
 use swactor::std::CtxWatching;
 use swactor_engine::{ActorTimer, EngineHandle, EngineInstant};
-use swactor_transport::{CodecRegistry, JsonCodec, NetworkMessage};
+use swactor_transport::{CodecRegistry, NetworkMessage};
 
 use crate::blob_transfer::{BlobTransferEvent, BlobTransferId};
 use crate::host::{HostRouteRegistrar, HostRouteWatch};
@@ -4060,9 +4060,9 @@ impl DirectoryClient {
 
 pub fn register_namespace_codecs(registry: &mut CodecRegistry) {
     registry
-        .register::<DataDirectoryIn, _>(JsonCodec::default())
+        .register_json::<DataDirectoryIn>()
         .expect("unique codec registration");
     registry
-        .register::<NamespaceClientIn, _>(JsonCodec::default())
+        .register_json::<NamespaceClientIn>()
         .expect("unique codec registration");
 }

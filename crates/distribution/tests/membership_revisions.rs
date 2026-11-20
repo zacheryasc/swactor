@@ -61,46 +61,99 @@ impl Consumers {
         let bound = Arc::new(BoundRoutes::default());
         let relays: RelayMirror = Arc::new(RwLock::new(HashMap::new()));
         let names: RegistryView = Arc::new(RwLock::new(Default::default()));
-        let directory = rt.spawn(DirectoryActor::new(
-            local, peers.clone(), routes.clone(), bound.clone(),
-        ).with_event_dissemination()).unwrap();
-        let registry = rt.spawn(RegistryActor::new(
-            local, RegistryConfig::default(), peers.clone(),
-        ).with_event_dissemination().with_view(names.clone())).unwrap();
-        let metadata = rt.spawn(MetadataActor::new(
-            local, 3, peers, relays.clone(),
-        ).with_event_dissemination()).unwrap();
-        rt.send_to(directory, DirectoryIn::Register(key.sign_directory_entry(actor, 1))).unwrap();
-        rt.send_to(registry, RegistryIn::Gossip(RegistryGossip {
-            entries: vec![RegistryEntry {
-                name: "peer-shell".into(), actor_addr: actor, node_id: peer,
-                timestamp: 1, generation: 1, tombstone: false,
-            }],
-            delivery: None,
-        })).unwrap();
-        rt.send_to(metadata, MetadataIn::Gossip(MetadataGossip {
-            entries: vec![NodeMetadataEntry {
-                node_id: peer, relay_url: Some("https://relay.invalid".into()),
-                node_name: Some("peer".into()), generation: 1,
-            }],
-        })).unwrap();
+        let directory = rt
+            .spawn(
+                DirectoryActor::new(local, peers.clone(), routes.clone(), bound.clone())
+                    .with_event_dissemination(),
+            )
+            .unwrap();
+        let registry = rt
+            .spawn(
+                RegistryActor::new(local, RegistryConfig::default(), peers.clone())
+                    .with_event_dissemination()
+                    .with_view(names.clone()),
+            )
+            .unwrap();
+        let metadata = rt
+            .spawn(MetadataActor::new(local, 3, peers, relays.clone()).with_event_dissemination())
+            .unwrap();
+        rt.send_to(
+            directory,
+            DirectoryIn::Register(key.sign_directory_entry(actor, 1)),
+        )
+        .unwrap();
+        rt.send_to(
+            registry,
+            RegistryIn::Gossip(RegistryGossip {
+                entries: vec![RegistryEntry {
+                    name: "peer-shell".into(),
+                    actor_addr: actor,
+                    node_id: peer,
+                    timestamp: 1,
+                    generation: 1,
+                    tombstone: false,
+                }],
+                delivery: None,
+            }),
+        )
+        .unwrap();
+        rt.send_to(
+            metadata,
+            MetadataIn::Gossip(MetadataGossip {
+                entries: vec![NodeMetadataEntry {
+                    node_id: peer,
+                    relay_url: Some("https://relay.invalid".into()),
+                    node_name: Some("peer".into()),
+                    generation: 1,
+                }],
+            }),
+        )
+        .unwrap();
         backend.step();
-        Self { rt, _engine: engine, backend, directory, registry, metadata, peer,
-            actor, routes, bound, relays, names }
+        Self {
+            rt,
+            _engine: engine,
+            backend,
+            directory,
+            registry,
+            metadata,
+            peer,
+            actor,
+            routes,
+            bound,
+            relays,
+            names,
+        }
     }
 
     fn membership(&self, incarnation: u64, state: MemberState) {
-        let change = MembershipChanged { node_id: self.peer, state, incarnation };
-        self.rt.send_to(self.directory, DirectoryIn::Membership(change.clone())).unwrap();
-        self.rt.send_to(self.registry, RegistryIn::Membership(change.clone())).unwrap();
-        self.rt.send_to(self.metadata, MetadataIn::Membership(change)).unwrap();
+        let change = MembershipChanged {
+            node_id: self.peer,
+            state,
+            incarnation,
+        };
+        self.rt
+            .send_to(self.directory, DirectoryIn::Membership(change.clone()))
+            .unwrap();
+        self.rt
+            .send_to(self.registry, RegistryIn::Membership(change.clone()))
+            .unwrap();
+        self.rt
+            .send_to(self.metadata, MetadataIn::Membership(change))
+            .unwrap();
         self.backend.step();
     }
 
     fn assert_reachable(&self, reachable: bool) {
-        assert_eq!(self.routes.read().unwrap().contains_key(&self.actor), reachable);
+        assert_eq!(
+            self.routes.read().unwrap().contains_key(&self.actor),
+            reachable
+        );
         assert_eq!(self.bound.0.lock().contains(&self.actor), reachable);
-        assert_eq!(self.relays.read().unwrap().contains_key(&self.peer), reachable);
+        assert_eq!(
+            self.relays.read().unwrap().contains_key(&self.peer),
+            reachable
+        );
     }
 }
 
@@ -119,10 +172,19 @@ fn every_observer_permutation_and_duplicate_leaves_terminal_routes_removed() {
                     let mut latest = None;
                     for index in order {
                         let incarnation = 1 + index / 2;
-                        let state = if index % 2 == 0 { MemberState::Alive } else { MemberState::Dead };
-                        let change = MembershipChanged { node_id: consumers.peer, state, incarnation };
+                        let state = if index % 2 == 0 {
+                            MemberState::Alive
+                        } else {
+                            MemberState::Dead
+                        };
+                        let change = MembershipChanged {
+                            node_id: consumers.peer,
+                            state,
+                            incarnation,
+                        };
                         for _ in 0..2 {
-                            let should_accept = latest.is_none_or(|current| (incarnation, state) > current);
+                            let should_accept =
+                                latest.is_none_or(|current| (incarnation, state) > current);
                             assert_eq!(versions.accept(&change), should_accept);
                             if should_accept {
                                 latest = Some((incarnation, state));

@@ -1,12 +1,15 @@
 use std::io::{self, Read};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use crossbeam_queue::SegQueue;
 use swactor_engine::{BlockingWorkSender, OwnedIoThread};
 
+use crate::output::{OUTPUT_CHUNK_BYTES, OutputBuffer};
 use crate::types::ExitStatus;
-use crate::output::{OutputBuffer, OUTPUT_CHUNK_BYTES};
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -59,7 +62,9 @@ pub(crate) fn thread_event_channel(
     (
         ThreadEventSink {
             target: EventTarget::Actor {
-                queue: queue.clone(), pending: pending.clone(), wake: Arc::new(wake),
+                queue: queue.clone(),
+                pending: pending.clone(),
+                wake: Arc::new(wake),
             },
             cancelled: Arc::new(AtomicBool::new(false)),
             output_failure: None,
@@ -71,7 +76,8 @@ pub(crate) fn thread_event_channel(
 impl ThreadEventSink {
     pub(crate) fn stream(buffer: Arc<OutputBuffer>) -> Self {
         Self {
-            target: EventTarget::Stream(buffer), cancelled: Arc::new(AtomicBool::new(false)),
+            target: EventTarget::Stream(buffer),
+            cancelled: Arc::new(AtomicBool::new(false)),
             output_failure: None,
         }
     }
@@ -83,26 +89,38 @@ impl ThreadEventSink {
 
     fn read_failed(&self, error: io::Error) {
         self.cancel_output();
-        self.push(ThreadEvent::Error { error: format!("read process output: {error}") });
+        self.push(ThreadEvent::Error {
+            error: format!("read process output: {error}"),
+        });
         // A failed reader cannot keep draining the child's pipe. Native cleanup
         // must not depend on an actor or the output consumer observing the error.
-        if let Some(wake) = &self.output_failure { wake(); }
+        if let Some(wake) = &self.output_failure {
+            wake();
+        }
     }
 
     pub(crate) fn cancel_output(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let EventTarget::Stream(buffer) = &self.target { buffer.cancel(); }
+        if let EventTarget::Stream(buffer) = &self.target {
+            buffer.cancel();
+        }
     }
 
     pub(crate) fn push(&self, event: ThreadEvent) {
         match &self.target {
-            EventTarget::Actor { queue, pending, wake } => {
+            EventTarget::Actor {
+                queue,
+                pending,
+                wake,
+            } => {
                 queue.push(event);
                 if !pending.swap(true, Ordering::AcqRel) {
                     struct WakeGuard<'a>(&'a AtomicBool);
                     impl Drop for WakeGuard<'_> {
                         fn drop(&mut self) {
-                            if std::thread::panicking() { self.0.store(false, Ordering::Release); }
+                            if std::thread::panicking() {
+                                self.0.store(false, Ordering::Release);
+                            }
                         }
                     }
                     let _guard = WakeGuard(pending);
@@ -114,7 +132,9 @@ impl ThreadEventSink {
     }
 
     fn output(&self, stderr: bool, bytes: Vec<u8>) -> bool {
-        if self.cancelled.load(Ordering::Acquire) { return false; }
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
         match &self.target {
             EventTarget::Actor { .. } => {
                 self.push(ThreadEvent::Output { stderr, bytes });
@@ -154,12 +174,20 @@ fn readable(reader: &impl NativeReader, cancelled: &AtomicBool) -> io::Result<bo
     while !cancelled.load(Ordering::Acquire) {
         #[cfg(unix)]
         {
-            let mut fd = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut fd = libc::pollfd {
+                fd: reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             let result = unsafe { libc::poll(&mut fd, 1, 25) };
-            if result > 0 { return Ok(true); }
+            if result > 0 {
+                return Ok(true);
+            }
             if result < 0 {
                 let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
             }
         }
         #[cfg(windows)]
@@ -167,16 +195,24 @@ fn readable(reader: &impl NativeReader, cancelled: &AtomicBool) -> io::Result<bo
             let mut available = 0;
             let result = unsafe {
                 windows_sys::Win32::System::Pipes::PeekNamedPipe(
-                    reader.as_raw_handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(),
-                    &mut available, std::ptr::null_mut(),
+                    reader.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
                 )
             };
             if result == 0 {
                 let error = io::Error::last_os_error();
-                if matches!(error.raw_os_error(), Some(109 | 233)) { return Ok(false); }
+                if matches!(error.raw_os_error(), Some(109 | 233)) {
+                    return Ok(false);
+                }
                 return Err(error);
             }
-            if available > 0 { return Ok(true); }
+            if available > 0 {
+                return Ok(true);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -203,7 +239,9 @@ pub(crate) fn spawn_output_reader(
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
-                    if !events.output(stderr, buffer[..read].to_vec()) { break; }
+                    if !events.output(stderr, buffer[..read].to_vec()) {
+                        break;
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
@@ -215,7 +253,10 @@ pub(crate) fn spawn_output_reader(
     })
 }
 
-pub(crate) fn join_output_readers(readers: &mut Vec<OwnedIoThread<()>>, events: &ThreadEventSink) -> Result<(), String> {
+pub(crate) fn join_output_readers(
+    readers: &mut Vec<OwnedIoThread<()>>,
+    events: &ThreadEventSink,
+) -> Result<(), String> {
     let mut result = Ok(());
     for reader in readers.drain(..) {
         if reader.join().is_err() {
@@ -235,20 +276,37 @@ mod tests {
     fn duplicate_and_reversed_wakes_only_drain_shared_state() {
         let wakes = Arc::new(AtomicUsize::new(0));
         let observed = wakes.clone();
-        let (sink, receiver) = thread_event_channel(move || { observed.fetch_add(1, Ordering::Relaxed); });
+        let (sink, receiver) = thread_event_channel(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
         sink.push(ThreadEvent::Started { pid: 7 });
-        for byte in 0..64 { assert!(sink.output(false, vec![byte])); }
-        sink.push(ThreadEvent::Exited { status: ExitStatus::Code(23) });
+        for byte in 0..64 {
+            assert!(sink.output(false, vec![byte]));
+        }
+        sink.push(ThreadEvent::Exited {
+            status: ExitStatus::Code(23),
+        });
         sink.push(ThreadEvent::ThreadFinished);
         assert_eq!(wakes.load(Ordering::Relaxed), 1, "wakeups coalesce");
         let events = receiver.drain();
-        assert!(matches!(events.first(), Some(ThreadEvent::Started { pid: 7 })));
+        assert!(matches!(
+            events.first(),
+            Some(ThreadEvent::Started { pid: 7 })
+        ));
         for (byte, event) in events[1..65].iter().enumerate() {
-            assert_eq!(event, &ThreadEvent::Output { stderr: false, bytes: vec![byte as u8] });
+            assert_eq!(
+                event,
+                &ThreadEvent::Output {
+                    stderr: false,
+                    bytes: vec![byte as u8]
+                }
+            );
         }
         assert!(matches!(events.last(), Some(ThreadEvent::ThreadFinished)));
         // Deliver arbitrary older/duplicate mailbox wake notifications after the
         // newest one. They contain no bytes or lifecycle transitions to replay.
-        for _wake in [8, 3, 8, 0, 2] { assert!(receiver.drain().is_empty()); }
+        for _wake in [8, 3, 8, 0, 2] {
+            assert!(receiver.drain().is_empty());
+        }
     }
 }

@@ -141,7 +141,10 @@ impl TelemetrySubscription {
     /// Wait for a queued event, overflow, or publisher disconnection without polling.
     pub async fn recv_async(&self) -> Result<TelemetryEvent, SubscriptionRecvError> {
         std::future::poll_fn(|ctx| {
-            let mut wake = self.wake.lock().expect("telemetry subscription wake poisoned");
+            let mut wake = self
+                .wake
+                .lock()
+                .expect("telemetry subscription wake poisoned");
             let dropped = self.dropped();
             if dropped != 0 {
                 *wake = None;
@@ -157,7 +160,10 @@ impl TelemetrySubscription {
                     Poll::Ready(Err(SubscriptionRecvError::Disconnected))
                 }
                 Err(TryRecvError::Empty) => {
-                    if wake.as_ref().is_none_or(|wake| !wake.will_wake(ctx.waker())) {
+                    if wake
+                        .as_ref()
+                        .is_none_or(|wake| !wake.will_wake(ctx.waker()))
+                    {
                         *wake = Some(ctx.waker().clone());
                     }
                     Poll::Pending
@@ -203,7 +209,11 @@ struct SubscriptionSender {
 
 impl SubscriptionSender {
     fn notify(&self) {
-        let wake = self.wake.lock().expect("telemetry subscription wake poisoned").take();
+        let wake = self
+            .wake
+            .lock()
+            .expect("telemetry subscription wake poisoned")
+            .take();
         if let Some(wake) = wake {
             wake.wake();
         }
@@ -243,7 +253,13 @@ fn publish_to_target(
     let mut dropped = 0;
     let mut disconnected = false;
     for event in events {
-        match target.tx.tx.as_ref().expect("live subscription sender").try_send(event) {
+        match target
+            .tx
+            .tx
+            .as_ref()
+            .expect("live subscription sender")
+            .try_send(event)
+        {
             Ok(()) => delivered += 1,
             Err(TrySendError::Full(_)) => dropped += 1,
             Err(TrySendError::Disconnected(_)) => {
@@ -309,7 +325,10 @@ impl DeliveryFanout {
         let name = name.into();
         let (tx, rx) = bounded(capacity.max(1));
         let wake = Arc::new(Mutex::new(None));
-        let tx = Arc::new(SubscriptionSender { tx: Some(tx), wake: Arc::clone(&wake) });
+        let tx = Arc::new(SubscriptionSender {
+            tx: Some(tx),
+            wake: Arc::clone(&wake),
+        });
         let mut state = self.state.lock().expect("telemetry fanout poisoned");
         let id = SubscriptionId(state.next_id);
         state.next_id = state.next_id.wrapping_add(1).max(1);

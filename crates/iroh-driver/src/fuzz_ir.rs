@@ -60,7 +60,10 @@ const MAX_CASES: u64 = 64;
 
 /// Normalized semantic failure identity. Detail and evidence stay separate.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Failure {
+pub struct Failure(Box<FailureFields>);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FailureFields {
     pub invariant: String,
     pub failure_class: String,
     pub causal_role: String,
@@ -68,49 +71,54 @@ pub struct Failure {
     pub observation: Option<serde_json::Value>,
 }
 
+impl std::ops::Deref for Failure {
+    type Target = FailureFields;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Failure {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl Failure {
+    fn fields(
+        invariant: impl Into<String>,
+        failure_class: impl Into<String>,
+        causal_role: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self(Box::new(FailureFields {
+            invariant: invariant.into(),
+            failure_class: failure_class.into(),
+            causal_role: causal_role.into(),
+            detail: detail.into(),
+            observation: None,
+        }))
+    }
+
     pub fn model(
         invariant: impl Into<String>,
         causal_role: impl Into<String>,
         detail: impl Into<String>,
     ) -> Self {
-        Self {
-            invariant: invariant.into(),
-            failure_class: "model_violation".to_owned(),
-            causal_role: causal_role.into(),
-            detail: detail.into(),
-            observation: None,
-        }
+        Self::fields(invariant, "model_violation", causal_role, detail)
     }
 
     pub fn setup(detail: impl Into<String>) -> Self {
-        Self {
-            invariant: "driver.setup".to_owned(),
-            failure_class: "fixture_setup".to_owned(),
-            causal_role: "fixture".to_owned(),
-            detail: detail.into(),
-            observation: None,
-        }
+        Self::fields("driver.setup", "fixture_setup", "fixture", detail)
     }
 
     pub fn invalid(detail: impl Into<String>) -> Self {
-        Self {
-            invariant: "invalid_case".to_owned(),
-            failure_class: "invalid_case".to_owned(),
-            causal_role: "admission".to_owned(),
-            detail: detail.into(),
-            observation: None,
-        }
+        Self::fields("invalid_case", "invalid_case", "admission", detail)
     }
 
     pub fn deadline(detail: impl Into<String>) -> Self {
-        Self {
-            invariant: "driver.timeout".to_owned(),
-            failure_class: "deadline_exhaustion".to_owned(),
-            causal_role: "barrier".to_owned(),
-            detail: detail.into(),
-            observation: None,
-        }
+        Self::fields("driver.timeout", "deadline_exhaustion", "barrier", detail)
     }
 
     pub fn with_observation(mut self, observation: &impl Serialize) -> Self {
@@ -205,7 +213,9 @@ impl Program {
             (Self::Carrier(case), Observation::Carrier(observed)) => case.check(observed),
             (Self::Wire(case), Observation::Wire(observed)) => case.check(observed),
             (Self::WireNative(case), Observation::WireNative(observed)) => case.check(observed),
-            (Self::Advertisement(case), Observation::Advertisement(observed)) => case.check(observed),
+            (Self::Advertisement(case), Observation::Advertisement(observed)) => {
+                case.check(observed)
+            }
             _ => Err(Failure::invalid("program/observation kind mismatch")),
         }
     }
@@ -228,11 +238,17 @@ impl Program {
             (Self::WireNative(case), Observation::WireNative(observed)) => {
                 let mut reached = Vec::new();
                 if !observed.ops.is_empty()
-                    || observed.collector.as_ref().is_some_and(|collector| !collector.headers.is_empty())
+                    || observed
+                        .collector
+                        .as_ref()
+                        .is_some_and(|collector| !collector.headers.is_empty())
                 {
                     reached.push("driver.telemetry-frame".to_owned());
                 }
-                if case.collector.as_ref().is_some_and(|collector| collector.cancel)
+                if case
+                    .collector
+                    .as_ref()
+                    .is_some_and(|collector| collector.cancel)
                     && observed.collector.is_some()
                 {
                     reached.push("driver.collector-cancel".to_owned());
@@ -253,16 +269,14 @@ impl Program {
 
     fn reductions(&self) -> Vec<Self> {
         match self {
-            Self::Lifecycle(case) => case
-                .reductions()
-                .into_iter()
-                .map(Self::Lifecycle)
-                .collect(),
+            Self::Lifecycle(case) => case.reductions().into_iter().map(Self::Lifecycle).collect(),
             Self::Carrier(case) => case.reductions().into_iter().map(Self::Carrier).collect(),
             Self::Wire(case) => case.reductions().into_iter().map(Self::Wire).collect(),
-            Self::WireNative(case) => {
-                case.reductions().into_iter().map(Self::WireNative).collect()
-            }
+            Self::WireNative(case) => case
+                .reductions()
+                .into_iter()
+                .map(Self::WireNative)
+                .collect(),
             Self::Advertisement(case) => case
                 .reductions()
                 .into_iter()
@@ -313,7 +327,9 @@ impl SavedCase {
                 return Err("coverage obligation has invalid length".to_owned());
             }
             if !possible.contains(obligation) {
-                return Err(format!("program cannot complete required obligation {obligation}"));
+                return Err(format!(
+                    "program cannot complete required obligation {obligation}"
+                ));
             }
         }
         Ok(())
@@ -323,7 +339,9 @@ impl SavedCase {
         self.validate()
             .map_err(|detail| self.with_unobserved_coverage(Failure::invalid(detail)))?;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let observation = self.program.run()
+            let observation = self
+                .program
+                .run()
                 .map_err(|failure| self.with_unobserved_coverage(failure))?;
             self.check_execution(observation)
         })) {
@@ -334,13 +352,13 @@ impl SavedCase {
                     .map(String::as_str)
                     .or_else(|| payload.downcast_ref::<&str>().copied())
                     .unwrap_or("non-string execution panic");
-                let mut failure = Failure {
+                let mut failure = Failure(Box::new(FailureFields {
                     invariant: "execution_panic".to_owned(),
                     failure_class: "product_panic".to_owned(),
                     causal_role: "panic".to_owned(),
                     detail: message.to_owned(),
                     observation: None,
-                };
+                }));
                 failure.observation = Some(serde_json::json!({ "message": message }));
                 Err(self.with_unobserved_coverage(failure))
             }
@@ -367,7 +385,8 @@ impl SavedCase {
             },
             observation,
         };
-        self.program.check(&execution.observation)
+        self.program
+            .check(&execution.observation)
             .map_err(|failure| failure.with_observation(&execution))?;
         execution.coverage.completed = execution.coverage.reached.clone();
         for obligation in &self.required_coverage {
@@ -376,7 +395,8 @@ impl SavedCase {
                     "driver.coverage",
                     "required-obligation",
                     format!("required obligation {obligation} was not completed"),
-                ).with_observation(&execution));
+                )
+                .with_observation(&execution));
             }
         }
         Ok(execution)
@@ -481,7 +501,9 @@ fn save(path: &Path, value: &impl Serialize) -> Result<(), String> {
         .unwrap_or_default();
     let temporary = directory.join(format!(
         ".{}-{}-{stamp}.tmp",
-        path.file_name().and_then(|name| name.to_str()).unwrap_or("artifact"),
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("artifact"),
         std::process::id()
     ));
     let mut file = OpenOptions::new()
@@ -524,9 +546,7 @@ fn failed_case(case: &SavedCase, failure: &Failure) -> ! {
         case.seed,
         directory.display()
     );
-    let reduced = minimize(case, failure, |candidate| {
-        candidate.execute().map(|_| ())
-    });
+    let reduced = minimize(case, failure, |candidate| candidate.execute().map(|_| ()));
     save(&directory.join("minimal.json"), &reduced).expect("persist reduced failing program");
     save_final_replay(&directory, failure, reduced.execute())
         .expect("persist final reduced replay outcome");
@@ -543,10 +563,15 @@ fn save_final_replay(
     original: &Failure,
     outcome: Result<Execution, Failure>,
 ) -> Result<(), String> {
-    let reproduced = outcome.as_ref().err()
+    let reproduced = outcome
+        .as_ref()
+        .err()
         .is_some_and(|failure| original.same_violation(failure));
     if reproduced {
-        save(&directory.join("minimal-failure.json"), outcome.as_ref().unwrap_err())?;
+        save(
+            &directory.join("minimal-failure.json"),
+            outcome.as_ref().unwrap_err(),
+        )?;
     }
     save(
         &directory.join("minimal-replay.json"),
@@ -600,10 +625,8 @@ fn generated(seed: u64, count: usize) -> Vec<SavedCase> {
 #[test]
 fn programs() {
     support::install_factory(|| {
-        let parts = swactor::runtime::RuntimeParts::new(
-            swactor::runtime::RuntimeConfig::default(),
-        )
-        .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
+        let parts = swactor::runtime::RuntimeParts::new(swactor::runtime::RuntimeConfig::default())
+            .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
         let runtime = parts.runtime().clone();
         let engine = swactor_engine::Engine::new(
             parts,
@@ -614,7 +637,7 @@ fn programs() {
         let tasks = engine.task_spawner();
         (engine, tasks, runtime)
     });
-    let seed = number("IROH_DRIVER_FUZZ_SEED", 0x1_0d1_2026, u64::MAX);
+    let seed = number("IROH_DRIVER_FUZZ_SEED", 0x10d1_2026, u64::MAX);
     let count = number("IROH_DRIVER_FUZZ_CASES", 2, MAX_CASES) as usize;
     let cases = if let Some(path) = std::env::var_os("IROH_DRIVER_FUZZ_REPLAY") {
         vec![load_case(Path::new(&path))]
@@ -661,8 +684,9 @@ fn programs() {
 
 #[test]
 fn generated_programs_have_executable_obligations() {
-    for (index, case) in generated(0x1_0d1_2026, 2).iter().enumerate() {
-        case.validate().unwrap_or_else(|error| panic!("case {index}: {error}"));
+    for (index, case) in generated(0x10d1_2026, 2).iter().enumerate() {
+        case.validate()
+            .unwrap_or_else(|error| panic!("case {index}: {error}"));
     }
 }
 
@@ -670,19 +694,29 @@ fn generated_programs_have_executable_obligations() {
 fn coverage_requires_observed_carrier_verification() {
     let mut case = carrier_obligation_case();
     let original = case.clone();
-    let Program::Carrier(carrier) = &mut case.program else { unreachable!() };
+    let Program::Carrier(carrier) = &mut case.program else {
+        unreachable!()
+    };
     carrier.steps.clear();
-    let failure = case.execute().unwrap_err();
+    let mut failure = case.execute().unwrap_err();
     assert_eq!(failure.failure_class, "invalid_case");
-    let evidence = failure.observation.unwrap();
-    assert_eq!(evidence["coverage"]["requested"], serde_json::json!(["driver.carrier-binding"]));
+    let evidence = failure.observation.take().unwrap();
+    assert_eq!(
+        evidence["coverage"]["requested"],
+        serde_json::json!(["driver.carrier-binding"])
+    );
     assert_eq!(evidence["coverage"]["reached"], serde_json::json!([]));
     assert_eq!(evidence["coverage"]["completed"], serde_json::json!([]));
 
     // Even an otherwise valid, nonempty carrier program cannot claim binding
     // merely because it belongs to the carrier language.
-    let Program::Carrier(carrier) = &mut case.program else { unreachable!() };
-    carrier.steps.push(carrier::Step { id: 2, op: carrier::Op::Shutdown { node: 0 } });
+    let Program::Carrier(carrier) = &mut case.program else {
+        unreachable!()
+    };
+    carrier.steps.push(carrier::Step {
+        id: 2,
+        op: carrier::Op::Shutdown { node: 0 },
+    });
     carrier.validate().unwrap();
     assert_eq!(case.execute().unwrap_err().failure_class, "invalid_case");
 
@@ -693,16 +727,23 @@ fn coverage_requires_observed_carrier_verification() {
 
     // A reached check is not a completed obligation when its evidence fails.
     let mut observed = original.program.run().unwrap();
-    let Observation::Carrier(carrier) = &mut observed else { unreachable!() };
+    let Observation::Carrier(carrier) = &mut observed else {
+        unreachable!()
+    };
     carrier.carrier_checks[1] = true;
-    let failure = original.check_execution(observed).unwrap_err();
+    let mut failure = original.check_execution(observed).unwrap_err();
     assert_eq!(failure.invariant, "driver.carrier-binding");
-    let evidence = failure.observation.unwrap();
-    assert_eq!(evidence["coverage"]["reached"], serde_json::json!(["driver.carrier-binding"]));
+    let evidence = failure.observation.take().unwrap();
+    assert_eq!(
+        evidence["coverage"]["reached"],
+        serde_json::json!(["driver.carrier-binding"])
+    );
     assert_eq!(evidence["coverage"]["completed"], serde_json::json!([]));
 
     // The post-execution gate independently rejects an unchecked obligation.
-    let Program::Carrier(carrier) = &mut case.program else { unreachable!() };
+    let Program::Carrier(carrier) = &mut case.program else {
+        unreachable!()
+    };
     carrier.steps.clear();
     let observed = case.program.run().unwrap();
     let failure = case.check_execution(observed).unwrap_err();
@@ -713,7 +754,9 @@ fn coverage_requires_observed_carrier_verification() {
 fn reductions_preserve_requested_and_actual_obligations() {
     let case = carrier_obligation_case();
     let mut observed = case.program.run().unwrap();
-    let Observation::Carrier(carrier) = &mut observed else { unreachable!() };
+    let Observation::Carrier(carrier) = &mut observed else {
+        unreachable!()
+    };
     carrier.carrier_checks[1] = true;
     let failure = case.check_execution(observed).unwrap_err();
     let reduced = minimize(&case, &failure, |_| {
@@ -732,13 +775,19 @@ fn reductions_preserve_requested_and_actual_obligations() {
 fn final_replay_preserves_matching_alternate_and_success_outcomes() {
     let case = carrier_obligation_case();
     let mut observed = case.program.run().unwrap();
-    let Observation::Carrier(carrier) = &mut observed else { unreachable!() };
+    let Observation::Carrier(carrier) = &mut observed else {
+        unreachable!()
+    };
     carrier.carrier_checks[1] = true;
     let original = case.check_execution(observed).unwrap_err();
     let root = run_directory(std::env::temp_dir().join("iroh-driver-final-replay"));
     let mut outcomes = vec![
         ("matching", Err(original.clone()), true),
-        ("setup", Err(Failure::setup("fixture unavailable on final replay")), false),
+        (
+            "setup",
+            Err(Failure::setup("fixture unavailable on final replay")),
+            false,
+        ),
         ("success", case.execute(), false),
     ];
     for (name, field) in [("invariant", 0), ("class", 1), ("role", 2)] {
@@ -760,26 +809,42 @@ fn final_replay_preserves_matching_alternate_and_success_outcomes() {
         let expected_outcome = serde_json::to_value(&outcome).unwrap();
         save_final_replay(&directory, &original, outcome).unwrap();
         let replay: serde_json::Value =
-            serde_json::from_slice(&fs::read(directory.join("minimal-replay.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(directory.join("minimal-replay.json")).unwrap())
+                .unwrap();
         assert_eq!(replay["reproduced"], reproduced);
         assert_eq!(replay["outcome"], expected_outcome);
         assert_eq!(directory.join("minimal-failure.json").exists(), reproduced);
-        assert_eq!(fs::read(directory.join("original.json")).unwrap(), original_program);
-        assert_eq!(fs::read(directory.join("failure.json")).unwrap(), original_evidence);
+        assert_eq!(
+            fs::read(directory.join("original.json")).unwrap(),
+            original_program
+        );
+        assert_eq!(
+            fs::read(directory.join("failure.json")).unwrap(),
+            original_evidence
+        );
     }
-    eprintln!("iroh-driver final replay regression evidence={}", root.display());
+    eprintln!(
+        "iroh-driver final replay regression evidence={}",
+        root.display()
+    );
 }
 
 fn carrier_obligation_case() -> SavedCase {
-    SavedCase::new(4, Program::Carrier(carrier::Case {
-        seed: 4,
-        principals: vec![world::PrincipalSpec::open(1), world::PrincipalSpec::open(2)],
-        paused: Vec::new(),
-        steps: vec![carrier::Step {
-            id: 1,
-            op: carrier::Op::RouteOfferCarrier {
-                owner: 0, other: 1, actor: 3, generation: 4,
-            },
-        }],
-    }))
+    SavedCase::new(
+        4,
+        Program::Carrier(carrier::Case {
+            seed: 4,
+            principals: vec![world::PrincipalSpec::open(1), world::PrincipalSpec::open(2)],
+            paused: Vec::new(),
+            steps: vec![carrier::Step {
+                id: 1,
+                op: carrier::Op::RouteOfferCarrier {
+                    owner: 0,
+                    other: 1,
+                    actor: 3,
+                    generation: 4,
+                },
+            }],
+        }),
+    )
 }

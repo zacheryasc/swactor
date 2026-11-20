@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::Failure;
 use super::support;
 use super::world::{self, PrincipalSpec, World};
-use super::Failure;
 
 const MAX_STEPS: usize = 32;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -97,7 +97,10 @@ impl Case {
             }
             let principal = |index: u8| -> Result<(), String> {
                 if index as usize >= self.principals.len() {
-                    return Err(format!("step {} references missing principal {index}", step.id));
+                    return Err(format!(
+                        "step {} references missing principal {index}",
+                        step.id
+                    ));
                 }
                 if stopped.contains(&index) {
                     return Err(format!("step {} uses stopped principal {index}", step.id));
@@ -180,11 +183,13 @@ impl Case {
                         return Err("stale leave requires a reconnect".to_owned());
                     }
                 }
-            Op::ExpectCurrentGeneration { from, to, label } => {
+                Op::ExpectCurrentGeneration { from, to, label } => {
                     principal(*from)?;
                     principal(*to)?;
                     if !captured.contains_key(label) {
-                        return Err(format!("generation expectation uses uncaptured label {label}"));
+                        return Err(format!(
+                            "generation expectation uses uncaptured label {label}"
+                        ));
                     }
                 }
                 Op::ExpectNoConnection { from, to } => {
@@ -192,7 +197,10 @@ impl Case {
                     // absence target, but the observing side must still live.
                     principal(*from)?;
                     if *to as usize >= self.principals.len() {
-                        return Err(format!("step {} references missing principal {to}", step.id));
+                        return Err(format!(
+                            "step {} references missing principal {to}",
+                            step.id
+                        ));
                     }
                 }
                 Op::ExpectClusterMember { node, peer } => {
@@ -203,10 +211,13 @@ impl Case {
                 Op::RestartSameIdentity { node } | Op::ReplacementIdentity { node, .. } => {
                     principal(*node)?;
                 }
-                Op::ExpectIdentitySame { node, label } | Op::ExpectIdentityChanged { node, label } => {
+                Op::ExpectIdentitySame { node, label }
+                | Op::ExpectIdentityChanged { node, label } => {
                     principal(*node)?;
                     if !identities.contains_key(label) {
-                        return Err(format!("identity expectation uses uncaptured label {label}"));
+                        return Err(format!(
+                            "identity expectation uses uncaptured label {label}"
+                        ));
                     }
                 }
                 Op::Shutdown { node } => {
@@ -226,18 +237,25 @@ impl Case {
         let mut coverage = Vec::new();
         for step in self.steps.iter().filter(|step| reached(step.id)) {
             match &step.op {
-                Op::Join { .. } | Op::Connect { .. } | Op::ExpectDelivery { .. }
+                Op::Join { .. }
+                | Op::Connect { .. }
+                | Op::ExpectDelivery { .. }
                 | Op::ExpectClusterMember { .. } => coverage.push("driver.peer-auth".to_owned()),
-                Op::CaptureGeneration { .. } | Op::CloseCurrent { .. }
-                | Op::Reconnect { .. } | Op::InjectStaleEvict { .. }
-                | Op::InjectStaleLeave { .. } | Op::ExpectCurrentGeneration { .. } => {
+                Op::CaptureGeneration { .. }
+                | Op::CloseCurrent { .. }
+                | Op::Reconnect { .. }
+                | Op::InjectStaleEvict { .. }
+                | Op::InjectStaleLeave { .. }
+                | Op::ExpectCurrentGeneration { .. } => {
                     coverage.push("driver.generation".to_owned());
                 }
                 Op::ExpectNoConnection { .. } | Op::ExpectNoDelivery { .. } => {
                     coverage.push("driver.failed-admission".to_owned());
                 }
-                Op::RestartSameIdentity { .. } | Op::ReplacementIdentity { .. }
-                | Op::ExpectIdentitySame { .. } | Op::ExpectIdentityChanged { .. } => {
+                Op::RestartSameIdentity { .. }
+                | Op::ReplacementIdentity { .. }
+                | Op::ExpectIdentitySame { .. }
+                | Op::ExpectIdentityChanged { .. } => {
                     coverage.push("driver.stable-identity".to_owned());
                 }
                 Op::ExpectClusterEmpty { .. } => coverage.push("driver.actor-only".to_owned()),
@@ -382,11 +400,8 @@ impl Case {
             },
             Op::CloseCurrent { from, to } => {
                 let closed = world.close_current(*from as usize, *to as usize);
-                let gone = world.wait_no_generation(
-                    *from as usize,
-                    *to as usize,
-                    CONNECTION_TIMEOUT,
-                );
+                let gone =
+                    world.wait_no_generation(*from as usize, *to as usize, CONNECTION_TIMEOUT);
                 StepObservation {
                     id,
                     succeeded: closed && gone,
@@ -433,7 +448,9 @@ impl Case {
                 let stale = generations
                     .iter()
                     .find_map(|(entry, generation)| (*entry == *label).then_some(*generation))
-                    .ok_or_else(|| Failure::invalid("stale leave label has no captured generation"))?;
+                    .ok_or_else(|| {
+                        Failure::invalid("stale leave label has no captured generation")
+                    })?;
                 let peer_id = world.node_id(*to as usize);
                 let gossip = distribution::messages::MembershipGossip {
                     from: distribution::messages::MembershipPeer {
@@ -448,8 +465,9 @@ impl Case {
                     &world.node(*from as usize).driver,
                     world.app_address(*from as usize),
                     "swactor_dist::MembershipGossip".to_owned(),
-                    serde_json::to_vec(&gossip)
-                        .map_err(|error| Failure::invalid(format!("encode stale leave: {error}")))?,
+                    serde_json::to_vec(&gossip).map_err(|error| {
+                        Failure::invalid(format!("encode stale leave: {error}"))
+                    })?,
                     peer_id,
                     stale,
                 );
@@ -491,11 +509,8 @@ impl Case {
                 }
             }
             Op::ExpectClusterMember { node, peer } => {
-                let member = world.wait_cluster_member(
-                    *node as usize,
-                    *peer as usize,
-                    ABSENCE_TIMEOUT,
-                );
+                let member =
+                    world.wait_cluster_member(*node as usize, *peer as usize, ABSENCE_TIMEOUT);
                 StepObservation {
                     id,
                     succeeded: member,
@@ -530,7 +545,11 @@ impl Case {
                 }
             }
             Op::ReplacementIdentity { node, key } => {
-                if self.principals.iter().any(|principal| principal.key == *key) {
+                if self
+                    .principals
+                    .iter()
+                    .any(|principal| principal.key == *key)
+                {
                     return Err(Failure::invalid(
                         "replacement key collides with a fixture principal",
                     ));
@@ -589,13 +608,9 @@ impl Case {
         from: usize,
         to: usize,
     ) -> Result<(bool, Option<u64>), Failure> {
-        let allowed = allows(&self.principals[from], to)
-            && allows(&self.principals[to], from);
+        let allowed = allows(&self.principals[from], to) && allows(&self.principals[to], from);
         if allowed {
-            Ok((
-                true,
-                world.wait_generation(from, to, CONNECTION_TIMEOUT),
-            ))
+            Ok((true, world.wait_generation(from, to, CONNECTION_TIMEOUT)))
         } else {
             // A denied inbound accept must release the connection. The source
             // may briefly cache a completed QUIC handshake, so the admission
@@ -646,7 +661,10 @@ impl Case {
                             Failure::model(
                                 "driver.failed-admission",
                                 "admission-barrier",
-                                format!("step {}: allowed peer gained no usable connection", step.id),
+                                format!(
+                                    "step {}: allowed peer gained no usable connection",
+                                    step.id
+                                ),
                             )
                         })?;
                         latest_generation.insert((*from, *to), generation);
@@ -683,7 +701,11 @@ impl Case {
                     })?;
                     if observed.succeeded != expected {
                         return Err(Failure::model(
-                            if expected { "driver.failed-admission" } else { "driver.peer-auth" },
+                            if expected {
+                                "driver.failed-admission"
+                            } else {
+                                "driver.peer-auth"
+                            },
                             "delivery-outcome",
                             format!(
                                 "step {}: delivery of {token} expected={expected} observed={}",
@@ -786,7 +808,7 @@ impl Case {
                         ));
                     }
                 }
-            Op::InjectStaleLeave { from, to, label } => {
+                Op::InjectStaleLeave { from, to, label } => {
                     let stale = captured_generation.get(label).copied();
                     let latest = latest_generation.get(&(*from, *to)).copied();
                     if observed.stale_generation != stale {
@@ -807,7 +829,7 @@ impl Case {
                         ));
                     }
                 }
-            Op::ExpectCurrentGeneration { from, to, label } => {
+                Op::ExpectCurrentGeneration { from, to, label } => {
                     let expected = captured_generation.get(label).copied();
                     let latest = latest_generation.get(&(*from, *to)).copied();
                     let _ = expected;
@@ -850,7 +872,10 @@ impl Case {
                         return Err(Failure::model(
                             "driver.actor-only",
                             "actor-only-membership",
-                            format!("step {}: actor-only node acquired cluster membership", step.id),
+                            format!(
+                                "step {}: actor-only node acquired cluster membership",
+                                step.id
+                            ),
                         ));
                     }
                 }
@@ -1003,7 +1028,11 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                 },
                 Step {
                     id: 3,
-                    op: Op::CaptureGeneration { from: 0, to: 1, label: 1 },
+                    op: Op::CaptureGeneration {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
                 Step {
                     id: 4,
@@ -1015,23 +1044,43 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                 },
                 Step {
                     id: 6,
-                    op: Op::Reconnect { from: 0, to: 1, label: 1 },
+                    op: Op::Reconnect {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
                 Step {
                     id: 7,
-                    op: Op::InjectStaleEvict { from: 0, to: 1, label: 1 },
+                    op: Op::InjectStaleEvict {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
                 Step {
                     id: 8,
-                    op: Op::ExpectCurrentGeneration { from: 0, to: 1, label: 1 },
+                    op: Op::ExpectCurrentGeneration {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
                 Step {
                     id: 9,
-                    op: Op::InjectStaleLeave { from: 0, to: 1, label: 1 },
+                    op: Op::InjectStaleLeave {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
                 Step {
                     id: 10,
-                    op: Op::ExpectCurrentGeneration { from: 0, to: 1, label: 1 },
+                    op: Op::ExpectCurrentGeneration {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
                 Step {
                     id: 11,
@@ -1071,7 +1120,10 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
         },
         Case {
             seed: support::mix(seed, 0x11, 2),
-            principals: vec![PrincipalSpec::open(41), PrincipalSpec::restricted(42, vec![])],
+            principals: vec![
+                PrincipalSpec::open(41),
+                PrincipalSpec::restricted(42, vec![]),
+            ],
             steps: vec![
                 Step {
                     id: 1,
@@ -1113,7 +1165,11 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                 },
                 Step {
                     id: 3,
-                    op: Op::CaptureGeneration { from: 0, to: 1, label: 2 },
+                    op: Op::CaptureGeneration {
+                        from: 0,
+                        to: 1,
+                        label: 2,
+                    },
                 },
                 Step {
                     id: 4,
@@ -1125,7 +1181,11 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                 },
                 Step {
                     id: 6,
-                    op: Op::Reconnect { from: 0, to: 1, label: 2 },
+                    op: Op::Reconnect {
+                        from: 0,
+                        to: 1,
+                        label: 2,
+                    },
                 },
                 Step {
                     id: 7,
@@ -1147,7 +1207,11 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                 },
                 Step {
                     id: 3,
-                    op: Op::CaptureGeneration { from: 0, to: 1, label: 2 },
+                    op: Op::CaptureGeneration {
+                        from: 0,
+                        to: 1,
+                        label: 2,
+                    },
                 },
                 Step {
                     id: 4,
@@ -1159,7 +1223,11 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
                 },
                 Step {
                     id: 6,
-                    op: Op::Reconnect { from: 0, to: 1, label: 2 },
+                    op: Op::Reconnect {
+                        from: 0,
+                        to: 1,
+                        label: 2,
+                    },
                 },
                 Step {
                     id: 7,
@@ -1252,7 +1320,11 @@ mod tests {
                 },
                 Step {
                     id: 2,
-                    op: Op::CaptureGeneration { from: 0, to: 1, label: 1 },
+                    op: Op::CaptureGeneration {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
                 Step {
                     id: 3,
@@ -1260,15 +1332,27 @@ mod tests {
                 },
                 Step {
                     id: 4,
-                    op: Op::Reconnect { from: 0, to: 1, label: 1 },
+                    op: Op::Reconnect {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
                 Step {
                     id: 5,
-                    op: Op::InjectStaleEvict { from: 0, to: 1, label: 1 },
+                    op: Op::InjectStaleEvict {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
                 Step {
                     id: 6,
-                    op: Op::ExpectCurrentGeneration { from: 0, to: 1, label: 1 },
+                    op: Op::ExpectCurrentGeneration {
+                        from: 0,
+                        to: 1,
+                        label: 1,
+                    },
                 },
             ],
         }
@@ -1277,10 +1361,9 @@ mod tests {
     #[test]
     fn corrupted_generation_history_is_rejected_and_minimized_with_dependencies() {
         crate::fuzz_ir::support::install_factory(|| {
-            let parts = swactor::runtime::RuntimeParts::new(
-                swactor::runtime::RuntimeConfig::default(),
-            )
-            .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
+            let parts =
+                swactor::runtime::RuntimeParts::new(swactor::runtime::RuntimeConfig::default())
+                    .with_extension(std::sync::Arc::new(swactor::std::StdExtension::new()));
             let runtime = parts.runtime().clone();
             let engine = swactor_engine::Engine::new(
                 parts,
@@ -1313,7 +1396,8 @@ mod tests {
         let failure = corrupt(&case).expect_err("stale generation eviction passed");
         assert_eq!(failure.invariant, "driver.generation");
         assert_eq!(failure.causal_role, "stale-close-evicts-replacement");
-        let saved = crate::fuzz_ir::SavedCase::new(3, crate::fuzz_ir::Program::Lifecycle(case.clone()));
+        let saved =
+            crate::fuzz_ir::SavedCase::new(3, crate::fuzz_ir::Program::Lifecycle(case.clone()));
         let reduced = crate::fuzz_ir::minimize(&saved, &failure, |candidate| {
             let crate::fuzz_ir::Program::Lifecycle(case) = &candidate.program else {
                 panic!("shrink changed language")
@@ -1352,7 +1436,8 @@ mod tests {
             "stale eviction without a reconnect remained valid"
         );
         // A differently failing candidate is not accepted as reduction progress.
-        let wrong = crate::fuzz_ir::SavedCase::new(3, crate::fuzz_ir::Program::Lifecycle(case.clone()));
+        let wrong =
+            crate::fuzz_ir::SavedCase::new(3, crate::fuzz_ir::Program::Lifecycle(case.clone()));
         let not_reduced = crate::fuzz_ir::minimize(&wrong, &failure, |_candidate| {
             Err(Failure::model(
                 "driver.peer-auth",

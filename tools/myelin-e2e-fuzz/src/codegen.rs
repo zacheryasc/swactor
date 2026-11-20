@@ -880,16 +880,27 @@ fn render_route_retain(source: &mut String, step: usize, expected: &[u8]) {
     );
 }
 
+struct StreamReadRender<'a> {
+    length: usize,
+    hint_facts: &'a str,
+    indent: &'a str,
+    retain: bool,
+    first_already_read: bool,
+}
+
 fn render_stream_read_loop(
     source: &mut String,
     step: usize,
     action: &Action,
-    length: usize,
-    hint_facts: &str,
-    indent: &str,
-    retain: bool,
-    first_already_read: bool,
+    render: StreamReadRender<'_>,
 ) {
+    let StreamReadRender {
+        length,
+        hint_facts,
+        indent,
+        retain,
+        first_already_read,
+    } = render;
     let class = action.operation.class().as_str();
     let path = python_string(action.operation.path());
     let buffers = match &action.operation {
@@ -1052,11 +1063,13 @@ fn render_route_operation(
                 source,
                 step,
                 action,
-                expected.len(),
-                hint_facts,
-                "            ",
-                true,
-                false,
+                StreamReadRender {
+                    length: expected.len(),
+                    hint_facts,
+                    indent: "            ",
+                    retain: true,
+                    first_already_read: false,
+                },
             );
             let _ = writeln!(
                 source,
@@ -1220,11 +1233,13 @@ fn render_action(
                     source,
                     step,
                     action,
-                    length,
-                    &hint_facts,
-                    "            ",
-                    false,
-                    false,
+                    StreamReadRender {
+                        length,
+                        hint_facts: &hint_facts,
+                        indent: "            ",
+                        retain: false,
+                        first_already_read: false,
+                    },
                 );
                 source.push_str("            del reader\n");
                 let _ = writeln!(
@@ -1325,11 +1340,13 @@ fn render_action(
                     source,
                     step,
                     action,
-                    expected.len(),
-                    &hint_facts,
-                    "        ",
-                    false,
-                    retry_gated,
+                    StreamReadRender {
+                        length: expected.len(),
+                        hint_facts: &hint_facts,
+                        indent: "        ",
+                        retain: false,
+                        first_already_read: retry_gated,
+                    },
                 );
                 source.push_str("        del reader\n");
                 let _ = writeln!(

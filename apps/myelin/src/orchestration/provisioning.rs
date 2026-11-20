@@ -1556,23 +1556,22 @@ impl ProvisionPlugin for LocalProcessPlugin {
             node.spec.run_id == spec.run_id
                 && node.spec.node_id == spec.node_id
                 && node.spec.attempt_id == spec.attempt_id
-        }) {
-            if let Some(record) = node.resource.record() {
-                request_process_rejoin(spec, record)?;
-                if node.observer.is_none() || node.output.is_none() {
-                    return Err(
-                        "retained local process has incomplete observers; cleanup is required"
-                            .to_owned(),
-                    );
-                }
-                return Ok(Some(AdoptedNode {
-                    handle: PluginNodeHandle {
-                        id,
-                        provider_process_id: Some(record.pid),
-                    },
-                    provider_ref,
-                }));
+        }) && let Some(record) = node.resource.record()
+        {
+            request_process_rejoin(spec, record)?;
+            if node.observer.is_none() || node.output.is_none() {
+                return Err(
+                    "retained local process has incomplete observers; cleanup is required"
+                        .to_owned(),
+                );
             }
+            return Ok(Some(AdoptedNode {
+                handle: PluginNodeHandle {
+                    id,
+                    provider_process_id: Some(record.pid),
+                },
+                provider_ref,
+            }));
         }
         let mut record = read_process_registry(&registry_path)?
             .get(&provider_ref)
@@ -2645,7 +2644,10 @@ mod tests {
         // of the live worker, so recovery can retry the same external resource.
         assert!(plugin.adopt_by_spec(&spec, sink.clone()).is_err());
         assert!(plugin.nodes.is_empty());
-        assert_eq!(plugin.list_managed_refs().unwrap(), [name.clone()]);
+        assert_eq!(
+            plugin.list_managed_refs().unwrap(),
+            std::slice::from_ref(&name)
+        );
         assert_eq!(backend.container_state(&name).unwrap(), Some(true));
         assert_eq!(backend.state.lock().resources[0].id, retained_id);
         assert_eq!(runtime.stats().actors.len(), baseline_actors);
@@ -2666,7 +2668,10 @@ mod tests {
             .unwrap()
             .expect("registered container rejoined");
         assert_eq!(retried.handle.id, adopted.handle.id);
-        assert_eq!(plugin.list_managed_refs().unwrap(), [name.clone()]);
+        assert_eq!(
+            plugin.list_managed_refs().unwrap(),
+            std::slice::from_ref(&name)
+        );
         assert_eq!(backend.state.lock().resources[0].id, retained_id);
 
         plugin.stop_node(&retried.handle).unwrap();

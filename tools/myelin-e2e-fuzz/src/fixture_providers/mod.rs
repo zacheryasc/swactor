@@ -48,17 +48,13 @@ fn path_option(args: &[String], flag: &str, env: &str) -> Option<PathBuf> {
         .or_else(|| std::env::var_os(env).map(PathBuf::from))
 }
 
+type FixtureContinuation = Box<dyn FnOnce(Engine, TaskSpawner) -> Result<(), String>>;
+
 /// Resolve harness fixture policy before entering ordinary application composition.
 /// The production executable never parses these fixture-only switches or records.
 pub fn prepare_orchestrator(
     mut args: Vec<String>,
-) -> Result<
-    (
-        RuntimeParts,
-        impl FnOnce(Engine, TaskSpawner) -> Result<(), String>,
-    ),
-    String,
-> {
+) -> Result<(RuntimeParts, FixtureContinuation), String> {
     let mock_switch = args.iter().any(|arg| arg == "--vastai-provisioning-mock");
     args.retain(|arg| arg != "--vastai-provisioning-mock");
     let mode = take_option(&mut args, "--vastai-provisioning")?

@@ -225,7 +225,11 @@ fn connection_observations_converge_for_every_order_and_duplicate() {
                                 continue;
                             }
                             let generation = 1 + index / 2;
-                            let state = if index % 2 == 0 { MemberState::Alive } else { MemberState::Dead };
+                            let state = if index % 2 == 0 {
+                                MemberState::Alive
+                            } else {
+                                MemberState::Dead
+                            };
                             let version = (generation, state);
                             for _ in 0..2 {
                                 let before = harness.transitions.lock().len();
@@ -236,7 +240,10 @@ fn connection_observations_converge_for_every_order_and_duplicate() {
                                         generation,
                                     }
                                 } else {
-                                    SwimIn::TransportDisconnected { peer: PEER, generation }
+                                    SwimIn::TransportDisconnected {
+                                        peer: PEER,
+                                        generation,
+                                    }
                                 };
                                 harness.send(message);
                                 if expected.is_none_or(|current| version > current) {
@@ -281,7 +288,10 @@ fn unversioned_delayed_leave_cannot_remove_a_reconnected_peer() {
         peers: Vec::new(),
         leaving: true,
     }));
-    harness.send(SwimIn::TransportDisconnected { peer: PEER, generation: 1 });
+    harness.send(SwimIn::TransportDisconnected {
+        peer: PEER,
+        generation: 1,
+    });
     assert_eq!(harness.transitions.lock().len(), 1);
     harness.wire.lock().clear();
     harness.send(SwimIn::JoinRequest(JoinRequest { from: PEER }));

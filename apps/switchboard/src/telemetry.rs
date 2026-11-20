@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ::telemetry::{
-    ChannelContent, Lifetime, NodeId, StreamDescriptor, StreamId, StreamOrigin, TelemetryEndpoint,
-    Record,
+    ChannelContent, Lifetime, NodeId, Record, StreamDescriptor, StreamId, StreamOrigin,
+    TelemetryEndpoint,
     hardware::{cpu, gpu, memory, net, spawn_blocking_sampler, storage},
 };
 use anyhow::Result;
@@ -25,6 +25,14 @@ pub struct NodeTelemetry {
     name: String,
 }
 
+pub struct TelemetryPeers {
+    pub driver: Arc<IrohDriver>,
+    pub dashboard: DashboardHandle,
+    pub membership: Membership,
+    pub operator: PublicKey,
+    pub relay: Option<RelayUrl>,
+}
+
 impl NodeTelemetry {
     pub fn new(state: &Path, node: PublicKey, name: &str) -> Result<Self> {
         // A restarted producer must not reuse positions from its previous stream.
@@ -32,15 +40,18 @@ impl NodeTelemetry {
         let generation = crate::generation::advance(state)?;
 
         Ok(Self {
-            endpoint: Arc::new(TelemetryEndpoint::with_descriptor(
-                StreamDescriptor {
-                    stream: StreamId::new(NodeId::new(node.to_string()), Lifetime(generation)),
-                    label: Some(name.to_owned()),
-                    origin: StreamOrigin::RemoteNode,
-                },
-                4096,
-                4096,
-            ).with_retention(4096, 4 * 1024 * 1024)),
+            endpoint: Arc::new(
+                TelemetryEndpoint::with_descriptor(
+                    StreamDescriptor {
+                        stream: StreamId::new(NodeId::new(node.to_string()), Lifetime(generation)),
+                        label: Some(name.to_owned()),
+                        origin: StreamOrigin::RemoteNode,
+                    },
+                    4096,
+                    4096,
+                )
+                .with_retention(4096, 4 * 1024 * 1024),
+            ),
             name: name.to_owned(),
         })
     }
@@ -56,8 +67,7 @@ impl NodeTelemetry {
         period: Duration,
         state: State,
         sample: fn(State, u64) -> (State, Sample),
-    )
-    where
+    ) where
         State: Send + 'static,
         Sample: Record + Send + 'static,
     {
@@ -65,7 +75,12 @@ impl NodeTelemetry {
         let channel = producer.register_record::<Sample>();
         let endpoint = self.endpoint.clone();
         spawn_blocking_sampler(
-            tasks.clone(), engine.clone(), period, state, sample, || {},
+            tasks.clone(),
+            engine.clone(),
+            period,
+            state,
+            sample,
+            || {},
             move |_, sample| {
                 producer.submit_record(channel, &sample);
                 endpoint.tick();
@@ -77,12 +92,16 @@ impl NodeTelemetry {
         self,
         tasks: &TaskSpawner,
         engine: &EngineHandle,
-        driver: Arc<IrohDriver>,
-        dashboard: DashboardHandle,
-        mut membership: Membership,
-        operator: PublicKey,
-        relay: Option<RelayUrl>,
+        peers: TelemetryPeers,
     ) -> tokio::sync::mpsc::Sender<()> {
+        let TelemetryPeers {
+            driver,
+            dashboard,
+            membership,
+            operator,
+            relay,
+        } = peers;
+        let mut membership = membership;
         let (wake, mut ticks) = tokio::sync::mpsc::channel(1);
         let connection_tasks = tasks.clone();
         let producer = self.endpoint.producer();
@@ -95,33 +114,45 @@ impl NodeTelemetry {
         // Independent engine-owned samplers keep blocking OS/GPU queries off
         // the membership loop. A slow probe cannot stall the other channels.
         self.spawn_sampler(
-            tasks, engine, cpu::CPU_SAMPLE_INTERVAL,
+            tasks,
+            engine,
+            cpu::CPU_SAMPLE_INTERVAL,
             cpu::CpuSampler::new([std::process::id()]),
             |mut sampler, seq| {
                 let sample = sampler.sample(seq);
                 (sampler, sample)
             },
         );
+        self.spawn_sampler(tasks, engine, gpu::GPU_SAMPLE_INTERVAL, (), |(), seq| {
+            ((), gpu::sample(seq))
+        });
         self.spawn_sampler(
-            tasks, engine, gpu::GPU_SAMPLE_INTERVAL, (),
-            |(), seq| ((), gpu::sample(seq)),
-        );
-        self.spawn_sampler(
-            tasks, engine, memory::MEMORY_SAMPLE_INTERVAL, (),
+            tasks,
+            engine,
+            memory::MEMORY_SAMPLE_INTERVAL,
+            (),
             |(), seq| ((), memory::sample(seq)),
         );
         self.spawn_sampler(
-            tasks, engine, net::HOST_NET_SAMPLE_INTERVAL, (),
+            tasks,
+            engine,
+            net::HOST_NET_SAMPLE_INTERVAL,
+            (),
             |(), seq| ((), net::sample(seq)),
         );
         self.spawn_sampler(
-            tasks, engine, storage::STORAGE_SAMPLE_INTERVAL, (),
+            tasks,
+            engine,
+            storage::STORAGE_SAMPLE_INTERVAL,
+            (),
             |(), seq| ((), storage::sample(seq)),
         );
         let mut ingress = driver.ingress_changed();
         let started = Instant::now();
         let is_operator = driver.node_id().0 == *operator.as_bytes();
-        let pull_slots = Arc::new(tokio::sync::Semaphore::new(telemetry_access::MAX_PULL_SESSIONS));
+        let pull_slots = Arc::new(tokio::sync::Semaphore::new(
+            telemetry_access::MAX_PULL_SESSIONS,
+        ));
         let collection_engine = engine.clone();
         membership.mark_changed();
         tasks.spawn(async move {

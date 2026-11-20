@@ -1,6 +1,25 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const CI_STAMP_SCHEMA: u32 = 1;
+
+/// Default gate: one generated program per fuzz language, and a short
+/// production-fleet regression. Heavy fuzzing remains available via `--heavy`.
+const SANITY_TEST_ENV: &[(&str, &str)] = &[
+    ("SWACTOR_FUZZ_CASES", "1"),
+    ("DISTRIBUTION_FUZZ_CASES", "1"),
+    ("ENGINE_FUZZ_CASES", "1"),
+    ("TELEMETRY_FUZZ_CASES", "1"),
+    ("TRANSPORT_FUZZ_CASES", "1"),
+    ("DASHBOARD_FUZZ_CASES", "1"),
+    ("IROH_DRIVER_FUZZ_CASES", "1"),
+    ("SWITCHBOARD_COMPONENT_FUZZ_CASES", "1"),
+    ("PROCESS_FUZZ_CASES", "1"),
+    ("SWITCHBOARD_FLEET_STEPS", "2"),
+    ("SWITCHBOARD_FLEET_SECONDS", "300"),
+];
 
 struct TestStep {
     label: &'static str,
@@ -94,18 +113,38 @@ COMMANDS:
   check-telemetry-isolation
                       Verify no frame types appear in control-plane modules.
   lint                Run compiler contracts, Python timeout policy, and Clippy.
-  test                Run native Rust tests/doctests, compiler contracts, embedded
+  test [--heavy]      Run native Rust tests/doctests, compiler contracts, embedded
                       Python tests, and extension actor tests using the Python .venv.
-                      Run `cargo lint` separately for strict Clippy checks."
+                      Default: one fuzz case per language, fleet campaign <= 300s.
+                      --heavy: normal fuzz counts and the full fleet deadline.
+                      Run `cargo lint` separately for strict Clippy checks.
+  ci [--allow-dirty] [--heavy]
+                      Run format check, lint, and test as one gate; write
+                      target/ci/<commit>.json. --allow-dirty records a stamp the
+                      pre-push hook will reject. --heavy records the full fuzz run.
+  ci --install-hook   Install the pre-push hook that verifies a clean, green
+                      ci stamp exists for every pushed commit.
+  ci --verify <sha>   Check the ci stamp for one commit (used by the hook)."
     );
 }
 
-fn run_step(step: &TestStep) -> bool {
+fn run_step(step: &TestStep, sanity: bool) -> bool {
+    let mut args = step.args.to_vec();
+    if sanity && step.args.first() == Some(&"nextest") {
+        args.insert(2, "--profile");
+        args.insert(3, "sanity");
+    }
     println!("\n=== {} ===", step.label);
-    println!("    cargo {}", step.args.join(" "));
+    println!("    cargo {}", args.join(" "));
     println!();
 
-    match swactor_process::command_status(cargo_command().args(step.args)) {
+    let mut command = cargo_command();
+    command.args(&args);
+    if sanity && step.args.first() == Some(&"nextest") {
+        command.envs(SANITY_TEST_ENV.iter().copied());
+        println!("    sanity budget: one fuzz case per language, fleet <= 300s");
+    }
+    match swactor_process::command_status(&mut command) {
         Ok(status) => status.success(),
         Err(error) => {
             eprintln!("Failed to execute cargo: {error}");
@@ -114,24 +153,28 @@ fn run_step(step: &TestStep) -> bool {
     }
 }
 
-pub fn run_tests() -> ExitCode {
+pub fn run_tests(heavy: bool) -> ExitCode {
+    exit_code(tests_ok(!heavy))
+}
+
+fn tests_ok(sanity: bool) -> bool {
     let start = Instant::now();
     let Some(python) = PythonTestTools::discover() else {
-        return ExitCode::from(1);
+        return false;
     };
     if !nextest_available() {
-        return ExitCode::from(1);
+        return false;
     }
     if !check_telemetry_isolation() || !check_python_timing_policy() {
-        return ExitCode::from(1);
+        return false;
     }
     for (index, step) in TEST_STEPS.iter().enumerate() {
-        if !run_step(step) {
+        if !run_step(step, sanity) {
             eprintln!(
                 "\n--- FAILED after {:.1}s ({index} passed, 1 failed) ---",
                 start.elapsed().as_secs_f64()
             );
-            return ExitCode::from(1);
+            return false;
         }
     }
     if !python.run_embedded() {
@@ -139,14 +182,14 @@ pub fn run_tests() -> ExitCode {
             "\n--- FAILED after {:.1}s (embedded Python tests failed) ---",
             start.elapsed().as_secs_f64()
         );
-        return ExitCode::from(1);
+        return false;
     }
     if !python.run() {
         eprintln!(
             "\n--- FAILED after {:.1}s (Python actor tests failed) ---",
             start.elapsed().as_secs_f64()
         );
-        return ExitCode::from(1);
+        return false;
     }
 
     println!(
@@ -154,7 +197,7 @@ pub fn run_tests() -> ExitCode {
         TEST_STEPS.len() + 2,
         start.elapsed().as_secs_f64()
     );
-    ExitCode::SUCCESS
+    true
 }
 
 fn run_compiler_contracts(root: &Path) -> Result<(), String> {
@@ -182,12 +225,16 @@ fn check_python_timing_policy() -> bool {
 }
 
 pub fn run_lint() -> ExitCode {
+    exit_code(lint_ok())
+}
+
+fn lint_ok() -> bool {
     if let Err(error) = run_compiler_contracts(&workspace_root()) {
         eprintln!("{error}");
-        return ExitCode::FAILURE;
+        return false;
     }
     if !check_python_timing_policy() {
-        return ExitCode::from(1);
+        return false;
     }
 
     let mut clippy = cargo_command();
@@ -197,15 +244,268 @@ pub fn run_lint() -> ExitCode {
         "--workspace",
         "--all-targets",
         "--all-features",
+        "--keep-going",
     ]);
     match swactor_process::command_status(&mut clippy) {
-        Ok(status) if status.success() => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::from(1),
+        Ok(status) if status.success() => true,
+        Ok(_) => false,
         Err(error) => {
             eprintln!("Failed to execute cargo clippy: {error}");
-            ExitCode::from(1)
+            false
         }
     }
+}
+
+fn exit_code(ok: bool) -> ExitCode {
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+pub fn run_ci(args: &[String]) -> ExitCode {
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    match args.as_slice() {
+        [] => run_ci_gate(false, false),
+        ["--allow-dirty"] => run_ci_gate(true, false),
+        ["--heavy"] => run_ci_gate(false, true),
+        ["--allow-dirty", "--heavy"] | ["--heavy", "--allow-dirty"] => run_ci_gate(true, true),
+        ["--install-hook"] => install_pre_push_hook(),
+        ["--verify", commit] => verify_ci_stamp(commit),
+        _ => {
+            eprintln!(
+                "usage: cargo xtask ci [--allow-dirty] [--heavy] | --install-hook | --verify <commit>"
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_ci_gate(allow_dirty: bool, heavy: bool) -> ExitCode {
+    let root = workspace_root();
+    let commit = match git_output(&root, &["rev-parse", "HEAD"]) {
+        Ok(commit) => commit,
+        Err(error) => {
+            eprintln!("cargo xtask ci: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let dirty = match git_output(&root, &["status", "--porcelain"]) {
+        Ok(status) => !status.is_empty(),
+        Err(error) => {
+            eprintln!("cargo xtask ci: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if dirty && !allow_dirty {
+        eprintln!(
+            "cargo xtask ci: working tree is dirty; commit first, or pass --allow-dirty to \
+             record a stamp the pre-push hook will reject"
+        );
+        return ExitCode::from(1);
+    }
+    if dirty {
+        eprintln!(
+            "cargo xtask ci: WARNING: dirty tree; this stamp will not pass the pre-push hook"
+        );
+    }
+
+    let started = Instant::now();
+    let started_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let mut steps = Vec::new();
+
+    let format_ok = ci_step("format", &mut steps, || {
+        swactor_process::command_status(cargo_command().args(["fmt", "--all", "--", "--check"]))
+            .is_ok_and(|status| status.success())
+    });
+    let lint_ok = format_ok && ci_step("lint", &mut steps, lint_ok);
+    let test_ok = lint_ok && ci_step("test", &mut steps, || tests_ok(!heavy));
+    let ok = format_ok && lint_ok && test_ok;
+
+    let stamp = serde_json::json!({
+        "schema": CI_STAMP_SCHEMA,
+        "commit": commit,
+        "clean": !dirty,
+        "ok": ok,
+        "started_unix": started_unix,
+        "seconds": started.elapsed().as_secs_f64(),
+        "profile": if heavy { "heavy" } else { "sanity" },
+        "steps": steps,
+    });
+    let path = ci_stamp_path(&root, &commit);
+    if let Some(parent) = path.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        eprintln!("cargo xtask ci: create {}: {error}", parent.display());
+        return ExitCode::FAILURE;
+    }
+    let rendered = match serde_json::to_string_pretty(&stamp) {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            eprintln!("cargo xtask ci: encode stamp: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = fs::write(&path, format!("{rendered}\n")) {
+        eprintln!("cargo xtask ci: write {}: {error}", path.display());
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "\n=== ci: {} after {:.1}s; stamp {} ===",
+        if ok { "PASS" } else { "FAILED" },
+        started.elapsed().as_secs_f64(),
+        path.display()
+    );
+    exit_code(ok)
+}
+
+fn ci_step(name: &str, steps: &mut Vec<serde_json::Value>, run: impl FnOnce() -> bool) -> bool {
+    println!("\n=== ci: {name} ===");
+    let start = Instant::now();
+    let ok = run();
+    let seconds = start.elapsed().as_secs_f64();
+    println!(
+        "=== ci: {name}: {} after {seconds:.1}s ===",
+        if ok { "ok" } else { "FAILED" }
+    );
+    steps.push(serde_json::json!({"name": name, "ok": ok, "seconds": seconds}));
+    ok
+}
+
+fn ci_stamp_path(root: &Path, commit: &str) -> PathBuf {
+    root.join("target")
+        .join("ci")
+        .join(format!("{commit}.json"))
+}
+
+fn verify_ci_stamp(commit: &str) -> ExitCode {
+    let root = workspace_root();
+    let path = ci_stamp_path(&root, commit);
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            eprintln!(
+                "cargo xtask ci: no stamp for {commit} at {}: {error}\n\
+                 run `cargo xtask ci` on that commit first",
+                path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let stamp: serde_json::Value = match serde_json::from_slice(&raw) {
+        Ok(stamp) => stamp,
+        Err(error) => {
+            eprintln!("cargo xtask ci: invalid stamp {}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let schema = stamp.get("schema").and_then(serde_json::Value::as_u64);
+    let stamped_commit = stamp.get("commit").and_then(serde_json::Value::as_str);
+    let clean = stamp.get("clean").and_then(serde_json::Value::as_bool) == Some(true);
+    let ok = stamp.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+
+    let mut problems = Vec::new();
+    if schema != Some(u64::from(CI_STAMP_SCHEMA)) {
+        problems.push("unknown stamp schema");
+    }
+    if stamped_commit != Some(commit) {
+        problems.push("stamp commit does not match");
+    }
+    if !clean {
+        problems.push("stamp was recorded on a dirty tree");
+    }
+    if !ok {
+        problems.push("stamp records a failed gate");
+    }
+    if problems.is_empty() {
+        println!("ci: {commit} has a clean, green stamp");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "cargo xtask ci: stamp for {commit} is not valid: {}; run `cargo xtask ci` on a clean commit",
+            problems.join(", ")
+        );
+        ExitCode::from(1)
+    }
+}
+
+fn install_pre_push_hook() -> ExitCode {
+    let root = workspace_root();
+    let source = root.join("tools/ci/pre-push");
+    let content = match fs::read(&source) {
+        Ok(content) => content,
+        Err(error) => {
+            eprintln!("cargo xtask ci: read {}: {error}", source.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let hooks = match git_output(&root, &["rev-parse", "--git-path", "hooks"]) {
+        Ok(hooks) => {
+            let hooks = PathBuf::from(hooks);
+            if hooks.is_absolute() {
+                hooks
+            } else {
+                root.join(hooks)
+            }
+        }
+        Err(error) => {
+            eprintln!("cargo xtask ci: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let target = hooks.join("pre-push");
+    if target.exists() {
+        if fs::read(&target).is_ok_and(|existing| existing == content) {
+            println!("pre-push hook already installed at {}", target.display());
+            return ExitCode::SUCCESS;
+        }
+        eprintln!(
+            "cargo xtask ci: refusing to overwrite existing hook at {}",
+            target.display()
+        );
+        return ExitCode::from(1);
+    }
+    if let Err(error) = fs::create_dir_all(&hooks) {
+        eprintln!("cargo xtask ci: create {}: {error}", hooks.display());
+        return ExitCode::FAILURE;
+    }
+    if let Err(error) = fs::write(&target, &content) {
+        eprintln!("cargo xtask ci: write {}: {error}", target.display());
+        return ExitCode::FAILURE;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = fs::set_permissions(&target, fs::Permissions::from_mode(0o755)) {
+            eprintln!(
+                "cargo xtask ci: make {} executable: {error}",
+                target.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    println!("installed pre-push hook at {}", target.display());
+    ExitCode::SUCCESS
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command.current_dir(root).args(args);
+    let output = swactor_process::command_output(&mut command)
+        .map_err(|error| format!("run git {}: {error}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn nextest_available() -> bool {

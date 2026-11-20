@@ -487,13 +487,13 @@ impl Case {
                             instruction.id
                         ));
                     }
-                    if let Target::Local(actor) = target {
-                        if !local_actors.contains(actor) {
-                            return Err(format!(
-                                "instruction {} binds unknown local actor {actor}",
-                                instruction.id
-                            ));
-                        }
+                    if let Target::Local(actor) = target
+                        && !local_actors.contains(actor)
+                    {
+                        return Err(format!(
+                            "instruction {} binds unknown local actor {actor}",
+                            instruction.id
+                        ));
                     }
                 }
                 Op::SendRemote { target, value } => {

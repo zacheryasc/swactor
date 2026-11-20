@@ -203,19 +203,21 @@ fn replay(arguments: &Arguments) -> Result<(), String> {
     override_seconds(&mut saved, arguments)?;
     generate::validate(&saved).map_err(|error| error.to_string())?;
     let inputs = inputs(arguments)?;
-    let expected = arguments.optional("builds").map(|builds| {
-        let file = std::fs::File::open(builds).map_err(|error| error.to_string())?;
-        Ok::<_, String>(supervisor::ReplayIdentity {
-            builds: serde_json::from_reader(file).map_err(|error| error.to_string())?,
-            allow_cross_build: arguments.boolean("allow-cross-build"),
+    let expected = arguments
+        .optional("builds")
+        .map(|builds| {
+            let file = std::fs::File::open(builds).map_err(|error| error.to_string())?;
+            Ok::<_, String>(supervisor::ReplayIdentity {
+                builds: serde_json::from_reader(file).map_err(|error| error.to_string())?,
+                allow_cross_build: arguments.boolean("allow-cross-build"),
+            })
         })
-    }).transpose()?;
+        .transpose()?;
     let artifacts = PathBuf::from(arguments.value("artifacts")?);
     let outcome = supervisor::run(&saved, &inputs, &artifacts, &[], expected.as_ref())
         .map_err(|error| error.to_string())?;
     report(&outcome)
 }
-
 
 fn diagnose(arguments: &Arguments) -> Result<(), String> {
     let source = PathBuf::from(arguments.value("artifacts")?);
@@ -226,7 +228,8 @@ fn diagnose(arguments: &Arguments) -> Result<(), String> {
     let expected = supervisor::ReplayIdentity {
         builds: serde_json::from_reader(
             std::fs::File::open(source.join("builds.json")).map_err(|error| error.to_string())?,
-        ).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
         allow_cross_build: arguments.boolean("allow-cross-build"),
     };
     let output = PathBuf::from(arguments.value("out")?);
