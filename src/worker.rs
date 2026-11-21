@@ -143,10 +143,18 @@ impl Worker {
     /// worker never drives itself.
     pub fn try_tick(&mut self) -> bool {
         let wid = self.id;
+        self.stats.ticks.fetch_add(1, Ordering::Relaxed);
+        self.stats.record_queue_depths(
+            self.transfer_rx.len() + self.deferred_transfers.len(),
+            self.transfer_rx.overflow_len(),
+            self.spawn_rx.len(),
+            self.admin_rx.len() + self.deferred_admin.len(),
+        );
 
         // Fast idle path: only the infrequent reconciliation census can be due.
         // Between censuses this adds no actor iteration or allocation.
         if !self.has_work() {
+            let stats_started = Instant::now();
             Self::publish_actor_stats(
                 self.id,
                 self.shared.stats_hook.get().map(Arc::as_ref),
@@ -159,6 +167,8 @@ impl Worker {
                 Instant::now(),
                 false,
             );
+            self.stats
+                .record_stats_hook(stats_started.elapsed().as_nanos() as u64);
             return false;
         }
 
@@ -246,9 +256,11 @@ impl Worker {
                 worker_requests: &worker_requests,
                 stats: &self.stats,
             };
-            processed =
-                self.pool
-                    .tick_all(&worker_ctx, &self.stats, tc.config.actor_message_budget);
+            let work = self
+                .pool
+                .tick_all(&worker_ctx, &self.stats, tc.config.actor_message_budget);
+            processed = work.processed;
+            self.stats.record_actors(work.visited, work.active);
             if processed > 0 {
                 did_work = true;
             }
@@ -300,18 +312,25 @@ impl Worker {
         // 8. Publish cheap aggregate stats. Per-actor telemetry is emitted once
         // cleanup has made the worker transition complete.
         if did_work {
+            let mailbox_depth = self.pool.total_mailbox_depth();
             self.stats
                 .num_actors
                 .store(self.pool.len(), Ordering::Relaxed);
             self.stats
                 .total_mailbox_depth
-                .store(self.pool.total_mailbox_depth(), Ordering::Relaxed);
+                .store(mailbox_depth, Ordering::Relaxed);
+            self.stats.record_mailbox_depth(mailbox_depth);
             self.stats
                 .messages_processed
                 .fetch_add(processed as u64, Ordering::Relaxed);
         }
 
         let t6 = Instant::now();
+        if did_work {
+            self.stats.busy_ticks.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stats
+            .record_tick_duration(t6.duration_since(t0).as_nanos() as u64);
 
         // Record tick timing
         let timing = TickTiming {
@@ -341,6 +360,7 @@ impl Worker {
 
         // 9. Clean up poisoned and stopping actors before publishing per-actor
         if self.pool.has_vital_dirty() {
+            let stats_started = Instant::now();
             Self::publish_actor_stats(
                 self.id,
                 shared.stats_hook.get().map(Arc::as_ref),
@@ -353,6 +373,8 @@ impl Worker {
                 t6,
                 did_work,
             );
+            self.stats
+                .record_stats_hook(stats_started.elapsed().as_nanos() as u64);
         }
 
         // state, so observers see one complete transition.
@@ -372,6 +394,7 @@ impl Worker {
                 .store(self.pool.total_mailbox_depth(), Ordering::Relaxed);
         }
 
+        let stats_started = Instant::now();
         Self::publish_actor_stats(
             self.id,
             shared.stats_hook.get().map(Arc::as_ref),
@@ -384,6 +407,8 @@ impl Worker {
             t6,
             did_work,
         );
+        self.stats
+            .record_stats_hook(stats_started.elapsed().as_nanos() as u64);
 
         self.has_backlog = did_work;
         did_work
@@ -841,6 +866,13 @@ struct ActorSlot {
     exit_value: Option<ExitValue>,
 }
 
+/// Work observed by one `tick_all` pass.
+struct TickWork {
+    processed: usize,
+    visited: usize,
+    active: usize,
+}
+
 /// Per-worker actor storage. Owns per-actor mailboxes.
 pub(crate) struct ActorPool {
     actors: AddrMap<ActorSlot>,
@@ -1003,9 +1035,20 @@ impl ActorPool {
     ///
     /// Each actor processes up to `budget` messages per tick (0 = unlimited).
     /// This prevents a single hot actor from starving others on the same worker.
-    fn tick_all(&mut self, wctx: &WorkerContext<'_>, stats: &WorkerStats, budget: usize) -> usize {
+    fn tick_all(
+        &mut self,
+        wctx: &WorkerContext<'_>,
+        stats: &WorkerStats,
+        budget: usize,
+    ) -> TickWork {
         let mut count = 0;
+        let mut visited = 0;
+        let mut active = 0;
         for (&addr, slot) in self.actors.iter_mut() {
+            visited += 1;
+            if !slot.mailbox.is_empty() {
+                active += 1;
+            }
             if should_skip_actor(slot.poisoned, slot.stopping, slot.suspended) {
                 // Discard all messages for poisoned/stopping actors (not suspended — those queue)
                 if slot.poisoned || slot.stopping {
@@ -1190,7 +1233,11 @@ impl ActorPool {
                 }
             }
         }
-        count
+        TickWork {
+            processed: count,
+            visited,
+            active,
+        }
     }
 
     pub fn len(&self) -> usize {

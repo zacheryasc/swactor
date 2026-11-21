@@ -8,6 +8,10 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use crate::backend::{Capabilities, EngineError, ExecutionBackend};
+use crate::metrics::{
+    BackendMetrics, BlockingWorkGuard, EngineMetrics, ObservedTask, ObservedTimer, TaskKind,
+    observe_blocking,
+};
 use crate::time::{EngineInstant, Interval, Timeout, Timer};
 use swactor::actor::{ActorAddress, Message};
 use swactor::runtime::{ExternalSender, Runtime, RuntimeParts};
@@ -23,6 +27,7 @@ pub struct Engine {
     /// lifetime. Core workers are moved into substrate tasks at construction.
     _runtime: Runtime,
     ownership: Arc<OwnershipCounters>,
+    metrics: Option<Arc<EngineMetrics>>,
 }
 
 impl Engine {
@@ -33,6 +38,19 @@ impl Engine {
     /// if `backend` does not advertise a capability the engine requires (at
     /// minimum, `tasks`).
     pub fn new(parts: RuntimeParts, backend: impl ExecutionBackend) -> Result<Self, EngineError> {
+        Self::new_with_metrics(parts, backend, None)
+    }
+
+    /// Construct an engine with opt-in aggregate metrics.
+    ///
+    /// Passing `None` is identical to [`Engine::new`]. Metrics add task,
+    /// blocking, timer, and core-driver aggregates; they do not change
+    /// scheduling behaviour.
+    pub fn new_with_metrics(
+        parts: RuntimeParts,
+        backend: impl ExecutionBackend,
+        metrics: Option<Arc<EngineMetrics>>,
+    ) -> Result<Self, EngineError> {
         let backend: Arc<dyn ExecutionBackend> = Arc::new(backend);
         if !backend.capabilities().tasks {
             return Err(EngineError::MissingRequiredCapability);
@@ -42,11 +60,12 @@ impl Engine {
         // Install one core-driving loop per worker. This is substrate-neutral —
         // no Tokio feature gate — so core progression does not silently
         // disappear when an alternate backend is used (ENGINE_SPEC.md).
-        crate::core_driver::install(workers, &backend);
+        crate::core_driver::install(workers, &backend, metrics.clone());
         Ok(Engine {
             backend,
             _runtime: runtime,
             ownership: Arc::new(OwnershipCounters::default()),
+            metrics,
         })
     }
 
@@ -60,6 +79,7 @@ impl Engine {
         EngineHandle {
             backend: Arc::downgrade(&self.backend),
             ownership: Arc::clone(&self.ownership),
+            metrics: self.metrics.clone(),
         }
     }
 
@@ -72,6 +92,8 @@ impl Engine {
         TaskSpawner {
             backend: Arc::downgrade(&self.backend),
             ownership: Arc::clone(&self.ownership),
+            metrics: self.metrics.clone(),
+            label: TaskKind::Other,
         }
     }
 }
@@ -85,6 +107,7 @@ impl Engine {
 pub struct EngineHandle {
     backend: Weak<dyn ExecutionBackend>,
     ownership: Arc<OwnershipCounters>,
+    metrics: Option<Arc<EngineMetrics>>,
 }
 
 /// Explicit authority to schedule engine-owned asynchronous work.
@@ -96,6 +119,8 @@ pub struct EngineHandle {
 pub struct TaskSpawner {
     backend: Weak<dyn ExecutionBackend>,
     ownership: Arc<OwnershipCounters>,
+    metrics: Option<Arc<EngineMetrics>>,
+    label: TaskKind,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,6 +184,21 @@ impl Drop for OwnershipGuard {
     }
 }
 impl TaskSpawner {
+    /// Return a clone that stamps new tasks with `label`.
+    pub fn with_label(&self, label: TaskKind) -> Self {
+        let mut clone = self.clone();
+        clone.label = label;
+        clone
+    }
+
+    /// Schedule cooperative work with an explicit task category.
+    pub fn spawn_labeled<F>(&self, kind: TaskKind, task: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.with_label(kind).spawn(task);
+    }
+
     /// Schedule cooperative work, discarding it if the engine has stopped.
     pub fn spawn<F>(&self, task: F)
     where
@@ -166,10 +206,26 @@ impl TaskSpawner {
     {
         if let Some(backend) = self.backend.upgrade() {
             let guard = self.ownership.begin(OwnershipKind::Task);
-            backend.spawn(Box::pin(async move {
-                let _guard = guard;
-                task.await;
-            }));
+            match &self.metrics {
+                Some(metrics) => {
+                    let observed = ObservedTask::new(
+                        self.label,
+                        Arc::clone(metrics),
+                        self.backend.clone(),
+                        task,
+                    );
+                    backend.spawn(Box::pin(async move {
+                        let _guard = guard;
+                        observed.await;
+                    }));
+                }
+                None => {
+                    backend.spawn(Box::pin(async move {
+                        let _guard = guard;
+                        task.await;
+                    }));
+                }
+            }
         }
     }
 }
@@ -182,9 +238,20 @@ impl TaskSpawner {
 pub struct BlockingWorkSender {
     backend: Weak<dyn ExecutionBackend>,
     ownership: Arc<OwnershipCounters>,
+    metrics: Option<Arc<EngineMetrics>>,
 }
 
 impl BlockingWorkSender {
+    /// Return a clone that does not record blocking aggregates.
+    ///
+    /// Use this for diagnostic threads that must not contaminate the workload's
+    /// blocking queue and run-time statistics.
+    pub fn without_metrics(&self) -> Self {
+        let mut clone = self.clone();
+        clone.metrics = None;
+        clone
+    }
+
     /// Submit one blocking I/O operation without occupying an actor worker.
     ///
     /// Returns the operation unchanged if the owning engine has stopped.
@@ -193,6 +260,7 @@ impl BlockingWorkSender {
             return Err(work);
         };
         let guard = self.ownership.begin(OwnershipKind::Blocking);
+        let work = observe_blocking(self.metrics.clone(), work);
         backend.spawn_blocking(Box::new(move || {
             let _guard = guard;
             work();
@@ -213,9 +281,12 @@ impl BlockingWorkSender {
             return Err(value);
         };
         let guard = self.ownership.begin(OwnershipKind::Blocking);
+        let mut work_guard = BlockingWorkGuard::new(self.metrics.clone());
         backend.spawn_blocking(Box::new(move || {
             let _guard = guard;
+            work_guard.start();
             work(value);
+            work_guard.finish_completed();
         }));
         Ok(())
     }
@@ -243,8 +314,14 @@ impl BlockingWorkSender {
             completed: false,
             ownership: Some(self.ownership.begin(OwnershipKind::Blocking)),
         };
+        let mut work_guard = BlockingWorkGuard::new(self.metrics.clone());
         backend.spawn_blocking(Box::new(move || {
+            work_guard.start();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            match &result {
+                Ok(_) => work_guard.finish_completed(),
+                Err(_) => work_guard.finish_panicked(),
+            }
             drop(completion.ownership.take());
             completion.completed = true;
             *completion.inner.0.lock() = Some(result);
@@ -281,11 +358,15 @@ impl BlockingWorkSender {
             ));
         }
         let ownership = self.ownership.begin(OwnershipKind::Blocking);
+        let mut work_guard = BlockingWorkGuard::new(self.metrics.clone());
         let join = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
                 let _ownership = ownership;
-                work()
+                work_guard.start();
+                let result = work();
+                work_guard.finish_completed();
+                result
             })?;
         Ok(OwnedIoThread { join: Some(join) })
     }
@@ -522,6 +603,7 @@ impl EngineHandle {
         BlockingWorkSender {
             backend: self.backend.clone(),
             ownership: Arc::clone(&self.ownership),
+            metrics: self.metrics.clone(),
         }
     }
 
@@ -531,9 +613,20 @@ impl EngineHandle {
     /// fires.
     pub fn timer(&self, delay: Duration) -> Timer {
         match self.backend() {
-            Some(backend) => Timer {
-                inner: backend.timer(delay),
-            },
+            Some(backend) => {
+                let inner = backend.timer(delay);
+                match &self.metrics {
+                    Some(metrics) => Timer {
+                        inner: Box::pin(ObservedTimer::new(
+                            inner,
+                            delay,
+                            Arc::clone(metrics),
+                            self.backend.clone(),
+                        )),
+                    },
+                    None => Timer { inner },
+                }
+            }
             None => Timer::closed(),
         }
     }
@@ -544,6 +637,8 @@ impl EngineHandle {
             period,
             backend: self.backend.clone(),
             current: None,
+            metrics: self.metrics.clone(),
+            deadline: None,
         }
     }
 
@@ -660,6 +755,14 @@ impl EngineHandle {
             Some(backend) => backend.now(),
             None => EngineInstant::now(),
         }
+    }
+
+    /// Read the backend's portable aggregate counters.
+    ///
+    /// Returns defaults once the owning engine has been dropped.
+    pub fn backend_metrics(&self) -> BackendMetrics {
+        self.backend()
+            .map_or_else(BackendMetrics::default, |backend| backend.metrics())
     }
 
     /// Report the backend's advertised capabilities.

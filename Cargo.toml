@@ -144,6 +144,9 @@ warnings = "deny"
 
 [workspace.lints.clippy]
 allow_attributes = "forbid"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [lints]
 workspace = true

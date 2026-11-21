@@ -31,6 +31,14 @@ impl<T> HybridChannel<T> {
         self.ring.pop().or_else(|| self.overflow.pop())
     }
 
+    pub fn len(&self) -> usize {
+        self.ring.len() + self.overflow.len()
+    }
+
+    pub fn overflow_len(&self) -> usize {
+        self.overflow.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.ring.is_empty() && self.overflow.is_empty()
     }
@@ -126,6 +134,14 @@ impl<T> Receiver<T> {
 
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn overflow_len(&self) -> usize {
+        self.queue.overflow_len()
     }
 
     pub fn new_sender(&self) -> Sender<T> {

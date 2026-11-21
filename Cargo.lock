@@ -4215,6 +4215,7 @@ dependencies = [
 name = "swactor-process"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "crossbeam-queue",
  "libc",
  "parking_lot",
@@ -5529,6 +5530,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "dashboard",
  "data-plane",
  "distribution",

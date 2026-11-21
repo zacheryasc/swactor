@@ -1291,6 +1291,7 @@ fn frame_value(frame: Frame) -> Value {
         Frame::StdinClosed => Value::StdinClosed,
         Frame::Ping => Value::Ping,
         Frame::ForgetName { name } => Value::ForgetName { name },
+        Frame::Version(version) => Value::Version(version),
     }
 }
 

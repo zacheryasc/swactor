@@ -1,4 +1,5 @@
 pub mod codec;
+pub mod engine;
 pub mod telemetry;
 pub mod workload;
 
@@ -34,6 +35,9 @@ mod tests {
         for workload in codec::workloads() {
             validate(&workload);
         }
+        for workload in engine::workloads(tasks.clone()) {
+            validate(&workload);
+        }
         for workload in telemetry::workloads(tasks, blocking_work) {
             validate(&workload);
         }
@@ -59,14 +63,20 @@ mod tests {
             .into_iter()
             .map(|workload| workload.name())
             .collect();
+        let engine_names: Vec<String> = engine::workloads(tasks.clone())
+            .into_iter()
+            .map(|workload| workload.name())
+            .collect();
         let telemetry_names: Vec<String> = telemetry::workloads(tasks, blocking_work)
             .into_iter()
             .map(|workload| workload.name())
             .collect();
         assert_eq!(codec_names.len(), 53);
+        assert_eq!(engine_names.len(), 1);
         assert_eq!(telemetry_names.len(), 42);
         assert!(codec_names.contains(&"codec/direct/fixed/encode/8b".to_owned()));
         assert!(codec_names.contains(&"codec/registry/json-nested/receive/65536b".to_owned()));
+        assert!(engine_names.contains(&"engine/task-dispatch/tasks-4096".to_owned()));
         assert!(
             telemetry_names.contains(&"telemetry/mux/submit-drain/65536b/batch-1024".to_owned())
         );
@@ -90,6 +100,7 @@ mod tests {
         );
 
         let mut names = codec_names;
+        names.extend(engine_names);
         names.extend(telemetry_names);
         let total = names.len();
         names.sort();

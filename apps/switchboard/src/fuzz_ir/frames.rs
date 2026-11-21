@@ -53,6 +53,7 @@ pub enum Value {
     ForgetName {
         name: String,
     },
+    Version(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,6 +213,12 @@ fn validate_value(value: &Value, allow_invalid: bool) -> Result<(), String> {
         }
         Value::Name(name) => check_text(name, 257, "name"),
         Value::Error(text) => check_text(text, 4097, "error"),
+        Value::Version(text) => {
+            if !allow_invalid && (text.is_empty() || text.len() > 256) {
+                return Err("invalid daemon version".into());
+            }
+            check_text(text, 256, "version")
+        }
         Value::Stdin(bytes) | Value::Stdout(bytes) | Value::Stderr(bytes) => {
             if bytes.len() > MODEL_MAX_DATA + 1 {
                 Err("data payload exceeds modelled boundary".into())
@@ -306,6 +313,12 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
             }
             (13u8, name.len())
         }
+        Value::Version(text) => {
+            if text.is_empty() || text.len() > 256 {
+                return Err(());
+            }
+            (15u8, text.len())
+        }
     };
     if len > MODEL_MAX_DATA {
         return Err(());
@@ -341,7 +354,9 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
             bytes.extend_from_slice(&rows.to_be_bytes());
             bytes.extend_from_slice(&cols.to_be_bytes());
         }
-        Value::Name(text) | Value::Error(text) => bytes.extend_from_slice(text.as_bytes()),
+        Value::Name(text) | Value::Error(text) | Value::Version(text) => {
+            bytes.extend_from_slice(text.as_bytes())
+        }
         Value::Stdin(data) | Value::Stdout(data) | Value::Stderr(data) => {
             bytes.extend_from_slice(data)
         }
@@ -497,6 +512,12 @@ pub fn decode_model(bytes: &[u8]) -> Result<(Option<Value>, usize), ()> {
                 args,
             }
         }
+        15 => {
+            if !(1..=256).contains(&declared) {
+                return Err(());
+            }
+            Value::Version(text(declared)?)
+        }
         _ => return Err(()),
     };
     Ok((Some(frame), 5 + declared))
@@ -567,6 +588,7 @@ fn from_protocol(frame: Frame) -> Value {
         Frame::StdinClosed => Value::StdinClosed,
         Frame::Ping => Value::Ping,
         Frame::ForgetName { name } => Value::ForgetName { name },
+        Frame::Version(version) => Value::Version(version),
     }
 }
 
@@ -733,6 +755,7 @@ fn to_protocol(value: &Value) -> Frame {
         Value::StdinClosed => Frame::StdinClosed,
         Value::Ping => Frame::Ping,
         Value::ForgetName { name } => Frame::ForgetName { name: name.clone() },
+        Value::Version(version) => Frame::Version(version.clone()),
     }
 }
 
@@ -1061,6 +1084,11 @@ fn reduce_value(value: &Value) -> Vec<Value> {
                 });
             }
         }
+        Value::Version(version) => {
+            if version.len() > 1 {
+                reduced.push(Value::Version(truncate_text(version, version.len() / 2)));
+            }
+        }
         Value::OpenTerminal { target, rows, cols } => {
             reduced.push(Value::OpenTerminal {
                 target: target.clone(),
@@ -1150,6 +1178,7 @@ pub fn seeds() -> Vec<Case> {
             program: "/bin/echo".into(),
             args: vec!["".into(), "$HOME; * ' \"\n".into(), "雪é".into()],
         },
+        Value::Version("6b7e71a0-dirty".into()),
     ];
     let mut cases = vec![
         Case { ops: malformed },
@@ -1392,7 +1421,7 @@ fn random_value(random: &mut Random) -> Value {
             .map(|_| (b'a' + random.below(26) as u8) as char)
             .collect::<String>()
     };
-    match random.below(16) {
+    match random.below(17) {
         0 => Value::Open {
             target: text(random, 12),
         },
@@ -1428,6 +1457,7 @@ fn random_value(random: &mut Random) -> Value {
         11 => Value::StdinClosed,
         12 => Value::Ping,
         13 | 14 => exec_value(random.below(12)),
+        15 => Value::Version(text(random, 16)),
         _ => {
             let len = 1 + random.below(12);
             Value::ForgetName {

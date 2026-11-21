@@ -89,6 +89,21 @@ mod platform {
         Ok(())
     }
 
+    // The control endpoint is the per-user rendezvous for CLI clients, which
+    // have no `--state` flag. The daemon's `--state` selects its identity and
+    // name bindings only; the socket always stays under the default directory.
+    #[cfg(not(test))]
+    fn socket_name(operator: PublicKey) -> String {
+        format!("terminal-{}.sock", &operator.to_string()[..16])
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn socket_path(operator: PublicKey) -> Result<PathBuf> {
+        Ok(crate::default_state()?
+            .join("control")
+            .join(socket_name(operator)))
+    }
+
     #[cfg(not(test))]
     fn endpoint(operator: PublicKey, create: bool) -> Result<PathBuf> {
         let state = crate::default_state()?;
@@ -107,11 +122,71 @@ mod platform {
             }
         }
         check_directory(&directory, true)?;
-        Ok(directory.join(format!("terminal-{}.sock", &operator.to_string()[..16])))
+        Ok(directory.join(socket_name(operator)))
+    }
+
+    // `connect` must survive a missing data directory: it reports that no
+    // daemon has ever run rather than blaming an unreadable directory.
+    #[cfg(not(test))]
+    fn existing_endpoint(operator: PublicKey) -> Result<PathBuf> {
+        let state = crate::default_state()?;
+        if fs::symlink_metadata(&state).is_ok() {
+            check_directory(&state, false)?;
+        }
+        let directory = state.join("control");
+        if fs::symlink_metadata(&directory).is_ok() {
+            check_directory(&directory, true)?;
+        }
+        Ok(directory.join(socket_name(operator)))
+    }
+
+    #[cfg(not(test))]
+    fn missing_daemon(operator: PublicKey, path: &Path) -> anyhow::Error {
+        let pinned = &operator.to_string()[..16];
+        let mut running = None;
+        if let Some(directory) = path.parent()
+            && let Ok(entries) = fs::read_dir(directory)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Some(operator) = name
+                    .strip_prefix("terminal-")
+                    .and_then(|rest| rest.strip_suffix(".sock"))
+                else {
+                    continue;
+                };
+                if operator == pinned {
+                    continue;
+                }
+                if entry
+                    .file_type()
+                    .map(|kind| kind.is_socket())
+                    .unwrap_or(false)
+                {
+                    running = Some(operator.to_owned());
+                    break;
+                }
+            }
+        }
+        match running {
+            Some(other) => anyhow::anyhow!(
+                "operator daemon is listening for operator {other}…, but bootstrap pins {pinned}…; \
+                 start the daemon from the identity directory that holds the pinned operator key"
+            ),
+            None => anyhow::anyhow!(
+                "no operator daemon is running; start the operator node before connecting \
+                 (control socket {})",
+                path.display()
+            ),
+        }
     }
 
     pub(crate) fn check_socket(path: &Path) -> Result<fs::Metadata> {
-        let metadata = fs::symlink_metadata(path).context("inspect local terminal socket")?;
+        let metadata = fs::symlink_metadata(path)
+            .with_context(|| format!("inspect local terminal socket {}", path.display()))?;
         ensure!(
             metadata.file_type().is_socket() && metadata.uid() == user_id(),
             "refusing non-socket or foreign-owned local endpoint {}",
@@ -218,12 +293,25 @@ mod platform {
 
     #[cfg(not(test))]
     pub async fn connect(operator: PublicKey) -> Result<LocalStream> {
-        let path = endpoint(operator, false)
-            .context("locate operator daemon; start the operator node before connecting")?;
-        check_socket(&path)?;
-        let stream = UnixStream::connect(&path)
-            .await
-            .context("connect to operator daemon; start the operator node before connecting")?;
+        let path = existing_endpoint(operator)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                check_socket(&path)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(missing_daemon(operator, &path));
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect local terminal socket {}", path.display()));
+            }
+        }
+        let stream = UnixStream::connect(&path).await.with_context(|| {
+            format!(
+                "connect to operator daemon at {}; restart the operator node",
+                path.display()
+            )
+        })?;
         check_peer(&stream)?;
         Ok(stream)
     }
@@ -608,6 +696,8 @@ mod platform {
     }
 }
 
+#[cfg(all(not(test), unix))]
+pub(crate) use platform::socket_path;
 #[cfg(not(test))]
 pub use platform::{Listener, LocalStream, bind, connect};
 #[cfg(all(test, unix))]

@@ -27,7 +27,7 @@ pub fn spawn_blocking_sampler<State, Sample, Started, Observed>(
     Started: FnOnce() + Send + 'static,
     Observed: FnMut(u64, Sample) + Send + 'static,
 {
-    tasks.spawn(async move {
+    tasks.spawn_labeled(swactor_engine::TaskKind::Telemetry, async move {
         started();
         let blocking_work = engine.blocking_work_sender();
         let mut interval = engine.interval(period);

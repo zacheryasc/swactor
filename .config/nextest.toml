@@ -19,7 +19,10 @@ filter = 'package(switchboard) & test(=production_fleet_and_seeded_chaos)'
 slow-timeout = { period = "960s", terminate-after = 1 }
 
 [profile.sanity]
-inherits = "default"
+# Keep the bounded execution policy explicit: `inherits` requires nextest
+# 0.9.115, and older versions silently ignore it (dropping the thread bound).
+test-threads = 4
+slow-timeout = { period = "180s", terminate-after = 1 }
 
 [[profile.sanity.overrides]]
 filter = 'package(switchboard) & test(=production_fleet_and_seeded_chaos)'

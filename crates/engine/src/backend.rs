@@ -9,6 +9,7 @@
 use std::pin::Pin;
 use std::time::Duration;
 
+use crate::metrics::BackendMetrics;
 use crate::time::EngineInstant;
 
 /// A boxed, sendable future returned by the engine substrate.
@@ -42,6 +43,14 @@ pub trait ExecutionBackend: Send + Sync + 'static {
     /// runs one tick, so this only bounds idle wakeup latency.
     fn core_idle_poll(&self) -> Duration {
         Duration::ZERO
+    }
+
+    /// Read portable aggregate backend counters.
+    ///
+    /// Backends without native metrics return defaults. This is observation
+    /// only and must not change scheduling behaviour.
+    fn metrics(&self) -> BackendMetrics {
+        BackendMetrics::default()
     }
 }
 

@@ -753,6 +753,7 @@ impl NativeExecutor {
         let backend = TokioBackend::new(TokioConfig {
             worker_threads: usize::from(case.worker_threads),
             core_idle_poll: Duration::from_micros(500),
+            ..TokioConfig::default()
         })
         .expect("tokio backend");
         let engine = Engine::new(parts, backend).expect("native engine");

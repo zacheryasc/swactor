@@ -314,10 +314,7 @@ pub(crate) struct TraceOptions {
     pub info: Option<String>,
 }
 
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "probe launching is exercised through the binary")
-)]
+#[cfg(not(test))]
 pub(crate) struct ProbeConfig {
     pub trace_path: std::path::PathBuf,
 }
@@ -327,6 +324,7 @@ const CLIENT_BUILD: &str = build_info::VERSION;
 #[cfg(test)]
 const CLIENT_BUILD: &str = "switchboard-test-build";
 
+#[cfg(not(test))]
 pub(crate) fn client_build() -> &'static str {
     CLIENT_BUILD
 }
@@ -373,6 +371,8 @@ pub(crate) async fn probe(target: String, config: ProbeConfig) -> Result<()> {
     let _trace = trace::guard(Some(config.trace_path.clone()), false, false, Some(&info));
     let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
     let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
+    handshake(&mut stream).await?;
+    trace::record("meta", "handshake", 0, "control");
     write_frame(
         &mut stream,
         &Frame::Exec {
@@ -452,6 +452,37 @@ pub(crate) async fn probe(target: String, config: ProbeConfig) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to speak to a daemon built from different sources.
+///
+/// Frames carry no version, so before the handshake a stale daemon and new
+/// client would meet as protocol errors. `Describe` is understood by every
+/// released daemon; pre-handshake builds answer with an error frame, which
+/// this maps to an explicit restart instruction.
+pub(crate) async fn handshake<S>(stream: &mut S) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_frame(stream, &Frame::Describe).await?;
+    let response = read_frame(stream).await?;
+    match response {
+        Some(Frame::Version(daemon)) => {
+            if daemon != CLIENT_BUILD {
+                bail!(
+                    "operator daemon is build {daemon}, this client is build {CLIENT_BUILD}; \
+                     restart the daemon from the installed binary"
+                );
+            }
+            Ok(())
+        }
+        Some(Frame::Error(error)) => bail!(
+            "operator daemon predates the build handshake ({error}); \
+             restart the daemon from the installed binary"
+        ),
+        Some(_) => bail!("operator daemon sent an unexpected build handshake response"),
+        None => bail!("operator daemon disconnected during the build handshake"),
+    }
+}
+
 #[cfg(not(test))]
 pub async fn run(
     target: String,
@@ -477,6 +508,8 @@ pub async fn run(
     );
     let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
     let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
+    handshake(&mut stream).await?;
+    trace::record("meta", "handshake", 0, "control");
     let mut terminal = if interactive {
         Some(Terminal::open(blocking)?)
     } else {
@@ -545,6 +578,7 @@ pub async fn run(
 pub async fn forget_name(name: String) -> Result<()> {
     let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
     let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
+    handshake(&mut stream).await?;
     write_frame(&mut stream, &Frame::ForgetName { name }).await?;
     match read_frame(&mut stream).await? {
         Some(Frame::Ready) => Ok(()),
@@ -720,6 +754,57 @@ mod tests {
             let mut empty = Vec::new();
             reader.read_to_end(&mut empty).await.unwrap();
             assert!(empty.is_empty());
+        });
+    }
+
+    #[test]
+    fn build_handshake_accepts_matching_daemons_and_rejects_stale_ones() {
+        engine_test!({
+            let (mut client, mut daemon) = tokio::io::duplex(256);
+            let server = async {
+                assert_eq!(
+                    read_frame(&mut daemon).await.unwrap(),
+                    Some(Frame::Describe)
+                );
+                write_frame(&mut daemon, &Frame::Version(CLIENT_BUILD.to_owned()))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(handshake(&mut client), server);
+            result.unwrap();
+
+            let (mut client, mut daemon) = tokio::io::duplex(256);
+            let server = async {
+                assert_eq!(
+                    read_frame(&mut daemon).await.unwrap(),
+                    Some(Frame::Describe)
+                );
+                write_frame(&mut daemon, &Frame::Version("01".repeat(32)))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(handshake(&mut client), server);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(CLIENT_BUILD), "{error}");
+            assert!(error.contains("restart the daemon"), "{error}");
+
+            let (mut client, mut daemon) = tokio::io::duplex(256);
+            let server = async {
+                assert_eq!(
+                    read_frame(&mut daemon).await.unwrap(),
+                    Some(Frame::Describe)
+                );
+                write_frame(
+                    &mut daemon,
+                    &Frame::Error("expected a shell or exec open request".to_owned()),
+                )
+                .await
+                .unwrap();
+            };
+            let (result, ()) = tokio::join!(handshake(&mut client), server);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("predates the build handshake"), "{error}");
+            assert!(error.contains("restart the daemon"), "{error}");
         });
     }
 

@@ -1565,3 +1565,100 @@ fn task_capability_discards_pending_work_on_engine_shutdown() {
     });
     assert_eq!(Arc::strong_count(&captured), 1);
 }
+
+#[test]
+fn timeout_resolves_inner_output_and_enforces_virtual_deadline() {
+    let (parts, _runtime) = default_runtime_parts();
+    let backend = SteppingBackend::new();
+    let engine = Engine::new(parts, backend.clone()).unwrap();
+    let handle = engine.handle();
+    let tasks = engine.task_spawner();
+
+    let (inner_tx, inner_rx) = std::sync::mpsc::channel();
+    let inner_handle = handle.clone();
+    tasks.spawn(async move {
+        let outcome = inner_handle
+            .timeout(Duration::from_secs(1), async { 7_u8 })
+            .await;
+        inner_tx.send(outcome).unwrap();
+    });
+
+    let (elapsed_tx, elapsed_rx) = std::sync::mpsc::channel();
+    let elapsed_handle = handle.clone();
+    tasks.spawn(async move {
+        let outcome = elapsed_handle
+            .timeout(Duration::from_secs(1), std::future::pending::<()>())
+            .await;
+        elapsed_tx.send(outcome.is_err()).unwrap();
+    });
+
+    backend.step();
+    assert_eq!(inner_rx.try_recv().unwrap().unwrap(), 7);
+    assert!(elapsed_rx.try_recv().is_err());
+
+    backend.advance_time(Duration::from_nanos(999_999_999));
+    backend.step();
+    assert!(
+        elapsed_rx.try_recv().is_err(),
+        "timeout fired before its deadline"
+    );
+
+    backend.advance_time(Duration::from_nanos(1));
+    backend.step();
+    assert!(elapsed_rx.try_recv().unwrap());
+}
+
+#[test]
+fn recurring_actor_timer_delivers_until_cancelled() {
+    let (parts, runtime) = default_runtime_parts();
+    let received = Arc::new(AtomicUsize::new(0));
+    let actor = runtime
+        .spawn(RecordingProbe {
+            received: Arc::clone(&received),
+        })
+        .expect("spawn recording actor");
+    let sender = runtime.create_sender();
+    let backend = SteppingBackend::new();
+    let engine = Engine::new(parts, backend.clone()).unwrap();
+    let handle = engine.handle();
+
+    let timer = handle.send_every(Duration::from_secs(1), sender, actor, Probe);
+    for _ in 0..4 {
+        backend.step();
+    }
+    assert_eq!(
+        received.load(SeqCst),
+        0,
+        "recurring timer delivered before its first period"
+    );
+
+    for expected in 1..=3 {
+        backend.advance_time(Duration::from_secs(1));
+        for _ in 0..4 {
+            backend.step();
+        }
+        assert_eq!(received.load(SeqCst), expected);
+    }
+
+    timer.cancel();
+    assert!(timer.is_cancelled());
+    backend.advance_time(Duration::from_secs(5));
+    for _ in 0..4 {
+        backend.step();
+    }
+    assert_eq!(
+        received.load(SeqCst),
+        3,
+        "cancelled recurring timer delivered again"
+    );
+    assert_eq!(handle.ownership_snapshot().actor_timers, 0);
+}
+
+#[test]
+fn actor_completion_deadline_then_late_completion_is_observed_once() {
+    let completion = ActorCompletion::<u32>::new();
+    assert_eq!(completion.wait_deadline(Duration::ZERO), None);
+    assert_eq!(completion.complete(9), Ok(()));
+    assert_eq!(completion.complete(10), Err(10));
+    assert_eq!(completion.wait_deadline(Duration::from_secs(1)), Some(9));
+}

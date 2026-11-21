@@ -1,8 +1,9 @@
 //! Engine time types: a monotonic clock instant, a delay timer, and a recurring
 //! interval.
 
+use std::ops::Add;
 use std::pin::Pin;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ pub(crate) use std::time::Instant;
 pub(crate) use web_time::Instant;
 
 use crate::backend::{BoxTimer, ExecutionBackend};
+use crate::metrics::{EngineMetrics, elapsed_ns};
 
 /// A monotonic engine time instant.
 ///
@@ -45,6 +47,16 @@ impl EngineInstant {
     /// the same path (ENGINE_SPEC.md).
     pub fn to_instant(self) -> Instant {
         self.instant
+    }
+}
+
+impl Add<Duration> for EngineInstant {
+    type Output = Self;
+
+    fn add(self, duration: Duration) -> Self {
+        Self {
+            instant: self.instant + duration,
+        }
     }
 }
 
@@ -136,6 +148,8 @@ pub struct Interval {
     pub(crate) period: Duration,
     pub(crate) backend: Weak<dyn ExecutionBackend>,
     pub(crate) current: Option<BoxTimer>,
+    pub(crate) metrics: Option<Arc<EngineMetrics>>,
+    pub(crate) deadline: Option<EngineInstant>,
 }
 
 impl Future for Interval {
@@ -149,6 +163,10 @@ impl Future for Interval {
         if this.current.is_none() {
             if let Some(backend) = this.backend.upgrade() {
                 this.current = Some(backend.timer(this.period));
+                if let Some(metrics) = &this.metrics {
+                    this.deadline = Some(backend.now() + this.period);
+                    metrics.timer_armed();
+                }
             } else {
                 return Poll::Pending;
             }
@@ -163,12 +181,45 @@ impl Future for Interval {
             .poll(cx)
             .is_ready();
         if ready {
+            if let Some(metrics) = &this.metrics {
+                let now = this
+                    .backend
+                    .upgrade()
+                    .map_or_else(EngineInstant::now, |backend| backend.now());
+                let late_ns = this
+                    .deadline
+                    .map_or(0, |deadline| elapsed_ns(deadline, now));
+                metrics.timer_fired(late_ns);
+            }
+            this.deadline = None;
             // Re-arm for the next period; if the engine dropped between ticks,
             // drop the spent timer so the next poll returns Pending.
-            this.current = this.backend.upgrade().map(|b| b.timer(this.period));
+            match this.backend.upgrade() {
+                Some(backend) => {
+                    this.current = Some(backend.timer(this.period));
+                    if let Some(metrics) = &this.metrics {
+                        this.deadline = Some(backend.now() + this.period);
+                        metrics.timer_armed();
+                    }
+                }
+                None => this.current = None,
+            }
             Poll::Ready(())
         } else {
             Poll::Pending
+        }
+    }
+}
+
+impl Drop for Interval {
+    fn drop(&mut self) {
+        // A deadline is present only while an arm is live (armed and not yet
+        // fired). Dropping one terminates that arm as cancelled; each re-arm is
+        // counted separately, so at quiescence armed == fired + cancelled.
+        if self.deadline.is_some()
+            && let Some(metrics) = &self.metrics
+        {
+            metrics.timer_cancelled();
         }
     }
 }

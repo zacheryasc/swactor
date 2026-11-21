@@ -32,6 +32,7 @@ pub enum Frame {
     ForgetName {
         name: String,
     },
+    Version(String),
 }
 
 pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<Frame>> {
@@ -132,6 +133,10 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<
                 program,
                 args,
             }
+        }
+        15 => {
+            ensure!((1..=256).contains(&len), "invalid daemon version");
+            Frame::Version(read_text(reader, len).await?)
         }
         other => bail!("unknown shell frame {other}"),
     };
@@ -247,6 +252,13 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) 
             );
             (13, name.len())
         }
+        Frame::Version(version) => {
+            ensure!(
+                !version.is_empty() && version.len() <= 256,
+                "invalid daemon version"
+            );
+            (15, version.len())
+        }
     };
     ensure!(len <= MAX_DATA, "shell frame exceeds {MAX_DATA} bytes");
     let length = (len as u32).to_be_bytes();
@@ -278,7 +290,9 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) 
             writer.write_all(&size.rows.to_be_bytes()).await?;
             writer.write_all(&size.cols.to_be_bytes()).await?;
         }
-        Frame::Name(text) | Frame::Error(text) => writer.write_all(text.as_bytes()).await?,
+        Frame::Name(text) | Frame::Error(text) | Frame::Version(text) => {
+            writer.write_all(text.as_bytes()).await?
+        }
         Frame::Stdin(data) | Frame::Stdout(data) | Frame::Stderr(data) => {
             writer.write_all(data).await?
         }
@@ -327,6 +341,7 @@ mod tests {
                     program: "printf".to_owned(),
                     args: vec!["%s".to_owned(), String::new(), "'$HOME; é".to_owned()],
                 },
+                Frame::Version("6b7e71a0-dirty".to_owned()),
             ];
             let send = async {
                 for frame in &frames {
@@ -370,6 +385,8 @@ mod tests {
                 vec![11, 0, 0, 0, 5, 0, 0, 0, 80, b'x'],
                 vec![12, 0, 0, 0, 3],
                 vec![12, 0, 0, 0, 4, 0, 24, 0, 0],
+                vec![15, 0, 0, 0, 0],
+                vec![15, 0, 0, 1, 0],
             ];
             for len in 1..5 {
                 cases.push(vec![0; len]);
@@ -394,6 +411,17 @@ mod tests {
                 )
                 .await
                 .is_err()
+            );
+            assert!(output.is_empty());
+            assert!(
+                write_frame(&mut output, &Frame::Version(String::new()))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                write_frame(&mut output, &Frame::Version("x".repeat(257)))
+                    .await
+                    .is_err()
             );
             assert!(output.is_empty());
         });
@@ -456,7 +484,7 @@ mod fuzz_tests {
 
         #[test]
         fn unknown_frame_tags_are_never_interpreted_as_commands(
-            tag in 15u8..=255,
+            tag in 16u8..=255,
             payload in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
             engine_test!({

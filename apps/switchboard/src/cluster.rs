@@ -20,8 +20,10 @@ use tokio::sync::watch;
 
 pub type Membership = watch::Receiver<HashMap<NodeId, MemberState>>;
 
-pub fn runtime_parts() -> (RuntimeParts, Arc<CodecRegistry>, Arc<TransportRouter>) {
-    let parts = RuntimeParts::new(RuntimeConfig::default());
+pub fn runtime_parts_with(
+    config: RuntimeConfig,
+) -> (RuntimeParts, Arc<CodecRegistry>, Arc<TransportRouter>) {
+    let parts = RuntimeParts::new(config);
     let codec = Arc::new(actor_codec_registry());
     let router = Arc::new(TransportRouter::new());
     parts

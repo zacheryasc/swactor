@@ -1,6 +1,7 @@
 //! Black-box contract tests for reusable MO01 object-record framing.
 
 use data_plane::object_record as object;
+use proptest::prelude::*;
 
 fn token_spec() -> object::ObjectSpec {
     object::ObjectSpec {
@@ -126,4 +127,69 @@ fn complete_records_split_by_total_len_and_partial_eof_faults() {
         object::read_object_record(&joined[..object::HEADER_LEN - 1], token_spec(), true),
         Err(object::ObjectFailureReason::EofBeforeFullPayload)
     );
+}
+
+#[test]
+fn zero_extent_records_complete_and_truncation_is_eof_sensitive() {
+    let empty = object::ObjectRecordBuilder::new(token_spec())
+        .sequence(4)
+        .extent(0)
+        .payload(Vec::new())
+        .encode();
+    assert_eq!(empty.len(), object::HEADER_LEN);
+    let parsed = object::read_object_record(&empty, token_spec(), true).expect("empty record");
+    let object::ObjectRecordRead::Complete(record) = parsed else {
+        panic!("zero-extent record must be complete");
+    };
+    assert_eq!(record.extent, 0);
+    assert_eq!(record.total_len, object::HEADER_LEN);
+    assert_eq!(record.payload(&empty), Some(&[][..]));
+
+    assert_eq!(
+        object::read_object_record(&empty[..object::HEADER_LEN - 1], token_spec(), true),
+        Err(object::ObjectFailureReason::EofBeforeFullPayload)
+    );
+    assert_eq!(
+        object::read_object_record(&[], token_spec(), true),
+        Ok(object::ObjectRecordRead::Incomplete),
+        "an empty stream boundary is not a truncated record"
+    );
+
+    let short_payload = object::ObjectRecordBuilder::new(token_spec())
+        .extent(8)
+        .payload(vec![0; 4])
+        .encode();
+    assert_eq!(
+        object::read_object_record(&short_payload, token_spec(), false),
+        Ok(object::ObjectRecordRead::Incomplete)
+    );
+    assert_eq!(
+        object::read_object_record(&short_payload, token_spec(), true),
+        Err(object::ObjectFailureReason::EofBeforeFullPayload)
+    );
+}
+
+proptest! {
+    #[test]
+    fn arbitrary_bytes_never_panic_and_complete_records_are_valid(
+        bytes in prop::collection::vec(any::<u8>(), 0..512),
+        eof in any::<bool>(),
+    ) {
+        let spec = token_spec();
+        match object::read_object_record(&bytes, spec, eof) {
+            Ok(object::ObjectRecordRead::Complete(record)) => {
+                prop_assert!(record.total_len <= bytes.len());
+                prop_assert!(record.extent <= spec.max_extent);
+                prop_assert_eq!(record.extent % spec.alignment, 0);
+                prop_assert_eq!(
+                    record.payload(&bytes).map(|payload| payload.len()),
+                    Some(record.extent as usize)
+                );
+            }
+            Ok(object::ObjectRecordRead::Incomplete) => {
+                prop_assert!(!eof || bytes.is_empty());
+            }
+            Err(_) => {}
+        }
+    }
 }

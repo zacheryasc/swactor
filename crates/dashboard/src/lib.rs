@@ -334,7 +334,9 @@ impl DashboardHandle {
     }
     /// Schedule the dashboard HTTP server through an explicitly supplied task capability.
     pub fn spawn(&self, tasks: &swactor_engine::TaskSpawner) {
-        tasks.spawn(self.http_server());
+        tasks
+            .with_label(swactor_engine::TaskKind::Dashboard)
+            .spawn(self.http_server());
     }
 
     /// Schedule the dashboard HTTP server through an explicitly supplied task capability.
@@ -343,7 +345,9 @@ impl DashboardHandle {
         tasks: &swactor_engine::TaskSpawner,
         plugins: Vec<DashboardPlugin>,
     ) {
-        tasks.spawn(self.http_server_with_plugins(plugins));
+        tasks
+            .with_label(swactor_engine::TaskKind::Dashboard)
+            .spawn(self.http_server_with_plugins(plugins));
     }
 }
 
