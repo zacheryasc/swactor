@@ -301,11 +301,6 @@ class TimeAllocationTests(unittest.TestCase):
         self.assertEqual(parts["total"], 1200)
         self.assertEqual(parts["paused"], 400)
         self.assertEqual(parts["moving"], 600)
-        donut = TR.time_donut(trace, 20)
-        self.assertIn("donut", donut)
-        self.assertIn("conic-gradient", donut)
-        self.assertIn("moving", donut)
-        self.assertIn("paused", donut)
 
     def test_expected_lines_report_ok_and_mismatch(self) -> None:
         trace = make_trace(stdout_bytes=8192, stdin_bytes=8192)
@@ -392,23 +387,12 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(two["completion_p50"], 4000)
         self.assertAlmostEqual(two["flow_rate"], 2.0 / 3.0)
 
-    def test_sweep_html_and_text_include_the_matrix(self) -> None:
+    def test_largest_run_is_selected_by_default(self) -> None:
         traces = [
             self.sweep_trace(1, 1, 1000, 500),
-            self.sweep_trace(1, 2, 2000, 1500),
             self.sweep_trace(2, 1, 4000, 1000),
         ]
-        sweeps = TR.collect_sweeps(traces, 20)
-        html = TR.sweep_section(sweeps[0], 0)
-        self.assertIn("<h2>Transfer sweep</h2>", html)
-        self.assertIn("sweepChart0", html)
-        self.assertIn("1 MiB", html)
-        self.assertIn("1.50 s", html)
-        self.assertIn("1.00 s – 2.00 s", html)
-        text = TR.render_sweeps(sweeps)
-        self.assertIn("sweep g", text)
-        self.assertIn("1 MiB", text)
-        self.assertIn("2 MiB", text)
+        self.assertIs(TR.default_trace(traces), traces[1])
 
     def test_knob_sweep_groups_values_and_medians_cpu(self) -> None:
         traces = []
@@ -434,22 +418,383 @@ class SweepTests(unittest.TestCase):
         self.assertIn("threads={1, 2}", text)
         self.assertIn("Member daemon cost", text)
 
-    def test_full_html_has_all_views_and_defaults_to_largest_run(self) -> None:
-        traces = [
-            self.sweep_trace(1, 1, 1000, 500),
-            self.sweep_trace(2, 1, 4000, 1000),
+def histogram_fixture(counts: dict[int, int], sum_ns: int = 0) -> dict:
+    buckets = [counts.get(index, 0) for index in range(64)]
+    return {"buckets": buckets, "count": sum(buckets), "sum_ns": sum_ns}
+
+
+class HistogramTests(unittest.TestCase):
+    def test_percentile_ranks_respect_bucket_edges_and_open_tail(self) -> None:
+        histogram = histogram_fixture({0: 5, 1: 20, 3: 25, 4: 25, 5: 20, 63: 5})
+        bounds = TR.histogram_percentiles(histogram)
+        self.assertEqual(bounds, {
+            "p5": {"low_ns": 0, "high_ns": 1},
+            "p25": {"low_ns": 2, "high_ns": 2},
+            "p50": {"low_ns": 5, "high_ns": 8},
+            "p75": {"low_ns": 9, "high_ns": 16},
+            "p95": {"low_ns": 17, "high_ns": 32},
+            "p99": {"low_ns": (1 << 62) + 1, "high_ns": None},
+        })
+
+    def test_empty_and_single_sample_distributions_are_honest(self) -> None:
+        empty = TR.histogram_percentiles(histogram_fixture({}))
+        self.assertEqual(set(empty), {"p5", "p25", "p50", "p75", "p95", "p99"})
+        self.assertTrue(all(value is None for value in empty.values()))
+        single = TR.histogram_percentiles(histogram_fixture({3: 1}, 7))
+        self.assertTrue(all(value == {"low_ns": 5, "high_ns": 8}
+                            for value in single.values()))
+
+    def test_histograms_subtract_snapshots_before_pooling_event_counts(self) -> None:
+        first = TR.histogram_delta(
+            histogram_fixture({0: 10, 3: 20}, 150),
+            histogram_fixture({0: 11, 3: 20}, 151),
+        )
+        second = TR.histogram_delta(
+            histogram_fixture({3: 100}, 700),
+            histogram_fixture({3: 109}, 763),
+        )
+        self.assertEqual(first, histogram_fixture({0: 1}, 1))
+        self.assertEqual(second, histogram_fixture({3: 9}, 63))
+        pooled = TR.pool_histograms([first, second])
+        self.assertEqual(pooled, histogram_fixture({0: 1, 3: 9}, 64))
+        # Nine slow samples outweigh one fast repeat; percentiles are not averaged.
+        self.assertEqual(TR.histogram_percentiles(pooled)["p50"],
+                         {"low_ns": 5, "high_ns": 8})
+        self.assertIsNone(TR.pool_histograms([]))
+
+    def test_large_cumulative_counts_do_not_round_percentile_rank_down(self) -> None:
+        histogram = histogram_fixture({0: 1 << 53, 1: (1 << 53) + 1})
+        self.assertEqual(TR.histogram_percentiles(histogram)["p50"],
+                         {"low_ns": 2, "high_ns": 2})
+
+    def test_pooling_rejects_incompatible_bucket_shapes_and_count_totals(self) -> None:
+        valid = histogram_fixture({3: 1}, 8)
+        for invalid in (
+            {**valid, "buckets": [1]},
+            {**valid, "count": 2},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                TR.pool_histograms([valid, invalid])
+
+    def test_invalid_histogram_counts_or_cumulative_resets_are_rejected(self) -> None:
+        invalid = [
+            {**histogram_fixture({3: 1}, 8), "count": 2},
+            {**histogram_fixture({3: 1}, 8), "buckets": [1]},
+            histogram_fixture({3: -1}, 0),
         ]
-        html = TR.build_html(traces, pause_ms=20, skip=0, expected=None, baseline=None, bucket_s=0.25)
-        for marker in [
-            'id="sweepChart0"',
-            'id="cumulative"',
-            'id="gapEcdf"',
-            'id="probeTimeline"',
-            'id="flowBody"',
-            "Individual runs (2)",
-            '"default_selected":"s2-1"',
-        ]:
-            self.assertIn(marker, html)
+        for after in invalid:
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                TR.histogram_delta(histogram_fixture({}), after)
+        for before, after in (
+            (histogram_fixture({3: 1}, 8), histogram_fixture({})),
+            (histogram_fixture({3: 1}, 8), histogram_fixture({4: 1}, 16)),
+            (histogram_fixture({3: 1}, 8), histogram_fixture({3: 1}, 7)),
+        ):
+            with self.subTest(before=before, after=after), self.assertRaises(ValueError):
+                TR.histogram_delta(before, after)
+
+
+        engine = {"tasks": [{"kind": "shell-session", "spawned": 3 + index,
+            engine["tasks"][0]["run_ns"] = histogram["sum_ns"]
+def synthetic_work_trace(mib: int, repeat: int, level: str = "detailed") -> TR.Trace:
+    """Explicitly synthetic report fixture, also usable for isolated browser checks."""
+    duration_ms = 4000 + mib * 100 + repeat * 200
+    trace = make_trace(
+        name=f"synthetic-{mib}MiB-r{repeat}", role="workload", source="zero",
+        info={"target": "synthetic-fixture", "mode": "workload",
+              "label": f"SYNTHETIC {mib} MiB repeat {repeat}"},
+        bench={"group": "SYNTHETIC fixture", "mib": mib, "size_bytes": mib * MIB,
+               "repeat": repeat, "repeats": 2, "order": repeat},
+        stdout_bytes=mib * MIB, expected_out=mib * MIB,
+        handshake_ms=20, open_ms=25, ready_ms=40, first_recv_ms=100,
+        last_recv_ms=100 + duration_ms, last_written_ms=110 + duration_ms,
+        exit_ms=120 + duration_ms, end_ms=120 + duration_ms, exit_status=0,
+        chunks=[TR.Chunk(100, mib * MIB // 2, "stdout", t_written_ms=110),
+                TR.Chunk(100 + duration_ms, mib * MIB // 2, "stdout",
+                         t_written_ms=110 + duration_ms)],
+        frames=2, chunk_sizes=[mib * MIB // 2] * 2, write_total_ms=20,
+        footer={"attempted_events": 8, "written_events": 8, "dropped_events": 0,
+                "queue_high_water": 2, "queue_capacity": 65536},
+    )
+    for role, factor in (("client", 1), ("operator", 2)):
+        step = mib * repeat * factor
+        metrics = metrics_fixture(role, level, int((duration_ms + factor * 100) * 1e6))
+        for index, snapshot in enumerate((metrics["before"], metrics["after"])):
+            units = 1000 + index * step
+            task = {"kind": "shell-session", "spawned": units, "completed": units,
+                    "active": 0, "peak_active": 4}
+            blocking = {"submitted": units, "completed": units}
+            timer = {"armed": units, "fired": units, "cancelled": 0}
+            worker = {"worker_id": 0, "messages_processed": units * 3}
+            if level == "detailed":
+                task.update(
+                    run_ns=units * 1_000_000,
+                    run_histogram=histogram_fixture({20: units}, units * 1_000_000),
+                    wait_histogram=histogram_fixture({10: units, 14: units},
+                                                     units * 17_000),
+                    pending_histogram=histogram_fixture({22: units}, units * 4_000_000),
+                )
+                blocking.update(
+                    run_ns=units * 500_000,
+                    run_histogram=histogram_fixture({19: units}, units * 500_000),
+                    queue_histogram=histogram_fixture({12: units}, units * 4000),
+                )
+                timer["lateness_histogram"] = histogram_fixture({13: units}, units * 8000)
+                worker.update(tick_ns_sum=units * 250_000,
+                              tick=histogram_fixture({18: units}, units * 250_000))
+            snapshot["engine"] = {} if level == "off" else {
+                "tasks": [task], "blocking": blocking, "timer": timer,
+                "core": [{"worker": 0, "busy_polls": units * 5, "idle_polls": units * 2}],
+            }
+            snapshot["runtime"] = {} if level == "off" else {"workers": [worker]}
+            snapshot["process"].update(
+                cpu_user_ns=1_000_000_000 + index * step * 10_000_000,
+                rss_bytes=16 * MIB + index * step * 1024,
+            )
+        trace.metrics[role] = metrics
+    return trace
+
+
+class WorkAggregationTests(unittest.TestCase):
+    def test_repeat_normalization_precedes_median_and_range(self) -> None:
+        self.assertEqual(TR.aggregate_values([10, 40, 90]),
+                         {"median": 40, "min": 10, "max": 90, "n": 3})
+        self.assertEqual(TR.aggregate_values([10, 40, 90], [1, 10, 3]),
+                         {"median": 10, "min": 4, "max": 30, "n": 3})
+        self.assertEqual(TR.aggregate_values([0, None, 10], [2, 4, 0]),
+                         {"median": 0, "min": 0, "max": 0, "n": 1})
+        self.assertEqual(TR.aggregate_values([None]),
+                         {"median": None, "min": None, "max": None, "n": 0})
+
+    def test_useful_byte_denominator_does_not_double_count_echoes(self) -> None:
+        for direction, expected in (("up", 2 * MIB), ("down", 3 * MIB), ("both", 3 * MIB)):
+            with self.subTest(direction=direction):
+                trace = make_trace(direction=direction, stdin_bytes=2 * MIB,
+                                   stdout_bytes=2 * MIB, stderr_bytes=MIB)
+                self.assertEqual(TR.useful_bytes(trace), expected)
+        trace = make_trace(direction="both", stdin_bytes=4 * MIB, stdout_bytes=2 * MIB)
+        self.assertEqual(TR.useful_bytes(trace), 4 * MIB)
+
+    def test_work_uses_interval_deltas_and_keeps_process_and_timing_families_separate(self) -> None:
+        trace = synthetic_work_trace(16, 1)
+        for role, scale in (("client", 16), ("operator", 32)):
+            with self.subTest(role=role):
+                work = TR.work_metrics(trace, role)
+                self.assertEqual(work["activity"]["Tasks / shell-session / created"], scale)
+                self.assertEqual(work["activity"]["Runtime / messages processed"], scale * 3)
+                self.assertEqual(work["activity"]["Runtime / busy polls"], scale * 5)
+                self.assertEqual(work["activity"]["Runtime / idle polls"], scale * 2)
+                self.assertEqual(work["activity"]["Blocking / submitted"], scale)
+                self.assertEqual(work["activity"]["Timers / armed"], scale)
+                self.assertEqual(work["execution"], {
+                    "shell-session": scale, "Blocking run": scale / 2,
+                    "Runtime tick": scale / 4,
+                })
+                self.assertEqual(work["delays"]["Task first-poll / shell-session"]["count"],
+                                 scale * 2)
+                self.assertEqual(work["delays"]["Blocking queue"]["count"], scale)
+                self.assertEqual(work["delays"]["Timer lateness"]["count"], scale)
+                self.assertEqual(work["pending"]["shell-session"]["count"], scale)
+
+    def test_compatible_pooling_keeps_workloads_sizes_and_process_roles_separate(self) -> None:
+        base = [synthetic_work_trace(16, 1), synthetic_work_trace(16, 2),
+                synthetic_work_trace(32, 1)]
+        unlike = []
+        for field, value in (("direction", "up"), ("source", "file"),
+                             ("target", "another-target"), ("mode", "exec"),
+                             ("role", "session"), ("group", "another-sweep")):
+            trace = synthetic_work_trace(16, 1)
+            trace.name = field
+            if field in {"target", "mode"}:
+                trace.info[field] = value
+            elif field == "group":
+                trace.bench[field] = value
+            else:
+                setattr(trace, field, value)
+            unlike.append(trace)
+        groups = TR.work_groups(base + unlike)
+        self.assertEqual(len(groups), 7)
+        compatible = next(group for group in groups if len(group) == 3)
+        self.assertEqual({trace.name for trace in compatible}, {trace.name for trace in base})
+        sizes = TR.work_sizes(compatible)
+        self.assertEqual([(mib, len(runs)) for mib, runs in sizes], [(16, 2), (32, 1)])
+        counts = {}
+        for mib, runs in sizes:
+            for role in ("client", "operator"):
+                histograms = [TR.work_metrics(run, role)["delays"][
+                    "Task first-poll / shell-session"] for run in runs]
+                pooled = TR.pool_histograms(histograms)
+                counts[mib, role] = pooled["count"]
+                self.assertEqual(pooled["buckets"][10], pooled["count"] // 2)
+                self.assertEqual(pooled["buckets"][14], pooled["count"] // 2)
+        self.assertEqual(counts, {
+            (16, "client"): 96, (16, "operator"): 192,
+            (32, "client"): 64, (32, "operator"): 128,
+        })
+
+    def test_activity_omits_only_known_all_zero_rows(self) -> None:
+        measured = [TR.work_metrics(synthetic_work_trace(16, repeat, "basic"), "client")
+                    for repeat in (1, 2)]
+        self.assertNotIn("Timers / cancelled", TR.activity_keys(measured))
+        self.assertIn("Timers / armed", TR.activity_keys(measured))
+        unavailable = TR.work_metrics(synthetic_work_trace(16, 1, "off"), "client")
+        self.assertIn("Timers / cancelled", TR.activity_keys([measured[0], unavailable]))
+        self.assertEqual(TR.activity_keys([unavailable]), [])
+        missing = TR.work_metrics(make_trace(), "client")
+        self.assertEqual(missing["level"], "unavailable")
+        self.assertEqual(TR.activity_keys([missing]), [])
+
+    def test_runtime_timing_capability_does_not_zero_fill_or_hide_other_costs(self) -> None:
+        trace = synthetic_work_trace(16, 1)
+        for snapshot in ("before", "after"):
+            trace.metrics["client"][snapshot]["runtime"]["timing_available"] = False
+        work = TR.work_metrics(trace, "client")
+        self.assertNotIn("Runtime tick", work["execution"])
+        self.assertEqual(work["execution"]["shell-session"], 16)
+        self.assertEqual(work["activity"]["Runtime / messages processed"], 48)
+
+    def test_zero_process_cost_is_measured_but_empty_byte_normalization_is_absent(self) -> None:
+        trace = synthetic_work_trace(16, 1)
+        metrics = trace.metrics["client"]
+        metrics["after"]["process"] = metrics["before"]["process"].copy()
+        summary = TR.resource_summary(trace, "client")
+        for key in ("cpu_ms", "cpu_percent", "cpu_ms_per_mib", "rss_delta"):
+            self.assertEqual(summary[key], 0)
+        trace.stdout_bytes = 0
+        self.assertIsNone(TR.resource_summary(trace, "client")["cpu_ms_per_mib"])
+
+    def test_lossy_repeat_keeps_exact_bytes_and_loss_outside_valid_timing_medians(self) -> None:
+        complete = synthetic_work_trace(16, 1)
+        damaged = synthetic_work_trace(16, 2)
+        damaged.lossy = True
+        damaged.footer.update(attempted_events=12, dropped_events=4)
+        rows = TR.collect_sweeps([complete, damaged], 20)[0]["rows"]
+        self.assertEqual(rows[0]["runs"], 2)
+        self.assertEqual(rows[0]["completion_p50"], complete.payload_ms)
+        self.assertEqual(rows[0]["completion_min"], complete.payload_ms)
+        self.assertEqual(rows[0]["completion_max"], complete.payload_ms)
+        self.assertEqual(rows[0]["wall_rate"], complete.rate_mib_s)
+        runs = TR.work_groups([complete, damaged])[0]
+        self.assertEqual([TR.loss_summary(run)["dropped"] for run in runs], [0, 4])
+        self.assertAlmostEqual(TR.loss_summary(damaged)["percent"], 100 / 3)
+        self.assertEqual(TR.useful_bytes(damaged), 16 * MIB)
+        # Independently captured process counters remain usable despite event loss.
+        self.assertEqual(TR.resource_summary(damaged, "client")["cpu_ms"], 320)
+
+    def test_delay_rows_pool_events_and_select_each_repeat_without_crossing_roles(self) -> None:
+        traces = [synthetic_work_trace(16, repeat) for repeat in (1, 2)]
+        sizes = TR.work_sizes(traces)
+        work = {(id(trace), role): TR.work_metrics(trace, role)
+                for trace in traces for role in ("client", "operator")}
+        key = "Task first-poll / shell-session"
+        for repeat, expected in (("pooled", {"client": 96, "operator": 192}),
+                                 ("1", {"client": 32, "operator": 64}),
+                                 ("2", {"client": 64, "operator": 128})):
+            with self.subTest(repeat=repeat):
+                rows = TR.delay_rows(sizes, work, key, repeat=repeat)
+                self.assertEqual(len(rows), 2)
+                self.assertEqual({row["role"]: row["histogram"]["count"] for row in rows},
+                                 expected)
+                for row in rows:
+                    histogram = row["histogram"]
+                    self.assertEqual(sum(histogram["buckets"]), histogram["count"])
+                    self.assertEqual(TR.histogram_percentiles(histogram)["p50"],
+                                     {"low_ns": 513, "high_ns": 1024})
+
+    def test_delay_rows_keep_empty_detailed_samples_distinct_from_missing_timing(self) -> None:
+        detailed = synthetic_work_trace(16, 1)
+        basic = synthetic_work_trace(16, 2, "basic")
+        for snapshot in ("before", "after"):
+            detailed.metrics["client"][snapshot]["engine"]["tasks"][0][
+                "wait_histogram"] = histogram_fixture({})
+        traces = [detailed, basic]
+        sizes = TR.work_sizes(traces)
+        work = {(id(trace), role): TR.work_metrics(trace, role)
+                for trace in traces for role in ("client", "operator")}
+        key = "Task first-poll / shell-session"
+        selected = {}
+        for repeat in ("pooled", "1", "2"):
+            rows = TR.delay_rows(sizes, work, key, repeat=repeat)
+            selected[repeat] = next(row for row in rows if row["role"] == "client")
+        self.assertEqual(selected["pooled"]["histogram"]["count"], 0)
+        self.assertEqual(selected["1"]["histogram"]["count"], 0)
+        self.assertIsNone(selected["2"]["histogram"])
+        self.assertNotEqual(selected["1"]["status"], selected["2"]["status"])
+
+
+        self.assertEqual(trace.footer["dropped_events"], 0)
+        self.assertEqual(trace.footer["attempted_events"], trace.footer["written_events"])
+        for role, interval_ms, percent in (("client", 1000, 200), ("operator", 2000, 100)):
+            with self.subTest(role=role):
+                cost = TR.resource_summary(trace, role)
+                self.assertEqual(cost["interval_ms"], interval_ms)
+                self.assertEqual(cost["cpu_ms"], 2000)
+                self.assertEqual(cost["cpu_percent"], percent)
+                self.assertEqual(cost["cpu_ms_per_mib"], 2000 / (8192 / MIB))
+                self.assertEqual((cost["rss_before"], cost["rss_after"], cost["rss_delta"]),
+                                 (4096, 3072, -1024))
+        for level in ("off", "basic"):
+            work = TR.work_metrics(trace, "client")
+            self.assertEqual(work["level"], level)
+            self.assertEqual(work["execution"], {})
+            self.assertEqual(work["delays"], {})
+            self.assertEqual(work["pending"], {})
+            if level == "off":
+                self.assertEqual(work["activity"], {})
+            else:
+                self.assertEqual(work["activity"]["Tasks / shell-session / created"], 1)
+
+
+        cost = TR.resource_summary(trace, "client")
+        for key in ("cpu_ms", "cpu_ms_per_mib", "cpu_percent",
+                    "rss_before", "rss_after", "rss_delta"):
+            self.assertIsNone(cost[key])
+        self.assertIsNone(TR.resource_summary(make_trace(), "client"))
+            for snapshot in (data["before"], data["after"]):
+                snapshot["engine"]["tasks"][0]["wait_histogram"] = histogram_fixture({})
+
+        work = TR.work_metrics(trace, "client")
+        self.assertEqual(work["level"], "detailed")
+        self.assertEqual(work["execution"]["shell-session"], 0)
+        self.assertEqual(work["activity"]["Tasks / shell-session / created"], 0)
+        histogram = work["delays"]["Task first-poll / shell-session"]
+        self.assertEqual(histogram["count"], 0)
+        self.assertTrue(all(bound is None
+                            for bound in TR.histogram_percentiles(histogram).values()))
+        basic = TR.work_metrics(TR.load_trace(self.bundle("basic")), "client")
+        self.assertNotIn("Task first-poll / shell-session", basic["delays"])
+    def test_phase_timeline_keeps_local_writes_on_an_overlapping_lane(self) -> None:
+        trace = TR.load_trace(self.bundle())
+        segments = TR.phase_segments(trace)
+        session = [(part["start_ms"], part["end_ms"])
+                   for part in segments if part["lane"] == "session"]
+        writes = [(part["start_ms"], part["end_ms"])
+                  for part in segments if part["lane"] == "writes"]
+        self.assertEqual(session, [(0, 1), (1, 2), (2, 3), (3, 10), (10, 20), (25, 30)])
+        self.assertEqual(writes, [(10, 15), (20, 25)])
+        self.assertEqual(sum(end - start for start, end in writes), 10)
+        self.assertLess(writes[0][0], session[4][1])
+        self.assertGreater(writes[0][1], session[4][0])
+
+    def test_loss_summary_keeps_attempted_denominator_and_safe_write_samples(self) -> None:
+        trace = TR.load_trace(self.write_events(version_two(dropped=2)))
+        loss = TR.loss_summary(trace)
+        self.assertEqual(loss["attempted"], 10)
+        self.assertEqual(loss["dropped"], 2)
+        self.assertEqual(loss["percent"], 20)
+        self.assertEqual((loss["high_water"], loss["capacity"]), (8, 65536))
+        self.assertEqual(TR.phase_segments(trace), [
+            part for part in TR.phase_segments(trace) if part["lane"] == "writes"
+        ])
+        self.assertEqual([(part["start_ms"], part["end_ms"])
+                          for part in TR.phase_segments(trace)], [(10, 15), (20, 25)])
+        self.assertEqual(TR.useful_bytes(trace), 8192)
+        trace.footer.update(attempted_events=0, written_events=0, dropped_events=0)
+        self.assertIsNone(TR.loss_summary(trace)["percent"])
+        self.assertIsNone(TR.loss_summary(make_trace()))
+
+        traces = [
+        ]
 
 
 if __name__ == "__main__":

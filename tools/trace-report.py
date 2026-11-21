@@ -259,6 +259,10 @@ def default_trace(traces: list[Trace]) -> Trace:
 def trace_label(trace: Trace) -> str:
     target, mode = trace_identity(trace)
     label = trace.info.get("label")
+    if trace.bench:
+        size = float(trace.bench.get("size_bytes") or useful_bytes(trace)) / MIB
+        repeat = trace.bench.get("repeat", "?")
+        return f"{size:g} MiB · repeat {repeat} · {label or trace.name} · {target} {mode}"
     if label:
         return f"{label} · {target} {mode}"
     rest = trace.name[len("trace-"):] if trace.name.startswith("trace-") else trace.name
@@ -640,9 +644,554 @@ def resource_cells(resources: dict, value: int | None) -> list[str]:
     return [cpu, runq, rss]
 
 
+        data["path"] = str(path)
+def useful_bytes(trace: Trace) -> int:
+    """Dominant-direction bytes for bidirectional work: count an echo once."""
+    output = trace.stdout_bytes + trace.stderr_bytes
+    return (trace.stdin_bytes if trace.direction == "up" else
+            max(trace.stdin_bytes, output) if trace.direction == "both" else output)
+
+
+def resource_summary(trace: Trace, role: str) -> dict | None:
+    data = trace.metrics.get(role)
+    if data is None:
+        return None
+    before, after = data["before"], data["after"]
+    elapsed = after["capture_start_ns"] - before["capture_start_ns"]
+    first, last = before["process"], after["process"]
+    capabilities = data["capabilities"]
+    cpu = (sum(last[key] - first[key] for key in ("cpu_user_ns", "cpu_system_ns"))
+           if capabilities["process_cpu"] else None)
+    a = first["rss_bytes"] if capabilities["rss"] else None
+    b = last["rss_bytes"] if capabilities["rss"] else None
+    mib = useful_bytes(trace) / MIB
+    return {
+        "interval_ms": elapsed / 1e6,
+        "cpu_ms": cpu / 1e6 if cpu is not None else None,
+        "cpu_ms_per_mib": cpu / 1e6 / mib if cpu is not None and mib else None,
+        "cpu_percent": 100 * cpu / elapsed if cpu is not None else None,
+        "rss_before": a, "rss_after": b,
+        "rss_delta": b - a if a is not None and b is not None else None,
+    }
+
+
+def histogram_delta(before: dict, after: dict) -> dict:
+    result = {}
+    for snapshot in (before, after):
+        buckets = snapshot["buckets"]
+        if len(buckets) != 64:
+            raise ValueError("histogram requires 64 compatible buckets")
+        if sum(nonnegative(value, "bucket") for value in buckets) != nonnegative(snapshot["count"], "count"):
+            raise ValueError("histogram count disagrees with buckets")
+    for key in ("count", "sum_ns"):
+        result[key] = nonnegative(after[key], key) - nonnegative(before[key], key)
+    result["buckets"] = [b - a for a, b in zip(before["buckets"], after["buckets"])]
+    if min(result["count"], result["sum_ns"], *result["buckets"]) < 0:
+        raise ValueError("histogram counter decreased")
+    return result
+
+
+def pool_histograms(histograms: list[dict]) -> dict | None:
+    if not histograms:
+        return None
+    pooled = {"buckets": [0] * 64, "count": 0, "sum_ns": 0}
+    empty = {"buckets": [0] * 64, "count": 0, "sum_ns": 0}
+    for histogram in histograms:
+        histogram_delta(empty, histogram)
+        pooled["buckets"] = [a + b for a, b in zip(pooled["buckets"], histogram["buckets"])]
+        pooled["count"] += histogram["count"]
+        pooled["sum_ns"] += histogram["sum_ns"]
+    return pooled
+
+
+def histogram_percentiles(histogram: dict) -> dict:
+    result = {}
+    for percentile_value in (5, 25, 50, 75, 95, 99):
+        bound = None
+        if histogram["count"]:
+            rank = max(1, (histogram["count"] * percentile_value + 99) // 100)
+            cumulative = 0
+            for index, count in enumerate(histogram["buckets"]):
+                cumulative += count
+                if cumulative >= rank:
+                    bound = {"low_ns": 0 if index == 0 else (1 << (index - 1)) + 1,
+                             "high_ns": None if index == 63 else 1 << index}
+                    break
+        result[f"p{percentile_value}"] = bound
+    return result
+
+
+def aggregate_values(values: list, denominators: list | None = None) -> dict:
+    if denominators is not None:
+        values = [value / denominator if value is not None and denominator else None
+                  for value, denominator in zip(values, denominators)]
+    usable = [value for value in values if value is not None and math.isfinite(value)]
+    return {"median": median(usable), "min": min(usable) if usable else None,
+            "max": max(usable) if usable else None, "n": len(usable)}
+
+
+def loss_summary(trace: Trace) -> dict | None:
+    if trace.footer is None:
+        return None
+    footer = trace.footer
+    attempted = footer["attempted_events"]
+    return {"attempted": attempted, "dropped": footer["dropped_events"],
+            "percent": 100 * footer["dropped_events"] / attempted if attempted else None,
+            "high_water": footer["queue_high_water"], "capacity": footer["queue_capacity"]}
+
+
+def work_metrics(trace: Trace, role: str) -> dict:
+    data = trace.metrics.get(role)
+    result = {"level": data["metrics"]["effective"] if data else "unavailable",
+              "activity": {}, "execution": {}, "delays": {}, "pending": {}, "diagnostics": {}}
+    if data is None or result["level"] == "off":
+        return result
+    before, after = data["before"], data["after"]
+    detailed = (result["level"] == "detailed" and
+                all(snapshot["engine"].get("timing_available", True) for snapshot in (before, after)))
+
+    def change(a, b, key):
+        return b[key] - a[key] if key in a and key in b else None
+
+    def counter(a, b, key, label, family="activity"):
+        value = change(a, b, key)
+        if value is not None:
+            result[family][label] = value
+
+    def timing(a, b, key, label, family="delays"):
+        if detailed and key in a and key in b:
+            result[family][label] = histogram_delta(a[key], b[key])
+
+    engines = before["engine"], after["engine"]
+    first_tasks = {row["kind"]: row for row in engines[0].get("tasks", [])}
+    for task in engines[1].get("tasks", []):
+        kind = task["kind"]
+        first = first_tasks.get(kind, {})
+        for key, label in (("spawned", "created"), ("completed", "completed")):
+            counter(first, task, key, f"Tasks / {kind} / {label}")
+        for key in ("cancelled", "polls"):
+            counter(first, task, key, f"Tasks / {kind} / {key}", "diagnostics")
+        if detailed:
+            value = change(first, task, "run_ns")
+            if value is not None:
+                result["execution"][kind] = value / 1e6
+        timing(first, task, "wait_histogram", f"Task first-poll / {kind}")
+        timing(first, task, "pending_histogram", kind, "pending")
+    for section, family, keys in (("blocking", "Blocking", ("submitted", "completed")),
+                                  ("timer", "Timers", ("armed", "fired", "cancelled"))):
+        a, b = engines[0].get(section, {}), engines[1].get(section, {})
+        for key in keys:
+            counter(a, b, key, f"{family} / {key}")
+    a, b = engines[0].get("blocking", {}), engines[1].get("blocking", {})
+    timing(a, b, "queue_histogram", "Blocking queue")
+    value = change(a, b, "run_ns")
+    if detailed and value is not None:
+        result["execution"]["Blocking run"] = value / 1e6
+    timing(engines[0].get("timer", {}), engines[1].get("timer", {}),
+           "lateness_histogram", "Timer lateness")
+
+    def summed(section_a, section_b, key):
+        if not section_a or len(section_a) != len(section_b):
+            return None
+        changes = [change(a, b, key) for a, b in zip(section_a, section_b)]
+        return sum(changes) if all(value is not None for value in changes) else None
+
+    for key, label in (("busy_polls", "busy polls"), ("idle_polls", "idle polls")):
+        value = summed(engines[0].get("core", []), engines[1].get("core", []), key)
+        if value is not None:
+            result["activity"][f"Runtime / {label}"] = value
+    workers_a, workers_b = before["runtime"].get("workers", []), after["runtime"].get("workers", [])
+    value = summed(workers_a, workers_b, "messages_processed")
+    if value is not None:
+        result["activity"]["Runtime / messages processed"] = value
+    value = summed(workers_a, workers_b, "tick_ns_sum")
+    if (result["level"] == "detailed" and before["runtime"].get("timing_available", True)
+            and after["runtime"].get("timing_available", True) and value is not None):
+        result["execution"]["Runtime tick"] = value / 1e6
+    for key in ("local_sends", "inbox_sends", "ticks", "busy_ticks", "panics", "stops"):
+        value = summed(workers_a, workers_b, key)
+        if value is not None:
+            result["diagnostics"][f"Runtime / {key.replace('_', ' ')}"] = value
+    return result
+
+
+def phase_segments(trace: Trace) -> list[dict]:
+    segments = []
+
+    def add(label, start, end, lane="session"):
+        if start is not None and end is not None and end >= start:
+            segments.append({"label": label, "start_ms": start, "end_ms": end, "lane": lane})
+
+    if not trace.lossy:
+        add("Connect + handshake", 0, trace.handshake_ms)
+        add("Request", trace.handshake_ms, trace.open_ms)
+        add("Readiness", trace.open_ms, trace.ready_ms)
+        add("First send" if trace.direction == "up" else "First byte",
+            0 if trace.direction == "up" else trace.ready_ms, trace.first_recv_ms)
+        add("Send window" if trace.direction == "up" else "Payload",
+            trace.first_recv_ms, trace.last_recv_ms)
+        tail = trace.last_written_ms if trace.last_written_ms is not None else trace.last_recv_ms
+        add("Exit", tail, trace.exit_ms)
+    for chunk in trace.chunks:
+        add("Local write", chunk.t_ms, chunk.t_written_ms, "writes")
+    return segments
+
+
+DENOMINATOR_NOTE = ("Per MiB uses measured useful bytes: download stdout + stderr; upload stdin; "
+                    "bidirectional max(stdin, stdout + stderr), counting an echo once, not both directions.")
+RESOURCE_NOTE = ("100% CPU = one occupied core; utilization may exceed 100%. Each process uses its own "
+                 "snapshot interval, including setup, not just payload. RSS is before → after (change), "
+                 "not peak or allocations. Process CPU includes diagnostic OS threads; engine aggregates "
+                 "exclude diagnostic workers. Operator cost includes unrelated concurrent activity and "
+                 "probe traffic; probe child resources are not captured. Averages can hide a saturated "
+                 "thread and do not establish saturation or causality.")
+
+
+    for role in ("client", "operator"):
+        resource = resource_summary(trace, role)
+        if resource is not None:
+            rss = ("unavailable" if resource["rss_before"] is None else
+                   f'{human_bytes(resource["rss_before"])} → {human_bytes(resource["rss_after"])} '
+                   f'({resource["rss_delta"] / MIB:+.2f} MiB)')
+            lines.append(f'{role}: CPU {fmt_value(resource["cpu_ms"])} ms · '
+                         f'{fmt_value(resource["cpu_ms_per_mib"])} ms/MiB · '
+                         f'{fmt_value(resource["cpu_percent"])}% · RSS {rss}')
+    return lines or ["Process resources unavailable (no referenced sidecars)."]
+def resource_table(traces: list[Trace]) -> str:
+    rows = []
+    for trace in traces:
+        for role in ("client", "operator"):
+            resource = resource_summary(trace, role)
+            if resource is None:
+                continue
+            rss = ("unavailable" if resource["rss_before"] is None else
+                   f'{human_bytes(resource["rss_before"])} → {human_bytes(resource["rss_after"])} '
+                   f'({resource["rss_delta"] / MIB:+.2f} MiB)')
+            rows.append(f'<tr><td>{html.escape(trace_label(trace))}</td><td>{role}</td>'
+                        f'<td>{fmt_value(resource["interval_ms"])}</td>'
+                        f'<td>{fmt_value(resource["cpu_ms"])}</td>'
+                        f'<td>{fmt_value(resource["cpu_ms_per_mib"])}</td>'
+                        f'<td>{fmt_value(resource["cpu_percent"])}</td><td>{html.escape(rss)}</td></tr>')
+    return ('<h2>Process resource cost</h2><p class="small">' + html.escape(DENOMINATOR_NOTE) +
+            '</p><div class="panel scroll"><table><thead><tr><th>Run / repeat</th><th>Process</th>'
+            '<th>Interval ms</th><th>CPU ms</th><th>CPU ms/MiB</th><th>CPU %</th>'
+            '<th>RSS endpoints (change)</th></tr></thead><tbody>' + "".join(rows) +
+            '</tbody></table>' + ('' if rows else '<p>Process resources unavailable.</p>') +
+            '</div><p class="small">' + html.escape(RESOURCE_NOTE) + '</p>')
+
+
+def metadata_html(traces: list[Trace]) -> str:
+    rows, loss_rows, diagnostics = [], [], []
+    for trace in traces:
+        label = html.escape(trace_label(trace))
+        for role in ("client", "operator"):
+            data = trace.metrics.get(role)
+            if data is None:
+                rows.append(f"<tr><td>{label}</td><td>{role}</td><td>Unavailable</td><td>No sidecar</td></tr>")
+                continue
+            levels, capabilities = data["metrics"], data["capabilities"]
+            available = ", ".join(key.replace("_", " ") for key in ("process_cpu", "rss", "backend")
+                                  if capabilities[key]) or "none"
+            unavailable = ", ".join(key.replace("_", " ") for key in ("process_cpu", "rss", "runqueue", "backend")
+                                    if not capabilities[key]) or "none"
+            rows.append(f"<tr><td>{label}</td><td>{role}</td>"
+                        f"<td>{html.escape(levels['effective'])} ({html.escape(levels['request_origin'])}); "
+                        f"previous {html.escape(levels['previous'])}</td>"
+                        f"<td>Available: {available}; unavailable: {unavailable}</td></tr>")
+            if capabilities["limitations"]:
+                diagnostics.append(f"<p>{label} / {role}: " +
+                                   html.escape("; ".join(capabilities["limitations"])) + "</p>")
+        loss = loss_summary(trace)
+        if loss is None:
+            loss_rows.append(f"<tr><td>{label}</td><td colspan='3'>Legacy integrity unknown</td></tr>")
+        else:
+            loss_rows.append(f"<tr class='{'bad' if loss['dropped'] else ''}'><td>{label}</td>"
+                             f"<td>{loss['dropped']:,} / {loss['attempted']:,}</td>"
+                             f"<td>{fmt_value(loss['percent'])}%</td>"
+                             f"<td>{'Incomplete timeline' if trace.lossy else 'Complete timeline'}</td></tr>")
+            diagnostics.append(f"<p>{label}: event queue high-water {loss['high_water']} / {loss['capacity']}.</p>")
+    return (
+        '<h2>Trace event loss — each run</h2>' +
+        ('<p class="bad">Missing events prevent pause, throughput-shape and residual conclusions for damaged runs. '
+         'Observed-event charts are incomplete; only safe matched samples remain. Exact footer bytes and '
+         'independent process snapshots remain valid.</p>' if any(trace.lossy for trace in traces) else '') +
+        '<div class="panel scroll"><table><thead><tr><th>Run / repeat</th><th>Dropped / attempted</th>'
+        '<th>Dropped %</th><th>Timing integrity</th></tr></thead><tbody>' + "".join(loss_rows) +
+        '</tbody></table></div><p class="small">Loss percentage uses attempted events, not written events. '
+        'Zero loss does not mean zero tracing perturbation: clocks, queues and writer CPU have cost.</p>'
+        '<details><summary>Recording metadata and capabilities</summary><div class="panel scroll"><table>'
+        '<thead><tr><th>Run / repeat</th><th>Process</th><th>Recording</th><th>Capabilities</th></tr></thead>'
+        '<tbody>' + "".join(rows) + '</tbody></table></div><p>Basic has counters without timing distributions; '
+        'Off has no engine/runtime interval metrics. No Detailed samples differs from Detailed unavailable.</p>'
+        '</details><details><summary>Capture and queue diagnostics</summary>' + "".join(diagnostics) + '</details>')
+
+
+def phase_timeline(trace: Trace, maximum: float | None = None) -> str:
+    segments = phase_segments(trace)
+    maximum = max([maximum or trace.end_ms, 1, *(row["end_ms"] for row in segments)])
+    left, usable = 165, 775
+    body = []
+    labels = ["Connect + handshake", "Request", "Readiness", "First send" if trace.direction == "up" else "First byte",
+              "Send window" if trace.direction == "up" else "Payload", "Exit", "Local write"]
+    for index, label in enumerate(labels):
+        body.append(f'<text x="0" y="{39 + index * 24}">{label}</text>')
+    for index in range(6):
+        x = left + usable * index / 5
+        body.append(f'<line x1="{x}" x2="{x}" y1="20" y2="196" class="gridline"/>'
+                    f'<text x="{x}" y="216" text-anchor="end">{maximum * index / 5000:.2f}</text>')
+    for row in segments:
+        index = labels.index(row["label"])
+        y = 27 + index * 24
+        x = left + usable * row["start_ms"] / maximum
+        span = usable * (row["end_ms"] - row["start_ms"]) / maximum
+        title = (f'{row["label"]}: {row["start_ms"]:.3f}–{row["end_ms"]:.3f} ms; '
+                 f'{row["end_ms"] - row["start_ms"]:.3f} ms' +
+                 (' (observed matched sample)' if trace.lossy else ''))
+        body.append(f'<rect x="{x:.3f}" y="{y}" width="{max(span, .8):.3f}" height="16" '
+                    f'fill="{PALETTE[index]}"><title>{html.escape(title)}</title></rect>')
+        if row["lane"] != "writes":
+            body.append(f'<text x="{left}" y="{y + 12}" class="duration">'
+                        f'{row["end_ms"] - row["start_ms"]:.2f} ms</text>')
+    return (f'<div class="panel"><p>{html.escape(trace_label(trace))}</p>'
+            '<svg class="timeline" viewBox="0 0 960 240" role="img" aria-label="Chronological phase timeline">'
+            + "".join(body) + '<text x="520" y="237">Seconds since client trace start</text></svg>' +
+            ('<p class="bad">Incomplete timeline: only matched local writes shown.</p>' if trace.lossy else '') +
+            f'<p class="small">Local writes overlap payload; never add their sum as a sequential phase. '
+            f'Probe pre-roll {fmt_ms(trace.pre_sleep_ms)} / post-roll {fmt_ms(trace.post_sleep_ms)} '
+            'remain in their original phases, outside the payload window. Missing phases are not zero.</p></div>')
+
+
+def work_groups(traces: list[Trace]) -> list[list[Trace]]:
+    groups = {}
+    for trace in traces:
+        key = (*trace_identity(trace), trace.role, trace.direction, trace.source,
+               str((trace.bench or {}).get("group", "")))
+        groups.setdefault(key, []).append(trace)
+    return list(groups.values())
+
+
+def work_sizes(traces: list[Trace]) -> list[tuple[float, list[Trace]]]:
+    sizes = {}
+    for trace in traces:
+        size = float((trace.bench or {}).get("size_bytes") or useful_bytes(trace)) / MIB
+        sizes.setdefault(size, []).append(trace)
+    return sorted(sizes.items())
+
+
+def activity_keys(works: list[dict], family: str = "activity") -> list[str]:
+    return sorted(key for key in {key for work in works for key in work[family]}
+                  if not all(work[family].get(key) == 0 for work in works))
+
+
+def availability(work: dict, family: str) -> str:
+    level = work["level"]
+    if level == "off":
+        return "Unavailable (Off)"
+    if level == "unavailable":
+        return "Unavailable (no sidecar)"
+    if level == "basic" and family not in {"activity", "diagnostics"}:
+        return "Unavailable (Basic counters only)"
+    return "Unavailable instrumentation"
+
+
+def activity_table(sizes: list, work: dict, normalized: bool, family: str = "activity") -> str:
+    panels = []
+    for role in ("client", "operator"):
+        keys = activity_keys([work[id(run), role] for _, runs in sizes for run in runs], family)
+        rows = []
+        for key in keys:
+            cells = []
+            for _, runs in sizes:
+                values = [work[id(run), role][family].get(key) for run in runs]
+                denominators = [useful_bytes(run) / MIB for run in runs] if normalized else None
+                aggregate = aggregate_values(values, denominators)
+                repeats = []
+                for index, run in enumerate(runs):
+                    value = values[index]
+                    if normalized:
+                        value = value / denominators[index] if value is not None and denominators[index] else None
+                    display = fmt_value(value) if value is not None else availability(work[id(run), role], family)
+                    repeats.append(f'<li>{html.escape(trace_label(run))}: {html.escape(display)}</li>')
+                cells.append(f'<td><details><summary>{fmt_value(aggregate["median"])} '
+                             f'<small>({aggregate["n"]}/{len(runs)})</small></summary><ul>' +
+                             "".join(repeats) + '</ul></details></td>')
+            rows.append(f'<tr><td>{html.escape(key)}</td>' + "".join(cells) + '</tr>')
+        headers = "".join(f'<th>{size:g} MiB</th>' for size, _ in sizes)
+        panels.append(f'<h3>{role.capitalize()}</h3><div class="panel scroll"><table><thead>'
+                      f'<tr><th>{"Count/MiB" if normalized else "Count"} · median (available runs)</th>{headers}</tr>'
+                      '</thead><tbody>' + "".join(rows) + '</tbody></table>' +
+                      ('' if rows else '<p>No active measured counters. See recording availability below.</p>') + '</div>')
+    return "".join(panels)
+
+
+def execution_charts(sizes: list, work: dict, normalized: bool) -> str:
+    keys = sorted({key for _, runs in sizes for run in runs for role in ("client", "operator")
+                   for key, value in work[id(run), role]["execution"].items() if value > 0})
+    charts = []
+    for key in keys:
+        points = {}
+        for role in ("client", "operator"):
+            points[role] = []
+            for size, runs in sizes:
+                values = [work[id(run), role]["execution"].get(key) for run in runs]
+                value = aggregate_values(values, [useful_bytes(run) / MIB for run in runs] if normalized else None)
+                points[role].append((size, value))
+        ymax = max((value["max"] for points_for_role in points.values() for _, value in points_for_role
+                    if value["max"] is not None), default=1) or 1
+        xmin, xmax = sizes[0][0], sizes[-1][0]
+        x = lambda size: 60 + 330 * (size - xmin) / (xmax - xmin or 1)
+        y = lambda value: 190 - 145 * value / ymax
+        body = []
+        for index in range(5):
+            value = ymax * index / 4
+            body.append(f'<line x1="60" x2="405" y1="{y(value)}" y2="{y(value)}" class="gridline"/>'
+                        f'<text x="2" y="{y(value) + 4}">{value:.2g}</text>')
+        for size, _ in sizes:
+            body.append(f'<text x="{x(size)}" y="211" text-anchor="middle">{size:g}</text>')
+        for index, (role, points_for_role) in enumerate(points.items()):
+            previous = None
+            for size, value in points_for_role:
+                if value["median"] is None:
+                    previous = None
+                    continue
+                px, py = x(size), y(value["median"])
+                color = PALETTE[index]
+                if previous is not None:
+                    body.append(f'<line x1="{previous[0]}" y1="{previous[1]}" x2="{px}" y2="{py}" stroke="{color}"/>')
+                previous = px, py
+                title = f'{role}, {size:g} MiB: median {value["median"]:.4g}, range {value["min"]:.4g}–{value["max"]:.4g}; {value["n"]} runs'
+                body.append(f'<g stroke="{color}" fill="{color}"><title>{html.escape(title)}</title>'
+                            f'<line x1="{px}" x2="{px}" y1="{y(value["min"])}" y2="{y(value["max"])}"/>'
+                            f'<line x1="{px-4}" x2="{px+4}" y1="{y(value["min"])}" y2="{y(value["min"])}"/>'
+                            f'<line x1="{px-4}" x2="{px+4}" y1="{y(value["max"])}" y2="{y(value["max"])}"/>'
+                            f'<circle cx="{px}" cy="{py}" r="3"/></g>')
+        unit = "ms/MiB" if normalized else "ms"
+        charts.append(f'<div class="panel"><h3>{html.escape(key)}</h3><svg viewBox="0 0 430 245" role="img" '
+                      f'aria-label="{html.escape(key)} execution time">'
+                      f'<text x="60" y="18">Accumulated execution {unit}</text>' + "".join(body) +
+                      '<text x="165" y="238">Payload size (MiB)</text></svg></div>')
+    return ('<div class="multiples">' + "".join(charts) + '</div>' if charts else
+            '<p>No nonzero Detailed execution samples. Basic/Off or missing timing is unavailable, not zero.</p>')
+
+
+def delay_chart(rows: list[dict]) -> str:
+    finite = [bound["high_ns"] / 1e6 for row in rows if row["histogram"] is not None
+              for bound in histogram_percentiles(row["histogram"]).values()
+              if bound is not None and bound["high_ns"] is not None]
+    maximum = max(finite, default=1) or 1e-6
+    left, span = 190, 530
+    x = lambda ns: left + span * min(ns / 1e6 / maximum, 1)
+    body = []
+    for index, row in enumerate(rows):
+        y = 24 + 31 * index
+        body.append(f'<text x="0" y="{y + 4}">{html.escape(row["label"])}</text>')
+        histogram = row["histogram"]
+        if histogram is None or not histogram["count"]:
+            status = row["status"] if histogram is None else "No Detailed samples (n=0)"
+            body.append(f'<text x="{left}" y="{y + 4}">{html.escape(status)}</text>')
+            continue
+        quantiles = histogram_percentiles(histogram)
+        color = PALETTE[0 if row["role"] == "client" else 1]
+        coords = {key: (x(bound["high_ns"]) if bound["high_ns"] is not None else left + span)
+                  for key, bound in quantiles.items()}
+        tooltip = "; ".join(f'{key}: [{bound["low_ns"]}, {bound["high_ns"] if bound["high_ns"] is not None else "unbounded"}] ns'
+                            for key, bound in quantiles.items())
+        body.append(f'<g stroke="{color}"><title>Bucket-bounded estimates; {html.escape(tooltip)}; '
+                    f'n={histogram["count"]}</title>'
+                    f'<line x1="{coords["p5"]}" x2="{coords["p95"]}" y1="{y}" y2="{y}"/>'
+                    f'<line x1="{coords["p5"]}" x2="{coords["p5"]}" y1="{y-6}" y2="{y+6}"/>'
+                    f'<line x1="{coords["p95"]}" x2="{coords["p95"]}" y1="{y-6}" y2="{y+6}"/>'
+                    f'<rect x="{coords["p25"]}" y="{y-8}" width="{max(.8,coords["p75"]-coords["p25"])}" '
+                    f'height="16" fill="{color}" fill-opacity=".3"/>'
+                    f'<line x1="{coords["p50"]}" x2="{coords["p50"]}" y1="{y-10}" y2="{y+10}" stroke-width="2"/>'
+                    f'<circle cx="{coords["p99"]}" cy="{y}" r="3" fill="{color}"/></g>')
+        unbounded = any(bound["high_ns"] is None for bound in quantiles.values())
+        body.append(f'<text x="735" y="{y+4}">n={histogram["count"]:,}'
+                    f'{" (small sample)" if histogram["count"] < 20 else ""}'
+                    f'{"; unbounded →" if unbounded else ""}</text>')
+    bottom = 31 * len(rows) + 20
+    for index in range(6):
+        px = left + span * index / 5
+        body.append(f'<line x1="{px}" x2="{px}" y1="{bottom-4}" y2="{bottom}" class="gridline"/>'
+                    f'<text x="{px}" y="{bottom+15}" text-anchor="middle">{maximum * index / 5:.3g}</text>')
+    return (f'<svg class="candles" viewBox="0 0 1000 {bottom+42}" role="img" aria-label="Delay percentile ranges">'
+            + "".join(body) + f'<text x="380" y="{bottom+37}">Delay (ms; bucket upper bounds)</text></svg>')
+
+
+def delay_rows(sizes: list, work: dict, key: str, family: str = "delays", repeat: str = "pooled") -> list[dict]:
+    rows = []
+    for size, runs in sizes:
+        selected = [run for index, run in enumerate(runs)
+                    if repeat == "pooled" or str((run.bench or {}).get("repeat", index + 1)) == str(repeat)]
+        for role in ("client", "operator"):
+            histograms = [work[id(run), role][family][key] for run in selected
+                          if key in work[id(run), role][family]]
+            missing = [availability(work[id(run), role], family) for run in selected
+                       if key not in work[id(run), role][family]]
+            rows.append({"label": f"{size:g} MiB / {role}", "role": role,
+                         "histogram": pool_histograms(histograms),
+                         "status": "; ".join(sorted(set(missing))) or "Repeat absent"})
+            if missing and histograms:
+                rows[-1]["label"] += f" ({len(histograms)}/{len(selected)} available)"
+    return rows
+
+
+def delay_panels(sizes: list, work: dict, family: str = "delays") -> str:
+    keys = sorted({key for _, runs in sizes for run in runs for role in ("client", "operator")
+                   for key in work[id(run), role][family]})
+    if not keys:
+        return '<p>Detailed distributions unavailable. Basic records counters only; Off records no interval metrics.</p>'
+    repeat_ids = sorted({str((run.bench or {}).get("repeat", index + 1))
+                         for _, runs in sizes for index, run in enumerate(runs)})
+    panels = []
+    for key in keys:
+        options = '<option value="pooled">Pooled repeats</option>' + "".join(
+            f'<option value="{html.escape(repeat, quote=True)}">Repeat {html.escape(repeat)}</option>' for repeat in repeat_ids)
+        panes = []
+        for repeat in ["pooled", *repeat_ids]:
+            rows = delay_rows(sizes, work, key, family, repeat)
+            panes.append(f'<div data-pane="{html.escape(repeat, quote=True)}"'
+                         f'{" hidden" if repeat != "pooled" else ""}>{delay_chart(rows)}</div>')
+        panels.append(f'<div class="panel view-switch"><h3>{html.escape(key)}</h3>'
+                      f'<label>Distribution <select data-switch>{options}</select></label>' + "".join(panes) + '</div>')
+    return "".join(panels)
+
+
+def work_section(traces: list[Trace]) -> str:
+    sizes = work_sizes(traces)
+    work = {(id(trace), role): work_metrics(trace, role) for trace in traces for role in ("client", "operator")}
+    states = sorted({f'{role}: {work[id(trace), role]["level"]}' for trace in traces for role in ("client", "operator")})
+    panes = []
+    for normalized in (False, True):
+        panes.append(f'<div data-pane="{"per-mib" if normalized else "total"}"'
+                     f'{" hidden" if normalized else ""}><h2>What activity increased?</h2>' +
+                     activity_table(sizes, work, normalized) +
+                     '<h2>Where was execution time spent?</h2>' + execution_charts(sizes, work, normalized) +
+                     '<details><summary>Additional work counters</summary>' +
+                     activity_table(sizes, work, normalized, "diagnostics") + '</details></div>')
+    target, mode = trace_identity(traces[0])
+    heading = f'{target} / {mode} / {traces[0].direction} / {traces[0].source or traces[0].role}'
+    return (f'<section class="work"><h2>Work comparison · {html.escape(heading)}</h2>'
+            '<p class="small">' + html.escape(DENOMINATOR_NOTE) + '</p>'
+            '<p>Blue: client · green: operator. Counters and execution use median run totals; '
+            'execution whiskers show repeat min–max. Expand a counter cell for individual repeats. '
+            'All-zero rows are omitted; unavailable values are not zero. Polls are not useful-work counts.</p>'
+            '<p class="small">' + html.escape("; ".join(states)) + '</p>'
+            '<div class="view-switch"><label>Work units <select data-switch><option value="total">Total</option>'
+            '<option value="per-mib">Per MiB</option></select></label>' + "".join(panes) + '</div>'
+            '<p class="small">Execution spans are not CPU attribution. Task poll-run, blocking-run and runtime-tick '
+            'are separate, overlapping families; never sum them. Missing Detailed timing is unavailable, not zero.</p>'
+            '<h2>Where was work delayed?</h2><p>Default: pooled event samples across compatible repeats, by bucket counts, '
+            'not averaged percentiles. Box p25–p75, median p50, whiskers p5–p95, separate dot p99. '
+            'Positions are bucket-upper-bound estimates; hover for inclusive nanosecond bounds. '
+            'The final bucket is unbounded, never an exact latency. Small samples have coarse rank resolution.</p>' +
+            delay_panels(sizes, work) +
+            '<details><summary>Waiting, not necessarily contention</summary><p>Task pending time may be normal '
+            'network/input waiting, not scheduler delay.</p>' + delay_panels(sizes, work, "pending") + '</details></section>')
+
+
 def collect_sweeps(traces: list[Trace], pause_ms: float) -> list[dict]:
     groups: dict[str, list[Trace]] = {}
-    for trace in traces:
         if not trace.bench:
             continue
         group = str(trace.bench.get("group") or "sweep")
@@ -651,6 +1200,10 @@ def collect_sweeps(traces: list[Trace], pause_ms: float) -> list[dict]:
     for group, members in groups.items():
         cells: dict[tuple[str | None, int | None, int, int], list[Trace]] = {}
         for trace in members:
+    for runs_in_group in work_groups([trace for trace in traces if trace.bench]):
+        first = runs_in_group[0]
+        group = str(first.bench.get("group") or "sweep")
+        direction, source = first.direction, first.source
             bench = trace.bench or {}
             knob = str(bench["knob"]) if bench.get("knob") else None
             knob_value = int(bench["knob_value"]) if bench.get("knob_value") is not None else None
@@ -732,6 +1285,7 @@ def collect_sweeps(traces: list[Trace], pause_ms: float) -> list[dict]:
                 ],
             }
         )
+            "run_paths": [str(run.path) for run in runs_in_group],
     return sweeps
 
 
@@ -1017,23 +1571,6 @@ def control_text(trace: Trace) -> list[str]:
 
 
 def render_trace_text(trace: Trace, pause_ms: float, skip: int, expected: int | None) -> str:
-    target, mode = trace_identity(trace)
-    if trace.direction == "up":
-        io = f"{human_bytes(trace.payload_bytes)} sent"
-    elif trace.stdin_bytes:
-        io = f"{human_bytes(trace.stdout_bytes)} out · {human_bytes(trace.stdin_bytes)} in"
-    else:
-        io = human_bytes(trace.payload_bytes)
-    identity = f"{target} {mode}"
-    if trace.info.get("label"):
-        identity += f" · {trace.info['label']}"
-    if trace.source:
-        identity += f" · {trace.source}"
-    lines = [f"{identity} · {io} · {human_duration(trace.end_ms)}"]
-    verdict = verdict_lines(trace, pause_ms)
-    lines.append(f"  {'verdict':<11} {verdict[0]}")
-    for note in verdict[1:]:
-        lines.append(f"  {'':<11} {note}")
     if trace.cell:
         cell = trace.cell
         cpu = cell.get("cpu_pct")
@@ -1048,87 +1585,17 @@ def render_trace_text(trace: Trace, pause_ms: float, skip: int, expected: int | 
             detail.append(f"RSS {human_bytes(rss)}")
         if detail:
             lines.append(f"  {'runtime':<11} {' · '.join(detail)}")
-    for row in direction_rows(trace, pause_ms):
-        share = f"{row['paused'] * 100:.0f}% paused" if row["paused"] is not None else "-"
-        longest = f" · longest {fmt_ms(row['longest'])}" if row["longest"] is not None else ""
-        lines.append(
-            f"  {'direction':<11} {row['direction']:<5} {human_bytes(row['bytes'])} · "
-            f"{human_duration(row['span'])} · {fmt_rate(row['rate'])} · {share}{longest}"
-        )
-
-    for label, value, note in phases(trace):
-        suffix = f"   {note}" if note else ""
-        lines.append(f"  {label:<26} {fmt_ms(value):>10}{suffix}")
-
-    frame_note = ""
-    if trace.chunks and trace.chunk_median is not None:
-        frame_note = f" · {trace.frames:,} frames · {human_bytes(trace.chunk_median)} median"
-    if trace.direction == "up":
-        payload_note = f"{human_bytes(trace.stdin_bytes)} sent"
-    else:
-        stderr_note = f" · {human_bytes(trace.stderr_bytes)} stderr" if trace.stderr_bytes else ""
-        stdin_note = f" · {human_bytes(trace.stdin_bytes)} stdin" if trace.stdin_bytes else ""
-        payload_note = f"{human_bytes(trace.stdout_bytes)} stdout{stderr_note}{stdin_note}"
-    lines.append(f"\n  {'payload':<11} {payload_note}{frame_note}")
-    for expected_line in expected_lines(trace, expected):
-        lines.append(f"  {'expected':<11} {expected_line}")
-    lines.append(f"  {'exit':<11} {exit_note(trace)}")
-    if trace.pre_sleep_ms or trace.post_sleep_ms:
-        lines.append(
-            f"  {'probe roll':<11} pre {fmt_ms(trace.pre_sleep_ms)} · "
-            f"post {fmt_ms(trace.post_sleep_ms)} (in total, not in payload window)"
-        )
-    controls = control_text(trace)
-    for index, line in enumerate(controls):
-        label = "control" if index == 0 else ""
-        lines.append(f"  {label:<11} {line}")
-    if trace.control_rows:
-        lines.append(
-            f"  {'':<11} separate connection · 1 s daemon heartbeat; short transfers "
-            "may have no during samples; upload/bidirectional before windows are short"
-        )
-
-    if not trace.interactive and trace.payload_ms and trace.payload_ms > 0:
-        count, total = pause_total(trace, pause_ms)
-        if count:
-            share = paused_fraction(trace, pause_ms)
-            longest, longest_t = longest_pause(trace, pause_ms)
-            detail = f"{count} ≥{pause_ms:g} ms · {fmt_ms(total)}"
-            if share is not None:
-                detail += f" ({share * 100:.0f}%)"
-            if longest is not None:
-                detail += f" · longest {fmt_ms(longest)} at {longest_t / 1000:.2f} s"
-            lines.append(f"  {'pauses':<11} {detail}")
-            sensitivity = " · ".join(
-                f"≥{threshold:g} ms {count} · {fmt_ms(total)}"
-                for threshold, count, total in sensitivity_rows(trace, pause_ms)
-                if threshold != pause_ms
-            )
-            if sensitivity:
-                lines.append(f"  {'sensitivity':<11} {sensitivity}")
-            flow = flow_rate(trace, pause_ms)
-            gaps = sorted(entry[1] for entry in trace.pauses if entry[1] >= 0.01)
-            if flow is not None and gaps:
-                lines.append(
-                    f"  {'flow':<11} {fmt_rate(flow)} "
-                    f"(wall {fmt_rate(trace.rate_mib_s)}) · "
-                    f"gap p50 {fmt_value(percentile(gaps, 0.50), 1)} ms · "
-                    f"p99 {fmt_value(percentile(gaps, 0.99), 1)} ms · "
-                    f"max {fmt_value(gaps[-1], 1)} ms"
-                )
-
-    if trace.pairs and trace.interactive:
-        lines.append(
-            f"  {'round trips':<11} one input frame → the next output chunk; not network RTT"
-        )
-    elif trace.pairs:
-        lines.append(
-            f"  {'round trips':<11} suppressed (pipelined; up to {trace.max_pending} outstanding)"
-        )
-    elif trace.max_pending > 1:
-        lines.append(f"  {'round trips':<11} none (pipelined; no request/response pairs)")
-    else:
-        lines.append(f"  {'round trips':<11} none (download-only trace; no input frames)")
+    loss = loss_summary(trace)
+    quality = (f'loss {loss["dropped"]}/{loss["attempted"]} ({fmt_value(loss["percent"])}%)'
+               if loss else "legacy integrity unknown")
+    lines = [f'{trace_label(trace)} · {human_bytes(trace.payload_bytes)} {trace.stream_label} · '
+             f'{human_duration(trace.end_ms)} · {fmt_rate(trace.rate_mib_s)} · exit {exit_note(trace)} · {quality}']
+    if trace.lossy:
+        lines.append("  Incomplete timeline: pause, throughput-shape and residual conclusions unavailable.")
+    lines.extend(f"  {line}" for line in metrics_lines(trace))
+    lines.extend(f"  {line}" for line in expected_lines(trace, expected))
+    if trace.control_error:
+        lines.append(f"  Control probe: {trace.control_error}")
     return "\n".join(lines)
 
 
@@ -1286,6 +1753,7 @@ def render_text(
         blocks.append(render_sweeps(sweeps))
     knob = bool(sweeps and sweeps[0].get("knob"))
     if len(traces) > 1 and not knob:
+    if len(traces) > 1 and not sweeps:
         blocks.append(render_comparison(traces, pause_ms, skip))
     if knob:
         blocks.append(render_trace_text(default_trace(traces), pause_ms, skip, expected))
@@ -1294,10 +1762,7 @@ def render_text(
     residual = render_residual(traces, baseline, skip) if baseline else ""
     if residual:
         blocks.append(residual)
-    blocks.append(
-        f"pauses = gaps in the measured direction ≥{pause_ms:g} ms after the previous write; "
-        "rate = direction bytes / direction window; round trips only apply to request/response sessions."
-    )
+    blocks.append(DENOMINATOR_NOTE)
     return "\n\n".join(blocks) + "\n"
 
 
@@ -1324,20 +1789,11 @@ code { color:var(--fg); }
 .card b { font-size:17px; font-weight:600; font-variant-numeric:tabular-nums; }
 .run { margin-bottom:28px; }
 .detail { font-size:12px; color:var(--muted); margin:0 0 12px; }
-.timealloc { display:flex; align-items:center; gap:18px; flex-wrap:wrap; margin:12px 0; }
-.donut { width:120px; height:120px; border-radius:50%; position:relative; flex:none;
-  border:1px solid var(--line); }
-.donut::after { content:""; position:absolute; inset:26px; border-radius:50%;
-  background:var(--bg); border:1px solid var(--line); }
-.timelegend { display:flex; flex-wrap:wrap; gap:12px; margin:0; }
-.timelegend span { display:inline-flex; align-items:center; gap:6px; color:var(--muted); font-size:12px; }
 table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
 th,td { text-align:right; padding:6px 9px; border-bottom:1px solid var(--line); }
 th:first-child,td:first-child { text-align:left; }
 th { color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase;
   letter-spacing:.04em; }
-.phases td:first-child { color:var(--muted); }
-.phases td:nth-child(2) { width:110px; }
 .controls { display:flex; flex-wrap:wrap; gap:18px; align-items:center; margin:12px 0; color:var(--muted); }
 .controls label { display:flex; gap:6px; align-items:center; }
 select,input[type=number] { background:#10131a; color:var(--fg); border:1px solid var(--line);
@@ -1357,6 +1813,18 @@ button { background:#1d2430; color:var(--fg); border:1px solid var(--line); bord
 .sweep h2 { margin-top:10px; }
 details.runs { margin-top:20px; }
 details.runs summary { cursor:pointer; color:var(--muted); margin:12px 0; }
+.scroll { overflow-x:auto; }
+.multiples { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; }
+svg { display:block; width:100%; font:12px ui-sans-serif,sans-serif; fill:var(--muted); }
+.gridline { stroke:var(--line); }
+.duration { fill:var(--fg); paint-order:stroke; stroke:var(--panel); stroke-width:3px; }
+summary { cursor:pointer; }
+details { margin:10px 0; }
+td details { margin:0; }
+td ul { text-align:left; min-width:180px; padding-left:18px; }
+.view-switch > label { display:block; margin:12px 0; color:var(--muted); }
+.work .panel { margin:10px 0; }
+[hidden] { display:none !important; }
 """
 
 JS = r"""
@@ -1598,6 +2066,7 @@ function drawSweeps() {
   (DATA.sweeps || []).forEach((sweep, index) => {
     const c = setup(`sweepChart${index}`); if (!c) return;
     const runs = RUNS.filter(r => r.bench && r.bench.group === sweep.group && r.completion.length);
+    const runs = RUNS.filter(r => sweep.run_paths.includes(r.path) && r.completion.length);
     if (!runs.length) return;
     const {ctx, w, h, pad} = c;
     const x1 = Math.max(...runs.map(r => r.end), 0.001);
@@ -1911,43 +2380,21 @@ const chunksButton = document.getElementById("chunksButton");
 if (chunksButton) chunksButton.addEventListener("click", downloadChunks);
 const probesButton = document.getElementById("probesButton");
 if (probesButton) probesButton.addEventListener("click", downloadProbes);
+document.querySelectorAll("select[data-switch]").forEach(select => {
+  select.addEventListener("change", () => {
+    const container = select.closest(".view-switch");
+    for (const pane of container.querySelectorAll(":scope > [data-pane]"))
+      pane.hidden = pane.dataset.pane !== select.value;
+  });
+});
+document.querySelectorAll(".event-diagnostics").forEach(details => {
+  details.addEventListener("toggle", () => { if (details.open) renderAll(); });
+});
 window.addEventListener("resize", renderAll);
 renderAll();
 """
 
 
-def time_donut(trace: Trace, pause_ms: float) -> str:
-    parts = time_parts(trace, pause_ms)
-    if parts is None or parts["total"] <= 0:
-        return ""
-    total = parts["total"]
-    labels = [
-        ("setup", "setup", "#4dd0e1"),
-        ("moving", "moving", "var(--accent)"),
-        ("paused", "paused", "var(--bad)"),
-        ("tail", "tail", "#4b5563"),
-    ]
-    stops = []
-    legend = []
-    position = 0.0
-    for key, label, color in labels:
-        value = parts[key]
-        if value <= 0:
-            continue
-        width = 100.0 * value / total
-        stops.append(f"{color} {position:.3f}% {position + width:.3f}%")
-        position += width
-        legend.append(
-            f'<span><i class="dot" style="background:{color}"></i>'
-            f"{label} {html.escape(fmt_ms(value))}</span>"
-        )
-    return (
-        '<p class="small">Time allocation (totals, not chronological):</p>'
-        f'<div class="timealloc">'
-        f'<div class="donut" style="background:conic-gradient({", ".join(stops)})"></div>'
-        f'<div class="timelegend">{"".join(legend)}</div>'
-        f'</div>'
-    )
 
 
 def run_section(
@@ -2067,11 +2514,6 @@ Probe pre-roll {html.escape(fmt_ms(trace.pre_sleep_ms))} and post-roll
 {html.escape(fmt_ms(trace.post_sleep_ms))} are included in wall time, not in the payload window.</p>
 <div class="panel">{body}</div>"""
 
-    phase_html = "".join(
-        f"<tr><td>{html.escape(label)}</td><td>{html.escape(fmt_ms(value))}</td>"
-        f"<td class='small'>{html.escape(note)}</td></tr>"
-        for label, value, note in phases(trace)
-    )
     identity_html = ""
     if show_identity:
         identity_html = (
@@ -2084,11 +2526,9 @@ Probe pre-roll {html.escape(fmt_ms(trace.pre_sleep_ms))} and post-roll
 <section class="run">
   {identity_html}
   {verdict_html}
-  {time_donut(trace, pause_ms)}
   <div class="cards">{card_html}</div>
   {detail_html}
   {direction_html}
-  <div class="panel"><table class="phases"><tbody>{phase_html}</tbody></table></div>
   {control_html}
 </section>"""
 
@@ -2239,6 +2679,7 @@ def build_html(
         runs.append(
             {
                 "name": trace.name,
+                "path": str(trace.path),
                 "label": trace_label(trace),
                 "interactive": trace.interactive,
                 "end": (trace.payload_ms or 0.0) / 1000.0,
@@ -2280,6 +2721,7 @@ def build_html(
                 "sizes": sweep["sizes"],
                 "knob": sweep.get("knob"),
                 "knob_values": sweep.get("knob_values", []),
+                "run_paths": sweep["run_paths"],
             }
             for sweep in sweeps
         ],
@@ -2302,6 +2744,17 @@ def build_html(
     else:
         runs_html = run_section(traces[0], pause_ms, expected)
     sweep_html = "".join(sweep_section(sweep, index) for index, sweep in enumerate(sweeps))
+    work_html = "".join(work_section(group) for group in work_groups(traces))
+    timeline_html = '<h2>Where did elapsed time go?</h2><p>Shared time axis across repeats separates fixed startup from payload-dependent cost.</p>'
+    for group in work_groups(traces):
+        maximum = max((trace.end_ms for trace in group), default=1)
+        timeline_html += "".join(phase_timeline(trace, maximum) for trace in group)
+    artifact_rows = []
+    for trace in traces:
+        paths = [("Trace", str(trace.path))]
+        paths.extend((f"{role} snapshots", data["path"]) for role, data in trace.metrics.items() if data.get("path"))
+        artifact_rows.extend(f'<li>{html.escape(label)}: <code>{html.escape(path)}</code></li>' for label, path in paths)
+    artifacts_html = '<details><summary>Raw trace and snapshot artifacts</summary><ul>' + "".join(artifact_rows) + '</ul></details>'
     legend = "".join(
         f'<span><i class="dot" style="background:{PALETTE[i % len(PALETTE)]}"></i>'
         f"{html.escape(trace.name)}</span>"
@@ -2362,6 +2815,11 @@ control RTT by wall clock.</p>
 <p>{intro}</p>
 <p class="small">Detailed trace: {html.escape(detail_label)}</p>
 {sweep_html}
+{resource_table(traces)}
+{metadata_html(traces)}
+{timeline_html}
+{work_html}
+<details class="event-diagnostics"><summary>Transfer shape, pauses and probe diagnostics</summary>
 <div id="cumulativeSection">
 <h2>Cumulative bytes and stalls</h2>
 <p>Cumulative payload in the detailed trace against time since the first
@@ -2416,12 +2874,14 @@ omitted from the scatter.</p>
 </div>
 {probe_section}
 {residual_section}
+</details>
 {runs_html}
 <div class="footer">
-<p class="small">All times are client-observed. Rate = bytes in the measured
+<p class="small">Event timelines are client-observed; process intervals use independent clocks. Rate = bytes in the measured
 direction / its window. Pauses exclude local write time. Round trips are not
 meaningful for pipelined bulk uploads and are suppressed. The control probe is
 a separate connection to the same target; its RTT is not pure network RTT.</p>
+{artifacts_html}
 <div class="csv">
 <button id="chunksButton">Download chunk CSV</button>
 {'<button id="probesButton">Download round-trip CSV</button>' if any_pairs else ''}
@@ -2483,10 +2943,16 @@ def main() -> int:
                 apply_residuals(trace, baseline, args.pair_window_ms)
 
     bucket_s = choose_bucket_s(traces)
-    print(render_text(traces, args.pause_ms, args.skip, args.expect_bytes, baseline))
     args.out.write_text(
         build_html(traces, args.pause_ms, args.skip, args.expect_bytes, baseline, bucket_s)
     )
+    print(render_text(traces, args.pause_ms, args.skip, args.expect_bytes, baseline))
+    print(f"HTML report: {args.out}")
+    for trace in traces:
+        print(f"Raw trace: {trace.path}")
+        for role, data in trace.metrics.items():
+            if data.get("path"):
+                print(f"  {role} snapshots: {data['path']}")
     return 0
 
 
