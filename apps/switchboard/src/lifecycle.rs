@@ -16,6 +16,7 @@ pub enum NodeIn {
     Changed,
     Retry,
     Telemetry,
+    Echo,
     Peers(Vec<PeerObservation>),
     Stopped(Result<(), String>),
     /// Test-only mailbox barrier: proves all earlier messages were handled
@@ -28,6 +29,7 @@ pub enum Effect {
     Observe,
     Join(usize),
     Telemetry,
+    Echo,
     /// Test-only acknowledgment for `NodeIn::Barrier`.
     #[cfg(test)]
     Barrier,
@@ -40,6 +42,7 @@ pub struct Lifecycle {
     completion: ActorCompletion<Result<(), String>>,
     timer: Option<ActorTimer>,
     telemetry_timer: Option<ActorTimer>,
+    echo_timer: Option<ActorTimer>,
     observing: bool,
     stopped: bool,
 }
@@ -59,6 +62,7 @@ impl Lifecycle {
             timer: None,
             telemetry_timer: None,
             observing: false,
+            echo_timer: None,
             stopped: false,
         }
     }
@@ -79,11 +83,23 @@ impl Lifecycle {
         ));
     }
 
+    fn schedule_echo(&mut self, ctx: &Ctx<'_>) {
+        self.echo_timer = Some(self.clock.send_after(
+            Duration::from_millis(100),
+            self.sender.clone(),
+            ctx.self_addr(),
+            NodeIn::Echo,
+        ));
+    }
+
     fn cancel_timers(&mut self) {
         if let Some(timer) = self.timer.take() {
             timer.cancel();
         }
         if let Some(timer) = self.telemetry_timer.take() {
+            timer.cancel();
+        }
+        if let Some(timer) = self.echo_timer.take() {
             timer.cancel();
         }
     }
@@ -96,6 +112,7 @@ impl ActorInterface for Lifecycle {
     fn on_start(&mut self, ctx: &Ctx<'_>) {
         self.observe();
         self.emit_telemetry(ctx);
+        self.schedule_echo(ctx);
     }
 
     fn handle(&mut self, ctx: &Ctx<'_>, message: NodeIn) {
@@ -119,6 +136,11 @@ impl ActorInterface for Lifecycle {
             NodeIn::Telemetry => {
                 self.telemetry_timer.take();
                 self.emit_telemetry(ctx);
+            }
+            NodeIn::Echo => {
+                self.echo_timer.take();
+                let _ = self.effects.send(Effect::Echo);
+                self.schedule_echo(ctx);
             }
             NodeIn::Peers(peers) => {
                 self.observing = false;

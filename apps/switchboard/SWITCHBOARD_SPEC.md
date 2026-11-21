@@ -213,3 +213,37 @@ The native CLI proof runs the production client under a real PTY and compares
 terminal modes before and after disconnect. Windows process/ConPTY tests require
 a native Windows host or the existing patched Wine fixture; cross-compilation
 alone is not a runtime proof.
+
+## 8. Live dashboard observability
+
+- Passive observation MUST use bounded live telemetry, not trace runs, recorder
+  files, trace archives, alerts, or per-packet event storage.
+- Runtime metrics default to Basic counters. Off and unavailable timings MUST
+  remain visibly unavailable; dashboard observation MUST NOT change the level.
+  Detailed samples crossing a level-generation transition are invalid.
+- Task rosters group by the seven fixed engine task kinds. Group age/activity is
+  sampled, not a claim about an individual task's identity or lifetime.
+- Transport and daemon-echo RTT MUST be distinguished by connection, path epoch,
+  and age. Passive echo MUST NOT dial peers or launch processes.
+- Byte rates MUST use monotonic producer-time deltas within one counter epoch.
+  Resets, stale data and missing capabilities MUST NOT look like measured zero.
+- Session byte counters measure forwarded payload only. Both endpoint reports
+  MUST NOT be summed; uncorrelated output MUST NOT imply response latency.
+- Topology MUST represent an observed relay as a node, not a dashed-edge style.
+  Advertised relay addresses alone MUST NOT imply an active path.
+- Wire-sample actions belong to Switchboard, never generic dashboard views.
+  Authorization MUST be an explicit local browser action: JSON `POST {}` to
+  `/api/switchboard/authorization` with `X-Switchboard-Authorize: 1`, an exact
+  matching Origin/Host, and Host restricted to the bound numeric loopback
+  authority or `localhost` at the actual listener port. No CORS is enabled.
+  This trusts local browser/machine access, NOT OS-user identity or private IPC.
+  A 15-minute HttpOnly SameSite=Strict session and session CSRF protect actions;
+  responders independently require pinned-operator peer authorization.
+  GET returns `available`, `authorized`, and session-only `csrf_token`.
+  Unauthenticated observers remain read-only; member/non-loopback actions fail.
+  Retired wire bootstrap tags 20 and 21 MUST reject and MUST NOT be reused.
+- Samples MUST enforce duration, aggregate payload and concurrency limits on
+  both endpoints, release resources on cancel/deadline/disconnect, and retain
+  results only briefly. They MUST NOT execute commands or publish trace files.
+- Publications, incomplete chunk assembly, row coverage and detail trends MUST
+  be bounded. Coverage loss and publication drops remain explicit.

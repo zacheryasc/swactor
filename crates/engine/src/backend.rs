@@ -47,8 +47,9 @@ pub trait ExecutionBackend: Send + Sync + 'static {
 
     /// Read portable aggregate backend counters.
     ///
-    /// Backends without native metrics return defaults. This is observation
-    /// only and must not change scheduling behaviour.
+    /// Backends without native metrics return `available: false`. Native
+    /// instrumentation declares its own level semantics; this read must not
+    /// change scheduling behaviour.
     fn metrics(&self) -> BackendMetrics {
         BackendMetrics::default()
     }

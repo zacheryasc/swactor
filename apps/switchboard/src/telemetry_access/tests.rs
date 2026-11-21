@@ -1,4 +1,5 @@
 use super::*;
+use crate::observability::Observability;
 use dashboard::DashboardConfig;
 use dashboard::view::DashboardView;
 use iroh::RelayMode;
@@ -20,12 +21,21 @@ macro_rules! run {
         .unwrap();
         let tasks = engine.task_spawner();
         let clock = engine.handle();
-        crate::test_support::run(tasks.clone(), ($test)(tasks, clock));
+        // Driver construction waits for engine-owned endpoint startup. Keep it
+        // at the synchronous composition root, never inside an engine worker.
+        let operator_key = iroh::SecretKey::generate();
+        let observability =
+            Observability::for_test(clock.clone(), tasks.clone(), operator_key.public());
+        crate::test_support::run(
+            tasks.clone(),
+            ($test)(tasks, clock, operator_key, observability),
+        );
     }};
 }
 
-async fn endpoint() -> Endpoint {
+async fn endpoint(key: Option<iroh::SecretKey>) -> Endpoint {
     Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(key.unwrap_or_else(iroh::SecretKey::generate))
         .relay_mode(RelayMode::Disabled)
         .alpns(vec![TELEMETRY_ALPN.to_vec()])
         .bind()
@@ -87,10 +97,13 @@ impl DashboardView for Observed {
 
 #[test]
 fn only_operator_can_pull_members_and_operator_never_serves() {
-    run!(|tasks: TaskSpawner, clock: EngineHandle| async move {
-        let member = endpoint().await;
-        let operator = endpoint().await;
-        let stranger = endpoint().await;
+    run!(|tasks: TaskSpawner,
+          clock: EngineHandle,
+          operator_key: iroh::SecretKey,
+          observability: Observability| async move {
+        let member = endpoint(None).await;
+        let operator = endpoint(Some(operator_key)).await;
+        let stranger = endpoint(None).await;
         let telemetry = source(member.id());
         let slots = Arc::new(Semaphore::new(MAX_PULL_SESSIONS));
         for (caller, is_operator, allowed) in [
@@ -108,9 +121,9 @@ fn only_operator_can_pull_members_and_operator_never_serves() {
                 &clock,
                 incoming,
                 telemetry.clone(),
-                operator.id(),
-                is_operator,
+                (!is_operator).then_some(operator.id()),
                 &slots,
+                observability.clone(),
             );
             if allowed {
                 let mut send = client.open_uni().await.unwrap();
@@ -139,9 +152,12 @@ fn only_operator_can_pull_members_and_operator_never_serves() {
 
 #[test]
 fn forged_streams_and_channel_catalogs_never_reach_dashboard() {
-    run!(|_tasks: TaskSpawner, clock: EngineHandle| async move {
-        let member = endpoint().await;
-        let operator = endpoint().await;
+    run!(|_tasks: TaskSpawner,
+          clock: EngineHandle,
+          operator_key: iroh::SecretKey,
+          _observability: Observability| async move {
+        let member = endpoint(None).await;
+        let operator = endpoint(Some(operator_key)).await;
         let victim = iroh::SecretKey::generate().public();
         let dashboard = DashboardHandle::new(DashboardConfig::default());
         let observed = Arc::new(Observed::default());
@@ -211,9 +227,12 @@ fn forged_streams_and_channel_catalogs_never_reach_dashboard() {
 
 #[test]
 fn verified_collection_preserves_frames_and_cancellation() {
-    run!(|tasks: TaskSpawner, clock: EngineHandle| async move {
-        let member = endpoint().await;
-        let operator = endpoint().await;
+    run!(|tasks: TaskSpawner,
+          clock: EngineHandle,
+          operator_key: iroh::SecretKey,
+          observability: Observability| async move {
+        let member = endpoint(None).await;
+        let operator = endpoint(Some(operator_key)).await;
         let telemetry = source(member.id());
         let producer = telemetry.producer();
         let channel = producer.register_channel("test", ChannelContent::TextStream);
@@ -228,6 +247,7 @@ fn verified_collection_preserves_frames_and_cancellation() {
             operator.clone(),
             address(&member),
             dashboard,
+            observability.clone(),
         );
         let incoming = member.accept().await.unwrap().await.unwrap();
         let slots = Arc::new(Semaphore::new(1));
@@ -236,9 +256,9 @@ fn verified_collection_preserves_frames_and_cancellation() {
             &clock,
             incoming.clone(),
             telemetry.clone(),
-            operator.id(),
-            false,
+            Some(operator.id()),
             &slots,
+            observability.clone(),
         );
         observed.1.notified().await;
         let frame = observed.0.lock()[0].clone();
@@ -253,9 +273,9 @@ fn verified_collection_preserves_frames_and_cancellation() {
             &clock,
             incoming.clone(),
             telemetry.clone(),
-            operator.id(),
-            false,
+            Some(operator.id()),
             &slots,
+            observability.clone(),
         );
         producer.submit_text(channel, "after-reconnect");
         telemetry.tick();

@@ -37,18 +37,23 @@ mod cli_terminal;
 mod cluster;
 mod generation;
 mod lifecycle;
+mod live_publication;
 #[cfg(any(not(test), unix))]
 mod local_control;
+mod measurement;
 mod names;
+mod observability;
+mod observability_view;
 mod perf;
 mod protocol;
 mod remote_shell;
+mod runtime_pressure;
 mod shell_cli;
 #[cfg(not(test))]
 mod telemetry;
 mod telemetry_access;
+mod trace;
 mod trace_cli;
-mod trace_member;
 
 #[cfg(test)]
 mod fuzz_ir;
@@ -77,9 +82,7 @@ use swactor::actor::ActorAddress;
 #[cfg(not(test))]
 use swactor::runtime::Runtime;
 #[cfg(not(test))]
-use swactor_engine::{
-    ActorCompletion, Engine, EngineMetrics, TaskKind, TaskSpawner, TokioBackend, TokioConfig,
-};
+use swactor_engine::{ActorCompletion, Engine, TaskKind, TaskSpawner, TokioBackend, TokioConfig};
 
 #[cfg(not(test))]
 use bootstrap::Bootstrap;
@@ -101,7 +104,6 @@ Usage: switchboard [identity] [OPTIONS]\n\
        switchboard trace exec <computer> [--out PATH] -- <program> [args...]\n\
        switchboard trace workload <computer> [--out PATH] [--mib N] [--direction ...] [--source ...] [--probe]\n\
        switchboard trace sweep <computer> [--mib 16,64,256] [--repeat N] [--out PATH]\n\
-       switchboard trace sweep [--mib 1,4,16] [--repeat N] --knob NAME=V1,V2 [--out PATH]\n\
        switchboard forget-name <computer>\n\
   connect COMPUTER         Open an interactive terminal (redirected I/O uses ordinary pipes)\n\
   exec COMPUTER -- PROGRAM [ARG...]  Execute directly with byte-exact pipes (no shell expansion)\n\
@@ -110,14 +112,12 @@ Usage: switchboard [identity] [OPTIONS]\n\
   trace exec COMPUTER -- PROGRAM [ARG...]  Byte-exact exec with a trace and report\n\
   trace workload COMPUTER [--mib N] [--direction ...] [--source ...] [--probe]\n\
                                               Run a deterministic transfer workload\n\
-                                              Reports default to $TMPDIR/switchboard-trace.html\n\
+                                              Reports default to target/trace/ (SWITCHBOARD_TRACE_DIR overrides)\n\
   trace sweep COMPUTER [--mib LIST] [--repeat N]\n\
                                               Same sweep, explicit command; sizes are fixed, not adaptive\n\
                                               Choose sizes for several seconds of transfer, excluding probe sleeps\n\
   trace --help             Show all sweep/workload options (rates in MiB/s)\n\
-  trace sweep --knob NAME=V1,V2 [--mib LIST] [--repeat N]\n\
-                                              Restart a disposable member per knob\n\
-                                              value; group the sweep by it\n\
+  --metrics off|basic|detailed                 Trace recording level (default: detailed)\n\
   forget-name COMPUTER     Explicitly remove a remembered name-to-key binding\n\
   identity                 Create/load the identity and print its public node ID, then exit\n\
   --state PATH             Identity and name directory (default: per-user application data).\n\
@@ -271,6 +271,7 @@ async fn drive_peers(
     owner: ActorAddress,
     mut effects: tokio::sync::mpsc::UnboundedReceiver<Effect>,
     telemetry_wake: tokio::sync::mpsc::Sender<()>,
+    observability: &observability::Observability,
 ) -> Result<()> {
     let mut changes = driver.connection_changes();
     loop {
@@ -299,6 +300,10 @@ async fn drive_peers(
                             bail!("telemetry stopped unexpectedly");
                         }
                     }
+                    continue;
+                }
+                Effect::Echo => {
+                    observability.tick_passive_echo();
                     continue;
                 }
             },
@@ -368,16 +373,18 @@ async fn stop_signal() -> Result<()> {
 }
 
 #[cfg(not(test))]
-fn client_engine() -> Result<Engine> {
-    // The CLI has one I/O worker but no node identity, transport, or actors.
-    // All async execution still belongs to the engine substrate.
-    Ok(Engine::new(
-        swactor::runtime::RuntimeParts::new(Default::default()),
+fn client_engine() -> Result<(Engine, Runtime)> {
+    // Retain the runtime for non-destructive snapshots before engine destruction.
+    let parts = swactor::runtime::RuntimeParts::new(Default::default());
+    let runtime = parts.runtime().clone();
+    let engine = Engine::new(
+        parts,
         TokioBackend::new(TokioConfig {
             worker_threads: 1,
             ..Default::default()
         })?,
-    )?)
+    )?;
+    Ok((engine, runtime))
 }
 
 #[cfg(not(test))]
@@ -407,18 +414,158 @@ fn wait_for_client(
 }
 
 #[cfg(not(test))]
-pub(crate) fn run_client(
-    engine: Engine,
-    tasks: TaskSpawner,
-    target: String,
-    exec: Option<(String, Vec<String>)>,
+struct ClientOptions {
     trace: shell_cli::TraceOptions,
     discard_stdout: bool,
     input_bytes: Option<u64>,
+    requested: Option<swactor::stats::MetricsLevel>,
+}
+
+#[cfg(not(test))]
+fn run_client(
+    engine: Engine,
+    runtime: Runtime,
+    tasks: TaskSpawner,
+    target: String,
+    exec: Option<(String, Vec<String>)>,
+    options: ClientOptions,
 ) -> Result<i32> {
+    let ClientOptions {
+        mut trace,
+        discard_stdout,
+        input_bytes,
+        requested,
+    } = options;
     let blocking = engine.handle().blocking_work_sender();
+    let source = measurement::Source::new(runtime, &engine);
+    let measured = if let Some(path) = &trace.path {
+        let mut info: serde_json::Value = trace
+            .info
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_else(|| serde_json::json!({}));
+        let info = info
+            .as_object_mut()
+            .context("trace metadata must be an object")?;
+        let id = info
+            .get("run_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(measurement::run_id);
+        let client = path.with_extension("client.metrics.json");
+        let operator = path.with_extension("operator.metrics.json");
+        let level = requested.unwrap_or(swactor::stats::MetricsLevel::Detailed);
+        info.insert("run_id".into(), id.clone().into());
+        info.insert(
+            "client_metrics".into(),
+            client
+                .file_name()
+                .context("client sidecar name")?
+                .to_string_lossy()
+                .into_owned()
+                .into(),
+        );
+        info.insert(
+            "operator_metrics".into(),
+            operator
+                .file_name()
+                .context("operator sidecar name")?
+                .to_string_lossy()
+                .into_owned()
+                .into(),
+        );
+        info.insert(
+            "client_metrics_level".into(),
+            measurement::level_name(level).into(),
+        );
+        info.insert(
+            "operator_metrics_level".into(),
+            measurement::level_name(level).into(),
+        );
+        trace.info = Some(serde_json::to_string(info)?);
+        Some((id, level, client, operator))
+    } else {
+        None
+    };
     wait_for_client(engine, tasks, async move {
-        shell_cli::run(target, exec, &blocking, trace, discard_stdout, input_bytes).await
+        let mut recording = None;
+        let result: Result<i32> = async {
+            let origin = if requested.is_some() {
+                "explicit"
+            } else {
+                "default"
+            };
+            let capture = if let Some((id, level, _, _)) = &measured {
+                let operator = measurement::Session::begin(id, *level).await?;
+                let client = measurement::ClientCapture::begin(source, id, *level)?;
+                Some((operator, client))
+            } else {
+                None
+            };
+            let code = shell_cli::run(
+                target,
+                exec,
+                &blocking,
+                trace,
+                discard_stdout,
+                input_bytes,
+                &mut recording,
+            )
+            .await?;
+            if code != 0 {
+                return Ok(code);
+            }
+            if let Some((operator, client)) = capture {
+                let client = client.finish(origin)?;
+                let operator = operator.finish(origin).await?;
+                let limitations: Vec<_> = [("client", &client), ("operator", &operator)]
+                    .into_iter()
+                    .flat_map(|(role, sidecar)| {
+                        sidecar["capabilities"]["limitations"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_str)
+                            .filter(|text| text.contains("unavailable"))
+                            .map(move |text| format!("{role}: {text}"))
+                    })
+                    .collect();
+                if !limitations.is_empty() {
+                    eprintln!("Trace limitations: {}", limitations.join("; "));
+                }
+                let (_, _, client_path, operator_path) =
+                    measured.as_ref().expect("measured session paths");
+                measurement::write_sidecar(client_path, &client)?;
+                measurement::write_sidecar(operator_path, &operator)?;
+            }
+            Ok(code)
+        }
+        .await;
+        match result {
+            Ok(0) => {
+                if let Some(recording) = recording {
+                    recording.finish()?;
+                }
+                Ok(0)
+            }
+            Ok(code) => {
+                if let Some(recording) = recording
+                    && let Err(error) = recording.abort()
+                {
+                    eprintln!("Trace cleanup after remote exit {code}: {error:#}");
+                }
+                Ok(code)
+            }
+            Err(error) => {
+                if let Some(recording) = recording
+                    && let Err(cleanup) = recording.abort()
+                {
+                    return Err(error.context(format!("trace cleanup also failed: {cleanup:#}")));
+                }
+                Err(error)
+            }
+        }
     })
 }
 
@@ -429,8 +576,11 @@ pub(crate) fn run_probe(
     target: String,
     config: shell_cli::ProbeConfig,
 ) -> Result<i32> {
+    let blocking = engine.handle().blocking_work_sender();
     wait_for_client(engine, tasks, async move {
-        shell_cli::probe(target, config).await.map(|()| 0)
+        shell_cli::probe(target, config, &blocking)
+            .await
+            .map(|()| 0)
     })
 }
 
@@ -452,23 +602,33 @@ fn main() -> Result<()> {
     }
     if first.as_deref() == Some("trace") {
         let code = trace_cli::run(args.collect(), |spec| {
-            let engine = client_engine()?;
+            let (engine, runtime) = client_engine()?;
+            if spec.trace_path.is_none() || spec.probe.is_some() {
+                engine.metrics_control().set_level(
+                    spec.metrics
+                        .unwrap_or(swactor::stats::MetricsLevel::Detailed),
+                );
+            }
             let tasks = engine.task_spawner().with_label(TaskKind::Client);
             if let Some(probe) = spec.probe {
                 run_probe(engine, tasks, spec.target, probe)
             } else {
                 run_client(
                     engine,
+                    runtime,
                     tasks,
                     spec.target,
                     spec.exec,
-                    shell_cli::TraceOptions {
-                        path: spec.trace_path,
-                        env: false,
-                        info: spec.info,
+                    ClientOptions {
+                        trace: shell_cli::TraceOptions {
+                            path: spec.trace_path,
+                            env: false,
+                            info: spec.info,
+                        },
+                        discard_stdout: spec.discard_stdout,
+                        input_bytes: spec.input_bytes,
+                        requested: spec.metrics,
                     },
-                    spec.discard_stdout,
-                    spec.input_bytes,
                 )
             }
         })?;
@@ -494,23 +654,27 @@ fn main() -> Result<()> {
             ensure!(args.next().is_none(), "{usage}");
             None
         };
-        let engine = client_engine()?;
+        let (engine, runtime) = client_engine()?;
         let tasks = engine.task_spawner().with_label(TaskKind::Client);
         let code = if forget_name {
             run_forget_name(engine, tasks, target)?
         } else {
             run_client(
                 engine,
+                runtime,
                 tasks,
                 target,
                 exec,
-                shell_cli::TraceOptions {
-                    path: None,
-                    env: true,
-                    info: None,
+                ClientOptions {
+                    trace: shell_cli::TraceOptions {
+                        path: None,
+                        env: true,
+                        info: None,
+                    },
+                    discard_stdout: false,
+                    input_bytes: None,
+                    requested: None,
                 },
-                false,
-                None,
             )?
         };
         std::process::exit(code);
@@ -559,17 +723,12 @@ fn main() -> Result<()> {
         .as_ref()
         .map(|(config, _)| config.tokio_config())
         .unwrap_or_default();
-    let core_workers = runtime_config.worker_count;
     let (parts, codec, router) = cluster::runtime_parts_with(runtime_config);
     let runtime = parts.runtime().clone();
     let telemetry = telemetry::NodeTelemetry::new(&options.state, secret.public(), &options.name)?;
     telemetry.install_stats_hook(&runtime);
-    let metrics = perf
-        .as_ref()
-        .filter(|(config, _)| config.recording)
-        .map(|_| Arc::new(EngineMetrics::new(core_workers)));
-    let engine =
-        Engine::new_with_metrics(parts, TokioBackend::new(tokio_config)?, metrics.clone())?;
+    let engine = Engine::new(parts, TokioBackend::new(tokio_config)?)?;
+    let metrics = Arc::clone(engine.metrics());
     let clock = engine.handle();
     let mut driver = IrohDriver::with_engine(
         engine.task_spawner().with_label(TaskKind::Transport),
@@ -620,13 +779,27 @@ fn main() -> Result<()> {
             completion.clone(),
         ))
         .map_err(|error| anyhow::anyhow!("start node lifecycle: {error:?}"))?;
-    let dashboard = DashboardHandle::new(DashboardConfig {
-        bind: bootstrap.dashboard.bind.ip(),
-        port: options
+    let observability = observability::Observability::new(
+        driver.clone(),
+        clock.clone(),
+        engine.task_spawner().with_label(TaskKind::Telemetry),
+        operator,
+        is_operator,
+    );
+    let (observability_view, observability_pages, script_url) = observability_view::registration();
+    let dashboard_bind = std::net::SocketAddr::new(
+        bootstrap.dashboard.bind.ip(),
+        options
             .dashboard_port
             .unwrap_or(bootstrap.dashboard.bind.port()),
+    );
+    let dashboard = DashboardHandle::new(DashboardConfig {
+        bind: dashboard_bind.ip(),
+        port: dashboard_bind.port(),
+        page_script_urls: vec![script_url.to_owned()],
         ..Default::default()
     });
+    dashboard.register_view(observability_view);
     let shell_service = Arc::new(remote_shell::Service {
         tasks: engine.task_spawner().with_label(TaskKind::ShellSession),
         clock: clock.clone(),
@@ -637,6 +810,9 @@ fn main() -> Result<()> {
         name: options.name.clone(),
         shell: options.shell,
         names,
+        observability: observability.clone(),
+        measurement: measurement::Source::new(runtime.clone(), &engine),
+        measurement_lease: measurement::LeaseSlot::default(),
     });
     let telemetry_tasks = engine.task_spawner().with_label(TaskKind::Telemetry);
     let telemetry_wake = telemetry.spawn(
@@ -648,9 +824,14 @@ fn main() -> Result<()> {
             membership,
             operator,
             relay,
+            observability: observability.clone(),
+            metrics: Arc::clone(&metrics),
         },
     );
-    let server = dashboard.http_server();
+    let server = dashboard.http_server_with_plugins(vec![
+        observability_pages,
+        observability.plugin(dashboard_bind),
+    ]);
     let perf_runtime = runtime.clone();
     let terminal = TerminalObservation {
         runtime: runtime.clone(),
@@ -667,6 +848,7 @@ fn main() -> Result<()> {
                 address = dashboard.wait_until_ready() => address?,
                 _ = &mut server => bail!("dashboard stopped during startup"),
             };
+            observability.set_dashboard_address(address);
             println!("Version: {}", build_info::VERSION);
             println!("Node: {}\nRole: {}\nOperator: {operator}\nDashboard: http://{address}/", driver.listen_addr(), if is_operator { "operator (public enrollment)" } else { "member" });
             #[cfg(unix)]
@@ -679,7 +861,7 @@ fn main() -> Result<()> {
             }
             tokio::select! {
                 result = stop_signal() => result,
-                result = drive_peers(&driver, &peers, &runtime, owner, effect_requests, telemetry_wake) => result,
+                result = drive_peers(&driver, &peers, &runtime, owner, effect_requests, telemetry_wake, &observability) => result,
                 result = &mut remote_shells => result.context("shell session service stopped"),
                 _ = &mut server => bail!("dashboard stopped unexpectedly"),
             }
@@ -688,13 +870,13 @@ fn main() -> Result<()> {
         driver.close().await;
         terminal.result = Some(result.map_err(|error| error.to_string()));
     });
-    let _perf = match (&perf, &metrics) {
-        (Some((config, output)), Some(metrics)) => Some(perf::Recorder::start(
+    let _perf = match &perf {
+        Some((config, output)) if config.recording => Some(perf::Recorder::start(
             config,
             output,
             perf_runtime,
             clock.clone(),
-            Arc::clone(metrics),
+            Arc::clone(&metrics),
         )?),
         _ => None,
     };

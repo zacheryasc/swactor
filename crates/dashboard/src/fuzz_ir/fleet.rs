@@ -440,16 +440,24 @@ impl Model {
         apply: impl FnOnce(&mut StreamModel),
     ) {
         let node_name = node.name();
-        let key = format!("{}#{}", node_name, life.value());
+        let life = life.value();
+        if self
+            .streams
+            .values()
+            .any(|stream| stream.node == node_name && stream.life > life)
+        {
+            return;
+        }
+        let key = format!("{node_name}#{life}");
         let stream = self.streams.entry(key).or_default();
         stream.node = node_name.clone();
-        stream.life = life.value();
+        stream.life = life;
         stream.last_seen = now;
         if let Some(origin) = origin.value() {
             stream.origin = Some(origin);
         }
         apply(stream);
-        self.prune((&node_name, life.value()), now);
+        self.prune((&node_name, life), now);
     }
 
     fn snapshot(&self, now: u64) -> SnapshotObs {

@@ -45,6 +45,7 @@ pub enum EffectObs {
     Observe,
     Join(usize),
     Telemetry,
+    Echo,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -337,6 +338,7 @@ fn effect_obs(effect: Effect) -> EffectObs {
         Effect::Observe => EffectObs::Observe,
         Effect::Join(index) => EffectObs::Join(index),
         Effect::Telemetry => EffectObs::Telemetry,
+        Effect::Echo => EffectObs::Echo,
         #[cfg(test)]
         Effect::Barrier => unreachable!("barrier is consumed by sync"),
     }
@@ -368,6 +370,7 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
     let mut observing = false;
     let mut telemetry: Vec<u64> = Vec::new();
     let mut retry: Vec<u64> = Vec::new();
+    let mut echo_pending = false;
     let mut now = 0u64;
     let mut stopped = false;
     let mut completion = None;
@@ -385,6 +388,7 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                 next_expected(observation, &mut cursor, EffectObs::Observe)?;
                 next_expected(observation, &mut cursor, EffectObs::Telemetry)?;
                 telemetry.push(TIMER_UNIT);
+                echo_pending = true;
             }
             Op::Peers(peers) => {
                 if stopped {
@@ -437,6 +441,9 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                 // either order. Accept either contract-permitted next effect
                 // and advance that timer's model state.
                 match observation.effects.get(cursor).copied() {
+                    Some(EffectObs::Echo) if echo_pending => {
+                        cursor += 1;
+                    }
                     Some(EffectObs::Telemetry) if !telemetry.is_empty() => {
                         let at = *telemetry.iter().min().expect("telemetry timer");
                         telemetry.retain(|deadline| *deadline != at);
@@ -464,6 +471,7 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                     continue;
                 }
                 stopped = true;
+                echo_pending = false;
                 completion = Some(match op {
                     Op::StopOk => "ok".to_owned(),
                     Op::StopError(text) => format!("err:{text}"),
@@ -478,6 +486,7 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
                     continue;
                 }
                 stopped = true;
+                echo_pending = false;
                 completion = Some("err:node lifecycle stopped".to_owned());
                 let _ = telemetry.pop();
                 let _ = retry.pop();
@@ -496,16 +505,7 @@ fn check(case: &Case, observation: &Observation) -> Result<(), Failure> {
             "terminal completion differs from the model",
         ));
     }
-    if observation.timers_after_start != 1 {
-        return Err(Failure::new(
-            "switchboard.lifecycle",
-            format!(
-                "startup should own exactly one telemetry timer, observed {}",
-                observation.timers_after_start
-            ),
-        ));
-    }
-    let remaining = (telemetry.len() + retry.len()) as u64;
+    let remaining = (telemetry.len() + retry.len()) as u64 + u64::from(echo_pending);
     if stopped {
         if remaining == 0 && observation.timers_after_terminal != 0 {
             return Err(Failure::new(

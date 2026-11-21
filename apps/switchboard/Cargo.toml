@@ -7,6 +7,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+axum = "0.8"
+crossbeam-queue = "0.3"
+rand = "0.9"
 dashboard = { path = "../../crates/dashboard" }
 distribution = { path = "../../crates/distribution" }
 iroh-driver = { path = "../../crates/iroh-driver", default-features = false }

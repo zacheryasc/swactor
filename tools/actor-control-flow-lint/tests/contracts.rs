@@ -99,6 +99,26 @@ fn compiler_policy_contracts() {
     };
     let fail_cases: &[(&str, &[&str], &[&str])] = &[
         (
+            "pass-diagnostic-writer",
+            &["--features=neighbor"],
+            &["thread sleeping"],
+        ),
+        (
+            "pass-diagnostic-writer",
+            &["--features=second-park"],
+            &["thread sleeping"],
+        ),
+        (
+            "pass-diagnostic-writer",
+            &["--features=closure"],
+            &["thread sleeping"],
+        ),
+        (
+            "pass-diagnostic-writer",
+            &["--features=timed"],
+            &["unapproved timing primitive"],
+        ),
+        (
             "fixture-boundaries",
             &["--features=async-spawn"],
             &["asynchronous task spawning"],
@@ -335,6 +355,7 @@ fn compiler_policy_contracts() {
         ("pass-actor-domain", &[][..]),
         ("pass-execution-owner", &[][..]),
         ("pass-binary-root", &[][..]),
+        ("pass-diagnostic-writer", &[][..]),
         ("pass-test-composition", &["--tests"][..]),
         ("pass-test-wait", &["--tests"][..]),
     ] {

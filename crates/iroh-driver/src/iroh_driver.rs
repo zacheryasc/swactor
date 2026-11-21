@@ -25,6 +25,7 @@ use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey};
 use swactor_engine::{Capabilities, EngineHandle, TaskSpawner};
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::transport_observation::{ConnectionRegistration, TransportObserver};
 use distribution::crypto::{Keypair, KeypairExt};
 use distribution::directory_actor::DirectoryIn;
 use distribution::messages::*;
@@ -145,6 +146,8 @@ struct JoinResult {
 #[derive(Clone)]
 struct CachedConnection {
     generation: u64,
+    /// Registration follows cached clones and is removed with the final owner.
+    _observation: Arc<ConnectionRegistration>,
     /// Full anti-entropy is owed once this connection proves it carries cluster
     /// traffic. Exec-child actor connections never send SWIM and need no maps.
     needs_sync: bool,
@@ -185,7 +188,10 @@ pub fn conn_type_of(info: &iroh::endpoint::RemoteInfo) -> ConnType {
     let mut active_direct = false;
     let mut active_relay = false;
     for addr_info in info.addrs() {
-        let is_active = format!("{:?}", addr_info.usage()).to_lowercase() == "active";
+        let is_active = matches!(
+            addr_info.usage(),
+            iroh::endpoint::TransportAddrUsage::Active
+        );
         match addr_info.addr() {
             iroh::TransportAddr::Ip(_) => {
                 if is_active {
@@ -691,6 +697,7 @@ pub struct IrohDriver {
     #[cfg(feature = "data-plane")]
     stream_transport: Arc<IrohStreamTransport>,
     conns: Arc<Mutex<ConnCache>>,
+    transport_observer: TransportObserver,
     peer_auth: Option<Arc<Mutex<PeerAllowList>>>,
     /// Collects connections from background join tasks.
     pending_joins: Arc<Mutex<Vec<JoinResult>>>,
@@ -1025,6 +1032,7 @@ impl IrohDriver {
                 peer_relay_urls: HashMap::new(),
                 peer_direct_addrs: HashMap::new(),
             })),
+            transport_observer: TransportObserver::default(),
             peer_auth: config.peer_auth,
             pending_joins: Arc::new(Mutex::new(Vec::new())),
             dialing: Arc::new(Mutex::new(HashSet::new())),
@@ -1449,6 +1457,13 @@ impl IrohDriver {
             conns: Arc::clone(&self.conns),
             changes: self.changes.clone(),
         }
+    }
+
+    /// Observe every registered transport connection without creating tasks or
+    /// retaining driver shutdown obligations. Membership is registered by the
+    /// driver; applications register and retain guards for their own ALPNs.
+    pub fn transport_observer(&self) -> TransportObserver {
+        self.transport_observer.clone()
     }
 
     /// Clear join statuses for the given node IDs (e.g. peers that are now alive).
@@ -1933,6 +1948,7 @@ impl IrohDriver {
             engine: self.engine.clone(),
             endpoint: self.endpoint.clone(),
             conns: Arc::clone(&self.conns),
+            transport_observer: self.transport_observer.clone(),
             self_node: self.node_id(),
             incoming: Arc::clone(&self.incoming),
             evict: Arc::clone(&self.evict),
@@ -1998,6 +2014,7 @@ struct AdapterPump {
     engine: EngineHandle,
     endpoint: Endpoint,
     conns: Arc<Mutex<ConnCache>>,
+    transport_observer: TransportObserver,
     self_node: NodeId,
     incoming: IncomingActorFrames,
     evict: Arc<Mutex<Vec<FailedConnection>>>,
@@ -2182,6 +2199,7 @@ impl AdapterPump {
                 node_id,
                 CachedConnection {
                     generation,
+                    _observation: Arc::new(self.transport_observer.register(&conn)),
                     needs_sync: true,
                     cluster_member,
                     join_sent: join_sent || needs_join,

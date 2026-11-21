@@ -142,6 +142,18 @@ fn two_nodes_form_cluster_via_join() {
     assert_eq!(node_a.alive_count(), 1, "node_a should see 1 alive peer");
     assert_eq!(node_b.alive_count(), 1, "node_b should see 1 alive peer");
 
+    let observer = node_a.driver.transport_observer();
+    let rows = observer.snapshot();
+    assert_eq!(
+        rows.len(),
+        1,
+        "membership connection is automatically observed"
+    );
+    assert_eq!(rows[0].peer, node_b.node_id());
+    assert_eq!(rows[0].service_alpn, b"swactor/swim/1");
+    assert!(rows[0].connected);
+    assert!(observer.connection(rows[0].generation).is_some());
+
     node_a.shutdown();
     node_b.shutdown();
 }

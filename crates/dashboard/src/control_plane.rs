@@ -62,6 +62,8 @@ struct FusedNode {
     last_seen: Instant,
     hardware: NodeHardwareState,
     actors: RuntimeState,
+    pressure: crate::runtime_pressure::RuntimePressure,
+    pressure_assembly: crate::record_assembly::RecordAssembly,
     output: NodeOutputState,
     origin: Option<String>,
     label: Option<String>,
@@ -193,6 +195,11 @@ impl ControlPlaneView {
     pub(crate) fn ingest_at(&self, event: &FrameEvent, now: Instant) {
         let decoded_payload = event.decoded_payload();
         let mut state = self.state.write();
+        if state.streams.values().any(|node| {
+            node.stream.node == event.stream.node && node.stream.life > event.stream.life
+        }) {
+            return;
+        }
 
         if let Some(routed) = provisioning_output(event, decoded_payload.as_ref()) {
             let key = stream_key(&routed.stream);
@@ -271,15 +278,26 @@ impl ControlPlaneView {
             node.hardware.update(event, decoded_payload.as_ref(), now);
             node.actors
                 .update(&event.channel, decoded_payload.as_ref(), now);
+            if event.channel == "runtime.pressure" {
+                node.pressure_assembly.expire(now);
+                if let Some(value) = decoded_payload
+                    .clone()
+                    .and_then(|value| node.pressure_assembly.ingest(value, now))
+                {
+                    node.pressure.update(&value, now);
+                }
+            }
             if let Some((source, phase)) = process_output_channel(&event.channel) {
                 node.output.push_chunk(source, &phase, &event.payload, now);
             }
         }
         prune(&mut state.streams, &event.stream, now);
+        prune_pressure(&mut state.streams, now);
     }
 
     pub(crate) fn snapshot_at(&self, now: Instant) -> Value {
-        let state = self.state.read();
+        let mut state = self.state.write();
+        prune_pressure(&mut state.streams, now);
         let mut provisioning = state
             .provisioning
             .values()
@@ -351,9 +369,16 @@ impl ControlPlaneView {
 
     pub(crate) fn detail_at(&self, query: &str, now: Instant) -> Option<Value> {
         let stream = query_param(query, "stream")?;
-        let actor_key = query_param(query, "actor")?;
-        let state = self.state.read();
+        let task_kind = query_param(query, "task");
+        let mut state = self.state.write();
+        prune_pressure(&mut state.streams, now);
         let node = state.streams.get(&stream)?;
+        if let Some(kind) = task_kind {
+            let mut detail = node.pressure.detail(&kind, now)?;
+            detail["incomplete"] = json!(node.pressure_assembly.incomplete());
+            return Some(detail);
+        }
+        let actor_key = query_param(query, "actor")?;
         let actor = node.actors.actors.get(&actor_key)?;
         Some(actor_detail(
             actor,
@@ -385,6 +410,8 @@ fn ensure_node<'a>(
             last_seen: now,
             hardware: NodeHardwareState::new(now),
             actors: RuntimeState::new(now),
+            pressure: crate::runtime_pressure::RuntimePressure::default(),
+            pressure_assembly: crate::record_assembly::RecordAssembly::default(),
             output: NodeOutputState::default(),
             origin: stream.origin.clone(),
             label: stream.label.clone(),
@@ -567,6 +594,42 @@ fn prune(streams: &mut BTreeMap<String, FusedNode>, fresh: &StreamEvent, now: In
     }
 }
 
+/// Runtime detail has a separate 4 MiB budget; evict trends before current rows.
+fn prune_pressure(streams: &mut BTreeMap<String, FusedNode>, now: Instant) {
+    const BUDGET: usize = 4 * 1024 * 1024;
+    let mut bytes = 0;
+    for node in streams.values_mut() {
+        node.pressure_assembly.expire(now);
+        bytes += node.pressure.retained_bytes() + node.pressure_assembly.retained_bytes();
+    }
+    if bytes <= BUDGET {
+        return;
+    }
+    for node in streams.values_mut() {
+        node.pressure.clear_trends();
+    }
+    bytes = streams
+        .values()
+        .map(|node| node.pressure.retained_bytes() + node.pressure_assembly.retained_bytes())
+        .sum();
+    let mut oldest: Vec<_> = streams
+        .iter()
+        .map(|(key, node)| (key.clone(), node.last_seen))
+        .collect();
+    oldest.sort_by_key(|(_, seen)| *seen);
+    for (key, _) in oldest {
+        if bytes <= BUDGET {
+            break;
+        }
+        let node = streams.get_mut(&key).unwrap();
+        bytes = bytes.saturating_sub(
+            node.pressure.retained_bytes() + node.pressure_assembly.retained_bytes(),
+        );
+        node.pressure.evict();
+        node.pressure_assembly = Default::default();
+    }
+}
+
 #[derive(Serialize)]
 struct FusedSnapshot {
     totals: FusedTotals,
@@ -598,6 +661,7 @@ struct NodeCard {
     history: Vec<HardwareHistorySnapshot>,
     output: NodeOutputSnapshot,
     actor_summary: ActorSummarySnapshot,
+    runtime_pressure: Value,
     /// Aggregate-only roster rows; heavy per-actor detail lives behind the
     /// detail endpoint so snapshot payload stays independent of ring sizes.
     roster: Vec<RosterRow>,
@@ -757,6 +821,11 @@ fn node_card(node: &FusedNode, now: Instant) -> NodeCard {
             poisoned: totals.poisoned,
             uptime_ms: node.actors.uptime_ms,
             num_workers: node.actors.num_workers,
+        },
+        runtime_pressure: {
+            let mut pressure = node.pressure.snapshot(now);
+            pressure["incomplete"] = json!(node.pressure_assembly.incomplete());
+            pressure
         },
         roster,
     }
@@ -1487,6 +1556,13 @@ mod tests {
             &view,
             &new,
             0,
+            "runtime.actors",
+            actors_payload(0, json!([])),
+        );
+        ingest_json(
+            &view,
+            &old,
+            1,
             "runtime.actors",
             actors_payload(0, json!([])),
         );

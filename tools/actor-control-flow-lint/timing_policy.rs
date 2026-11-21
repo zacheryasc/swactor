@@ -265,8 +265,8 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "switchboard",
         "remote_shell::Service::request::{closure#0}",
         "swactor_engine::EngineHandle::timeout",
-        1,
-        "authenticated remote shell stream preamble read deadline",
+        2,
+        "authenticated remote shell stream preamble and optional correlated session opening frame read deadlines",
     ),
     timing(
         "switchboard",
@@ -286,8 +286,8 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "switchboard",
         "remote_shell::Service::local_session::{closure#0}::{closure#0}",
         "swactor_engine::EngineHandle::timeout",
-        1,
-        "private operator IPC opening request read deadline",
+        2,
+        "private operator IPC opening request and remote session-ID acknowledgment read deadlines",
     ),
     timing(
         "switchboard",
@@ -302,6 +302,44 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "swactor_engine::EngineHandle::timeout",
         1,
         "watchdog of each pinned external output read for local IPC liveness",
+    ),
+    // Switchboard's application-owned measurements perform bounded I/O against
+    // an authenticated remote daemon. These are cancellation/resource leases,
+    // not scheduling policy: passive admission comes from Lifecycle's typed tick.
+    timing(
+        "switchboard",
+        "observability::Observability::respond::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "receiver-enforced bounded echo/upload/download stream lease; expiry drops stream I/O and releases the responder permit",
+    ),
+    timing(
+        "switchboard",
+        "observability::Observability::serve_auxiliary::{closure#0}::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "authenticated auxiliary QUIC stream preamble plus response bound, including peers that open a stream but never send a complete request",
+    ),
+    timing(
+        "switchboard",
+        "observability::Observability::run_sample::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "absolute external sample resource lease spans connection setup and measurement; browser abandonment cannot retain streams or permits",
+    ),
+    timing(
+        "switchboard",
+        "observability::Observability::run_sample::{closure#0}::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        2,
+        "separate QUIC establishment and post-ready transfer measurement deadlines; no queued work or protocol retries",
+    ),
+    timing(
+        "switchboard",
+        "observability::Observability::probe_echo::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "two-second same-existing-connection daemon echo response deadline; timeout cancels stream I/O, never opens or retries a connection",
     ),
     timing(
         "switchboard",
@@ -1144,12 +1182,5 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "std::thread::sleep",
         1,
         "aggregate perf sample cadence, never a product timeout",
-    ),
-    timing(
-        "switchboard",
-        "trace_cli::wait_for_member",
-        "std::thread::sleep",
-        1,
-        "disposable trace member startup polling, bounded by its 20 s external launch deadline",
     ),
 ];

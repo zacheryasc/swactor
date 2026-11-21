@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Turn SWITCHBOARD_TRACE JSONL files into a readable terminal/HTML report.
 
-The trace is client-side: every frame boundary is timestamped. For a bulk
-transfer the useful picture is throughput over time and pauses (periods with
-no output). A pause is measured from the end of the previous local write to
-the arrival of the next chunk, so local stdout cost is not counted as a
-network/remote wait.
+Schema 2 requires a successful reliable footer and validates referenced client
+and operator metrics sidecars. Footer byte totals survive bounded-queue loss;
+lossy timelines retain ID-matched write samples but not pause/rate conclusions.
+Legacy event-only traces remain readable with explicitly unknown integrity.
+
+For complete bulk traces a pause runs from the previous local write's end to
+the next chunk's arrival, excluding local stdout cost from network/remote wait.
+Metrics counters are interval deltas; gauges are endpoints and maxima are
+lifetime values. Off and Basic never imply measured duration distributions.
 
 Round trips are a separate, narrower measure: one input frame paired with the
 next output chunk. They only make sense for request/response traces.
@@ -65,6 +69,7 @@ class ProbeSample:
     sent_wall_ms: float
     rtt_ms: float | None
     missed: bool
+    incomplete: bool = False
 
 
 @dataclass
@@ -84,7 +89,9 @@ class Trace:
     control_error: str | None = None
     probe_samples: list[ProbeSample] = field(default_factory=list)
     bench: dict | None = None
-    cell: dict | None = None
+    metrics: dict[str, dict] = field(default_factory=dict)
+    footer: dict | None = None
+    lossy: bool = False
     up_bytes: int = 0
     up_first_ms: float | None = None
     up_last_ms: float | None = None
@@ -126,7 +133,7 @@ class Trace:
 
     @property
     def payload_ms(self) -> float | None:
-        if self.first_recv_ms is None or self.last_recv_ms is None:
+        if self.lossy or self.first_recv_ms is None or self.last_recv_ms is None:
             return None
         return self.last_recv_ms - self.first_recv_ms
 
@@ -281,6 +288,7 @@ def load_probe(path: Path) -> list[ProbeSample]:
     raw = path.read_text()
     lines = raw.splitlines()
     events = []
+    partial = False
     for line_number, line in enumerate(lines, 1):
         line = line.strip()
         if not line:
@@ -289,10 +297,13 @@ def load_probe(path: Path) -> list[ProbeSample]:
             events.append(json.loads(line))
         except json.JSONDecodeError as error:
             if line_number == len(lines) and not raw.endswith("\n"):
+                partial = True
                 break
             raise SystemExit(f"{path}:{line_number}: invalid JSON: {error}") from error
     if not events:
         raise SystemExit(f"{path}: no events")
+    footer = validate_trace(events, path, partial)
+    lossy = bool(footer and footer["dropped_events"])
     origin = events[0]["t_ns"]
     wall_start_ns = None
     start_event_ms = 0.0
@@ -323,9 +334,12 @@ def load_probe(path: Path) -> list[ProbeSample]:
                 seq=seq,
                 sent_wall_ms=sent_wall,
                 rtt_ms=rtt,
-                missed=seq in missed or rtt is None,
+                missed=seq in missed or (rtt is None and not lossy),
+                incomplete=lossy,
             )
         )
+    if lossy and not samples:
+        raise SystemExit(f"{path}: probe event loss left no observable sent sequences")
     return samples
 
 
@@ -361,10 +375,57 @@ def control_rows(samples: list[ProbeSample], trace: Trace) -> list[dict]:
     return rows
 
 
+def validate_trace(events: list[dict], path: Path, partial: bool = False) -> dict | None:
+    header = events[0]
+    version = header.get("schema_version")
+    if version is None:
+        return None
+    try:
+        if version != 2 or header.get("dir") != "meta" or header.get("phase") != "start":
+            raise ValueError("unsupported trace header")
+        footer = events[-1]
+        if partial or len(events) < 3 or footer.get("phase") != "finish" or footer.get("dir") != "meta":
+            raise ValueError("missing final trace footer")
+        if footer["schema_version"] != 2 or footer["outcome"] not in {"success", "detached"} or footer["status"] != 0:
+            raise ValueError("unsuccessful trace footer")
+        for key in ("stdin_bytes", "stdout_bytes", "stderr_bytes", "attempted_events",
+                    "written_events", "dropped_events", "queue_capacity", "queue_high_water", "elapsed_ns"):
+            nonnegative(footer[key], key)
+        if footer["attempted_events"] != footer["written_events"] + footer["dropped_events"]:
+            raise ValueError("event accounting mismatch")
+        if footer["written_events"] != len(events) - 2:
+            raise ValueError("written event count mismatch")
+        if not footer["queue_capacity"] or footer["queue_high_water"] > footer["queue_capacity"]:
+            raise ValueError("invalid queue pressure")
+        if footer["t_ns"] != footer["elapsed_ns"] or header["t_ns"] != 0:
+            raise ValueError("invalid trace elapsed window")
+        identities = set()
+        chunks = set()
+        for event in events[1:-1]:
+            identity = nonnegative(event["event_id"], "event_id")
+            if identity in identities:
+                raise ValueError("duplicate event ID")
+            identities.add(identity)
+            timestamp = nonnegative(event["t_ns"], "t_ns")
+            nonnegative(event["bytes"], "bytes")
+            if timestamp > footer["elapsed_ns"] or event.get("phase") in {"start", "finish"}:
+                raise ValueError("invalid event window or duplicate metadata")
+            if event.get("dir") == "out" and event.get("phase") in {"recv", "written"}:
+                chunk = nonnegative(event["chunk_id"], "chunk_id")
+                key = (event.get("kind", "stdout"), event["phase"], chunk)
+                if key in chunks:
+                    raise ValueError("duplicate stream chunk ID")
+                chunks.add(key)
+        return footer
+    except (ValueError, KeyError, TypeError) as error:
+        raise SystemExit(f"{path}: invalid trace integrity: {error}") from error
+
+
 def load_trace(path: Path) -> Trace:
     raw = path.read_text()
     lines = raw.splitlines()
     events = []
+    partial = False
     for line_number, line in enumerate(lines, 1):
         line = line.strip()
         if not line:
@@ -374,6 +435,7 @@ def load_trace(path: Path) -> Trace:
         except json.JSONDecodeError as error:
             # A concurrent run may be appending its last line right now.
             if line_number == len(lines) and not raw.endswith("\n"):
+                partial = True
                 break
             raise SystemExit(f"{path}:{line_number}: invalid JSON: {error}") from error
     if not events:
@@ -381,16 +443,25 @@ def load_trace(path: Path) -> Trace:
 
     origin = events[0]["t_ns"]
     trace = Trace(path=path, name=path.stem)
-    cell_path = path.with_suffix(".cell.json")
-    if cell_path.exists():
-        try:
-            cell = json.loads(cell_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            cell = None
-        if isinstance(cell, dict):
-            trace.cell = cell
+    trace.footer = validate_trace(events, path, partial)
+    trace.lossy = bool(trace.footer and trace.footer["dropped_events"])
+    header = events[0]
+    if trace.footer:
+        events = [header, *sorted(events[1:-1], key=lambda event: event["t_ns"]), events[-1]]
+    references = [header.get(f"{role}_metrics") for role in ("client", "operator")]
+    if any(references):
+        if not trace.footer or not all(references) or not header.get("run_id"):
+            raise SystemExit(f"{path}: incomplete metrics references")
+        for role, reference in zip(("client", "operator"), references):
+            relative = Path(reference)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise SystemExit(f"{path}: metrics sidecar must be a relative bundle path")
+            trace.metrics[role] = load_metrics(path.parent / relative, role, header)
+        if trace.metrics["client"]["build"] != trace.metrics["operator"]["build"]:
+            raise SystemExit(f"{path}: client/operator build identity mismatch")
     pending_sent: deque = deque()
     unwritten: dict[str, deque] = {"stdout": deque(), "stderr": deque()}
+    chunks_by_id: dict[tuple[str, int], Chunk] = {}
     sent_chunks: list[Chunk] = []
 
     for event in events:
@@ -420,7 +491,10 @@ def load_trace(path: Path) -> Trace:
                 control = trace.info.get("control_trace")
                 trace.control_trace = str(control) if control else None
                 sweep = trace.info.get("sweep")
-                trace.bench = sweep if isinstance(sweep, dict) else None
+                trace.bench = (
+                    {key: sweep[key] for key in ("group", "mib", "size_bytes", "repeat", "repeats", "order")
+                     if key in sweep} if isinstance(sweep, dict) else None
+                )
         elif direction == "meta" and phase == "handshake":
             trace.handshake_ms = t_ms
         elif direction == "out" and phase == "open":
@@ -443,8 +517,11 @@ def load_trace(path: Path) -> Trace:
                     trace.stderr_bytes += size
                 else:
                     trace.stdout_bytes += size
-                unwritten.setdefault(kind, deque()).append(chunk)
-                if pending_sent:
+                if trace.footer:
+                    chunks_by_id[(kind, event["chunk_id"])] = chunk
+                else:
+                    unwritten.setdefault(kind, deque()).append(chunk)
+                if pending_sent and not trace.lossy:
                     sent_event, sent_t_ms = pending_sent.popleft()
                     pair = Pair(
                         index=len(trace.pairs),
@@ -461,9 +538,14 @@ def load_trace(path: Path) -> Trace:
                     )
                     trace.pairs.append(pair)
         elif direction == "out" and phase == "written":
-            queue = unwritten.get(kind)
-            if queue:
-                chunk = queue.popleft()
+            if trace.footer:
+                chunk = chunks_by_id.pop((kind, event["chunk_id"]), None)
+            else:
+                queue = unwritten.get(kind)
+                chunk = queue.popleft() if queue else None
+            if chunk is not None:
+                if t_ms < chunk.t_ms or size != chunk.bytes:
+                    raise SystemExit(f"{path}: invalid receive/write chunk pair")
                 chunk.t_written_ms = t_ms
         elif direction == "out" and phase == "exit":
             trace.exit_ms = t_ms
@@ -539,10 +621,27 @@ def load_trace(path: Path) -> Trace:
         trace.last_recv_ms = trace.up_last_ms
         trace.last_written_ms = None
         trace.write_total_ms = 0.0
+    if trace.footer:
+        for key in ("stdin_bytes", "stdout_bytes", "stderr_bytes"):
+            observed = getattr(trace, key)
+            exact = trace.footer[key]
+            if observed > exact or (not trace.lossy and observed != exact):
+                raise SystemExit(f"{path}: {key} footer disagrees with observed events")
+            setattr(trace, key, exact)
+        trace.up_bytes = trace.stdin_bytes
+        trace.exit_status = trace.footer["status"]
+    if trace.lossy:
+        trace.pauses = []
+        trace.up_pauses = []
+        trace.pairs = []
+        trace.probe_start_wall_ms = None
+        trace.probe_end_wall_ms = None
     return trace
 
 
 def pauses(trace: Trace, pause_ms: float) -> list[tuple[float, float, int]]:
+    if trace.lossy:
+        return []
     return sorted(
         (entry for entry in trace.pauses if entry[1] >= pause_ms),
         key=lambda entry: entry[1],
@@ -621,30 +720,160 @@ def median(values: list[float]) -> float | None:
     return statistics.median(usable) if usable else None
 
 
-KNOB_HELP = {
-    "workers": "Logical actor workers; each owns a queue and a core tick loop.",
-    "threads": "Tokio worker threads shared by the member's core drivers and engine tasks.",
-    "idle_poll_us": "How long an idle core parks before checking its queues again.",
-    "actor_budget": "Messages one actor may drain in one tick.",
-    "ingress_budget": "Envelopes drained from each ingress queue per tick.",
-    "channel_buffer": "Ring capacity before a worker channel spills into overflow.",
-    "max_blocking_threads": "Tokio blocking-pool limit for process I/O and samplers.",
-    "event_interval": "Tasks a Tokio worker may poll before checking the I/O driver.",
-    "global_queue_interval": "Tasks a worker may poll before checking Tokio's global queue.",
-}
+def nonnegative(value, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{label} must be a nonnegative integer")
+    return value
 
 
-def resource_cells(resources: dict, value: int | None) -> list[str]:
-    resource = (resources or {}).get(value) or {}
-    if resource.get("cpu_min") is None:
-        return []
-    cpu = f"{resource['cpu_min']:.0f}–{resource['cpu_max']:.0f}%"
-    runq = f"{resource['runq_min']:.0f}–{resource['runq_max']:.0f}"
-    rss = f"{human_bytes(resource['rss_min'])}–{human_bytes(resource['rss_max'])}"
-    return [cpu, runq, rss]
+def metric_rows(before: dict, after: dict, prefix: str = "") -> list[tuple[str, str]]:
+    """Subtract cumulative values, never gauges or lifetime maxima."""
+    if not isinstance(before, dict) or not isinstance(after, dict) or before.keys() != after.keys():
+        raise ValueError(f"{prefix}: snapshot fields changed")
+    rows = []
+    for key, end in after.items():
+        start = before[key]
+        name = f"{prefix}.{key}"
+        if key in {"level", "generation", "generation_end", "capture_start_ns",
+                   "capture_end_ns", "timing_available", "kind", "worker", "worker_id"}:
+            if key in {"kind", "worker", "worker_id"} and start != end:
+                raise ValueError(f"{name}: identity changed")
+            continue
+        if isinstance(end, dict) and "buckets" in end:
+            first, last = start["buckets"], end["buckets"]
+            if len(first) != 64 or len(last) != 64:
+                raise ValueError(f"{name}: histogram requires 64 buckets")
+            buckets = [nonnegative(b, name) - nonnegative(a, name) for a, b in zip(first, last)]
+            count = nonnegative(end["count"], name) - nonnegative(start["count"], name)
+            total = nonnegative(end["sum_ns"], name) - nonnegative(start["sum_ns"], name)
+            if min([count, total, *buckets]) < 0:
+                raise ValueError(f"{name}: histogram counter decreased")
+            if not count:
+                rows.append((name, "no samples (Detailed)"))
+                continue
+            bounds = []
+            for quantile in (0.50, 0.95, 0.99):
+                target = max(1, math.ceil(sum(buckets) * quantile))
+                accumulated = 0
+                bound = "unbounded"
+                for index, value in enumerate(buckets):
+                    accumulated += value
+                    if accumulated >= target:
+                        bound = "unbounded" if index == 63 else f"≤{1 << index} ns"
+                        break
+                bounds.append(f"p{round(quantile * 100)} {bound}")
+            rows.append((name, f"{count} samples · sum {total} ns · " + " · ".join(bounds)))
+        elif isinstance(end, dict):
+            rows.extend(metric_rows(start, end, name))
+        elif isinstance(end, list):
+            if not isinstance(start, list) or len(start) != len(end):
+                raise ValueError(f"{name}: snapshot membership changed")
+            if all(isinstance(entry, dict) for entry in end):
+                for index, (a, b) in enumerate(zip(start, end)):
+                    identity = b.get("kind", b.get("worker_id", b.get("worker", index)))
+                    rows.extend(metric_rows(a, b, f"{name}[{identity}]"))
+            else:
+                for a, b in zip(start, end):
+                    if nonnegative(b, name) < nonnegative(a, name):
+                        raise ValueError(f"{name}: counter decreased")
+        elif type(end) is int:
+            a, b = nonnegative(start, name), nonnegative(end, name)
+            if key in {"active", "num_workers"}:
+                rows.append((name, f"{a} → {b} (endpoint gauge)"))
+            elif "max" in key or key.startswith("peak_"):
+                if b < a:
+                    raise ValueError(f"{name}: lifetime maximum decreased")
+                rows.append((name, f"{a} → {b} (lifetime maximum, not window maximum)"))
+            elif "mean" in key or "p95" in key:
+                continue
+            else:
+                if b < a:
+                    raise ValueError(f"{name}: counter decreased")
+                rows.append((name, str(b - a)))
+        elif start != end:
+            raise ValueError(f"{name}: instrumentation changed")
+    return rows
 
 
+def load_metrics(path: Path, role: str, header: dict) -> dict:
+    try:
+        data = json.loads(path.read_text())
+        if data["schema_version"] != 1 or data["role"] != role or data["run_id"] != header["run_id"]:
+            raise ValueError("schema version, role or run ID mismatch")
+        identity = data["process"]
+        if nonnegative(identity["pid"], "pid") == 0 or not isinstance(identity["instance_id"], str) or not identity["instance_id"]:
+            raise ValueError("invalid process identity")
+        if not data["build"] or (header.get("build") is not None and data["build"] != header["build"]):
+            raise ValueError("build identity mismatch")
+        levels = data["metrics"]
+        for key in ("requested", "previous", "effective"):
+            if levels[key] not in {"off", "basic", "detailed"}:
+                raise ValueError(f"invalid metrics {key}")
+        level = levels["effective"]
+        if levels["request_origin"] not in {"default", "explicit"} or level != levels["requested"]:
+            raise ValueError("invalid requested/effective metrics level")
+        if header[f"{role}_metrics_level"] != level:
+            raise ValueError("header metrics level mismatch")
+        before, after = data["before"], data["after"]
+        for snapshot in (before, after):
+            if not isinstance(snapshot["engine"], dict) or not isinstance(snapshot["runtime"], dict):
+                raise ValueError("engine/runtime snapshot must be an object")
+            start = nonnegative(snapshot["capture_start_ns"], "capture_start_ns")
+            end = nonnegative(snapshot["capture_end_ns"], "capture_end_ns")
+            nonnegative(snapshot["wall_ns"], "wall_ns")
+            generation = nonnegative(snapshot["metrics_generation"], "metrics_generation")
+            if start > end:
+                raise ValueError("capture timestamps out of order")
+            runtime = snapshot["runtime"]
+            if runtime and (runtime.get("generation", generation) != generation
+                            or runtime.get("generation_end", generation) != generation):
+                raise ValueError("generation changed during capture")
+        elapsed = after["capture_start_ns"] - before["capture_start_ns"]
+        if elapsed <= 0 or before["capture_end_ns"] > after["capture_start_ns"]:
+            raise ValueError("measurement interval is not monotonic")
+        if before["metrics_generation"] != after["metrics_generation"]:
+            raise ValueError("metrics generation changed across interval")
+        capabilities = data["capabilities"]
+        for key in ("process_cpu", "rss", "threads", "runqueue", "backend"):
+            if type(capabilities[key]) is not bool:
+                raise ValueError(f"invalid capability {key}")
+        if not isinstance(capabilities["limitations"], list) or any(
+            not isinstance(item, str) for item in capabilities["limitations"]
+        ):
+            raise ValueError("invalid capability limitations")
+        rows = [("sample interval", f"{elapsed / 1e6:.3f} ms")]
+        first, last = before["process"], after["process"]
+        if capabilities["process_cpu"]:
+            cpu = 0
+            for key in ("cpu_user_ns", "cpu_system_ns"):
+                change = nonnegative(last[key], key) - nonnegative(first[key], key)
+                if change < 0:
+                    raise ValueError(f"{key}: counter decreased")
+                cpu += change
+            rows.append(("process CPU", f"{100 * cpu / elapsed:.2f}% (all threads)"))
+        for capability, key, label in (("rss", "rss_bytes", "RSS"), ("threads", "threads", "threads")):
+            if capabilities[capability]:
+                a, b = nonnegative(first[key], key), nonnegative(last[key], key)
+                text = f"{human_bytes(a)} → {human_bytes(b)}" if key == "rss_bytes" else f"{a} → {b}"
+                rows.append((label, text + " (endpoint gauges, not peaks)"))
+        if capabilities["runqueue"]:
+            change = nonnegative(last["runqueue_ns"], "runqueue_ns") - nonnegative(first["runqueue_ns"], "runqueue_ns")
+            if change < 0:
+                raise ValueError("runqueue counter decreased")
+            rows.append(("runqueue", f"{1000 * change / elapsed:.2f} ms/s"))
+        if level != "off":
+            rows.extend(metric_rows(before["engine"], after["engine"], "engine"))
+            rows.extend(metric_rows(before["runtime"], after["runtime"], "runtime"))
+        if capabilities["backend"]:
+            rows.append(("backend endpoint snapshot (independent instrumentation, not interval deltas)",
+                         json.dumps(after["backend"], sort_keys=True)))
+        data["rows"] = rows
         data["path"] = str(path)
+        return data
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise SystemExit(f"{path}: invalid {role} metrics sidecar: {error}") from error
+
+
 def useful_bytes(trace: Trace) -> int:
     """Dominant-direction bytes for bidirectional work: count an echo once."""
     output = trace.stdout_bytes + trace.stderr_bytes
@@ -847,6 +1076,28 @@ RESOURCE_NOTE = ("100% CPU = one occupied core; utilization may exceed 100%. Eac
                  "thread and do not establish saturation or causality.")
 
 
+def quality_lines(trace: Trace) -> list[str]:
+    probe_quality = (
+        ["Control probe event loss: only sequence-matched RTT samples and explicitly observed misses; "
+         "missing receive records are not counted as network misses."]
+        if any(sample.incomplete for sample in trace.probe_samples) else []
+    )
+    if trace.footer is None:
+        return probe_quality + ["Legacy integrity unknown; event-derived totals.",
+                "Tracing incurs clock/CPU overhead; no claim of unperturbed measurement."]
+    footer = trace.footer
+    return probe_quality + [
+        f"Trace integrity: {footer['written_events']} written / {footer['attempted_events']} attempted; "
+        f"{footer['dropped_events']} dropped; queue high-water {footer['queue_high_water']}/{footer['queue_capacity']}.",
+        "Exact byte totals are independent of event admission. "
+        + ("Observed-event charts incomplete; pause, throughput and residual conclusions suppressed."
+           if trace.lossy else "Complete event timeline."),
+        "Tracing incurs clock/queue/CPU overhead even with zero loss.",
+    ]
+
+
+def metrics_lines(trace: Trace) -> list[str]:
+    lines = []
     for role in ("client", "operator"):
         resource = resource_summary(trace, role)
         if resource is not None:
@@ -857,6 +1108,8 @@ RESOURCE_NOTE = ("100% CPU = one occupied core; utilization may exceed 100%. Eac
                          f'{fmt_value(resource["cpu_ms_per_mib"])} ms/MiB · '
                          f'{fmt_value(resource["cpu_percent"])}% · RSS {rss}')
     return lines or ["Process resources unavailable (no referenced sidecars)."]
+
+
 def resource_table(traces: list[Trace]) -> str:
     rows = []
     for trace in traces:
@@ -1191,101 +1444,36 @@ def work_section(traces: list[Trace]) -> str:
 
 
 def collect_sweeps(traces: list[Trace], pause_ms: float) -> list[dict]:
-    groups: dict[str, list[Trace]] = {}
-        if not trace.bench:
-            continue
-        group = str(trace.bench.get("group") or "sweep")
-        groups.setdefault(group, []).append(trace)
     sweeps = []
-    for group, members in groups.items():
-        cells: dict[tuple[str | None, int | None, int, int], list[Trace]] = {}
-        for trace in members:
     for runs_in_group in work_groups([trace for trace in traces if trace.bench]):
         first = runs_in_group[0]
         group = str(first.bench.get("group") or "sweep")
         direction, source = first.direction, first.source
+        sizes: dict[tuple[int, int], list[Trace]] = {}
+        for trace in runs_in_group:
             bench = trace.bench or {}
-            knob = str(bench["knob"]) if bench.get("knob") else None
-            knob_value = int(bench["knob_value"]) if bench.get("knob_value") is not None else None
-            mib = int(bench.get("mib") or 0)
-            size_bytes = int(bench.get("size_bytes") or trace.payload_bytes)
-            cells.setdefault((knob, knob_value, mib, size_bytes), []).append(trace)
+            key = (int(bench.get("mib") or 0), int(bench.get("size_bytes") or trace.payload_bytes))
+            sizes.setdefault(key, []).append(trace)
         rows = []
-        for (knob, knob_value, mib, size_bytes), runs in sorted(
-            cells.items(),
-            key=lambda item: (
-                item[0][0] is None,
-                item[0][0] or "",
-                item[0][1] or 0,
-                item[0][2],
-            ),
-        ):
+        for (mib, size_bytes), runs in sorted(sizes.items()):
             completion = [run.payload_ms for run in runs if run.payload_ms is not None]
-            cell_rows = [run.cell for run in runs if run.cell]
-            rows.append(
-                {
-                    "knob": knob,
-                    "knob_value": knob_value,
-                    "mib": mib,
-                    "bytes": size_bytes,
-                    "runs": len(runs),
-                    "completion_p50": median(completion),
-                    "completion_min": min(completion) if completion else None,
-                    "completion_max": max(completion) if completion else None,
-                    "wall_rate": median([run.rate_mib_s for run in runs if run.rate_mib_s]),
-                    "flow_rate": median([flow_rate(run, pause_ms) for run in runs]),
-                    "paused": median([paused_fraction(run, pause_ms) for run in runs]),
-                    "cpu_pct": median([row.get("cpu_pct") for row in cell_rows]),
-                    "runqueue_ms_per_s": median(
-                        [row.get("runqueue_ms_per_s") for row in cell_rows]
-                    ),
-                    "rss_bytes": median([row.get("rss_bytes") for row in cell_rows]),
-                }
-            )
-        first = members[0]
-        knob_values = sorted(
-            {row["knob_value"] for row in rows if row["knob_value"] is not None}
-        )
-        resources = {}
-        for value in knob_values:
-            cells_for_value = [
-                trace.cell
-                for trace in members
-                if (trace.bench or {}).get("knob_value") == value and trace.cell
-            ]
-            if not cells_for_value:
-                continue
-            cpu = [cell["cpu_pct"] for cell in cells_for_value if cell.get("cpu_pct") is not None]
-            runq = [
-                cell["runqueue_ms_per_s"]
-                for cell in cells_for_value
-                if cell.get("runqueue_ms_per_s") is not None
-            ]
-            rss = [cell["rss_bytes"] for cell in cells_for_value if cell.get("rss_bytes") is not None]
-            resources[value] = {
-                "cpu_min": min(cpu) if cpu else None,
-                "cpu_max": max(cpu) if cpu else None,
-                "runq_min": min(runq) if runq else None,
-                "runq_max": max(runq) if runq else None,
-                "rss_min": min(rss) if rss else None,
-                "rss_max": max(rss) if rss else None,
-            }
-        sweeps.append(
-            {
-                "group": group,
-                "direction": first.direction,
-                "source": first.source,
-                "knob": next((row["knob"] for row in rows if row["knob"]), None),
-                "knob_values": knob_values,
-                "resources": resources,
-                "rows": rows,
-                "sizes": [
-                    {"mib": row["mib"], "bytes": row["bytes"], "label": f"{row['mib']} MiB"}
-                    for row in rows
-                ],
-            }
-        )
+            rows.append({
+                "mib": mib,
+                "bytes": size_bytes,
+                "runs": len(runs),
+                "completion_p50": median(completion),
+                "completion_min": min(completion) if completion else None,
+                "completion_max": max(completion) if completion else None,
+                "wall_rate": median([run.rate_mib_s for run in runs]),
+                "flow_rate": median([flow_rate(run, pause_ms) for run in runs]),
+                "paused": median([paused_fraction(run, pause_ms) for run in runs]),
+            })
+        sweeps.append({
+            "group": group, "direction": direction, "source": source, "rows": rows,
             "run_paths": [str(run.path) for run in runs_in_group],
+            "sizes": [{"mib": row["mib"], "bytes": row["bytes"], "label": f"{row['mib']} MiB"}
+                      for row in rows],
+        })
     return sweeps
 
 
@@ -1301,6 +1489,8 @@ def sensitivity_rows(trace: Trace, pause_ms: float) -> list[tuple[float, int, fl
 
 
 def bucket_rates(trace: Trace, bucket_s: float) -> list[tuple[float, float]]:
+    if trace.lossy:
+        return []
     if not trace.chunks or trace.first_recv_ms is None or trace.last_recv_ms is None:
         return []
     if bucket_s <= 0:
@@ -1367,6 +1557,8 @@ def zero_seconds(trace: Trace) -> int:
 
 
 def verdict_lines(trace: Trace, pause_ms: float) -> list[str]:
+    if trace.lossy:
+        return ["Incomplete observed-event timeline; pause, throughput and residual conclusions suppressed."]
     if trace.interactive:
         probe = stats([pair.rtt_ms for pair in trace.pairs])
         word = "round trip" if probe["n"] == 1 else "round trips"
@@ -1408,6 +1600,9 @@ def verdict_lines(trace: Trace, pause_ms: float) -> list[str]:
 
 
 def phases(trace: Trace) -> list[tuple[str, float | None, str]]:
+    if trace.lossy:
+        return [("observed matched client writes", trace.write_total_ms,
+                 "incomplete sample; local, overlaps")]
     up = trace.direction == "up"
     tail_anchor = trace.last_written_ms if trace.last_written_ms is not None else trace.last_recv_ms
     rows = [
@@ -1460,6 +1655,8 @@ def time_parts(trace: Trace, pause_ms: float) -> dict | None:
 
 
 def apply_residuals(trace: Trace, baseline: Trace, window_ms: float) -> None:
+    if trace.lossy or baseline.lossy:
+        return
     baseline_pairs = [pair for pair in baseline.pairs if pair.wall_sent_ms is not None]
     for pair in trace.pairs:
         if pair.wall_sent_ms is None or not baseline_pairs:
@@ -1505,7 +1702,7 @@ def stream_summary(bytes_count: int, first: float | None, last: float | None,
 
 
 def direction_rows(trace: Trace, pause_ms: float) -> list[dict]:
-    if trace.direction != "both":
+    if trace.direction != "both" or trace.lossy:
         return []
     rows = []
     if trace.first_recv_ms is not None and trace.last_recv_ms is not None:
@@ -1571,20 +1768,6 @@ def control_text(trace: Trace) -> list[str]:
 
 
 def render_trace_text(trace: Trace, pause_ms: float, skip: int, expected: int | None) -> str:
-    if trace.cell:
-        cell = trace.cell
-        cpu = cell.get("cpu_pct")
-        runq = cell.get("runqueue_ms_per_s")
-        rss = cell.get("rss_bytes")
-        detail = []
-        if cpu is not None:
-            detail.append(f"daemon CPU {cpu:.0f}%")
-        if runq is not None:
-            detail.append(f"runqueue {runq:.0f} ms/s")
-        if rss is not None:
-            detail.append(f"RSS {human_bytes(rss)}")
-        if detail:
-            lines.append(f"  {'runtime':<11} {' · '.join(detail)}")
     loss = loss_summary(trace)
     quality = (f'loss {loss["dropped"]}/{loss["attempted"]} ({fmt_value(loss["percent"])}%)'
                if loss else "legacy integrity unknown")
@@ -1657,87 +1840,25 @@ def render_residual(traces: list[Trace], baseline: Trace, skip: int) -> str:
 def render_sweeps(sweeps: list[dict]) -> str:
     blocks = []
     for sweep in sweeps:
-        has_knob = bool(sweep.get("knob"))
-        title = f"sweep {sweep['group']} · {sweep['direction']} · {sweep['source']}"
-        if has_knob:
-            values = ", ".join(str(value) for value in sweep.get("knob_values") or [])
-            title += f" · {sweep['knob']}={{{values}}}"
-        lines = [title]
-        if has_knob and KNOB_HELP.get(str(sweep["knob"])):
-            lines.append(KNOB_HELP[str(sweep["knob"])])
-        lines.append("")
-
-        if has_knob:
-            show_paused = any((row["paused"] or 0) > 0 for row in sweep["rows"])
-            header = (
-                f"{'knob':>13} {'runs':>5} {'complete':>12} {'min–max':>23} "
-                f"{'rate':>11}"
-                + (f" {'paused':>7}" if show_paused else "")
+        header = (
+            f"{'size':>9} {'runs':>5} {'complete':>12} {'min–max':>23} "
+            f"{'wall':>11} {'flow':>11} {'paused':>7}"
+        )
+        lines = [f"sweep {sweep['group']} · {sweep['direction']} · {sweep['source']}",
+                 "", header, "-" * len(header)]
+        for row in sweep["rows"]:
+            completion = human_duration(row["completion_p50"])
+            spread = "-"
+            if row["completion_p50"] is not None and row["runs"] > 1:
+                spread = (f"{human_duration(row['completion_min'])} – "
+                          f"{human_duration(row['completion_max'])}")
+            paused = "-" if row["paused"] is None else f"{row['paused'] * 100:.0f}%"
+            lines.append(
+                f"{row['mib']:>7} MiB {row['runs']:>5} {completion:>12} "
+                f"{spread:>23} {fmt_rate(row['wall_rate']):>11} "
+                f"{fmt_rate(row['flow_rate']):>11} {paused:>7}"
             )
-            for mib in sorted({row["mib"] for row in sweep["rows"]}):
-                lines.append(f"{mib} MiB")
-                lines.append(header)
-                lines.append("-" * len(header))
-                for value in sweep.get("knob_values") or []:
-                    row = next(
-                        row
-                        for row in sweep["rows"]
-                        if row["mib"] == mib and row["knob_value"] == value
-                    )
-                    completion = human_duration(row["completion_p50"])
-                    spread = "-"
-                    if row["completion_p50"] is not None and row["runs"] > 1:
-                        spread = (
-                            f"{human_duration(row['completion_min'])} – "
-                            f"{human_duration(row['completion_max'])}"
-                        )
-                    paused = "-" if row["paused"] is None else f"{row['paused'] * 100:.0f}%"
-                    line = (
-                        f"{sweep['knob']}={value:<4} {row['runs']:>5} {completion:>12} "
-                        f"{spread:>23} {fmt_rate(row['wall_rate']):>11}"
-                    )
-                    if show_paused:
-                        line += f" {paused:>7}"
-                    lines.append(line)
-                lines.append("")
-            resources = sweep.get("resources") or {}
-            if resources:
-                header = f"{'knob':>13} {'CPU':>10} {'runqueue ms/s':>14} {'RSS':>20}"
-                lines.append("Member daemon cost")
-                lines.append(header)
-                lines.append("-" * len(header))
-                for value in sweep.get("knob_values") or []:
-                    cells = resource_cells(resources, value)
-                    if not cells:
-                        continue
-                    lines.append(
-                        f"{sweep['knob']}={value:<4} {cells[0]:>10} {cells[1]:>14} {cells[2]:>20}"
-                    )
-                lines.append(
-                    "CPU and runqueue cover the member process for the whole client "
-                    "session; CPU is all member threads."
-                )
-        else:
-            header = (
-                f"{'size':>9} {'runs':>5} {'complete':>12} {'min–max':>23} "
-                f"{'wall':>11} {'flow':>11} {'paused':>7}"
-            )
-            lines += [header, "-" * len(header)]
-            for row in sweep["rows"]:
-                completion = human_duration(row["completion_p50"])
-                spread = "-"
-                if row["completion_p50"] is not None and row["runs"] > 1:
-                    spread = (
-                        f"{human_duration(row['completion_min'])} – "
-                        f"{human_duration(row['completion_max'])}"
-                    )
-                paused = "-" if row["paused"] is None else f"{row['paused'] * 100:.0f}%"
-                lines.append(
-                    f"{row['mib']:>7} MiB {row['runs']:>5} {completion:>12} "
-                    f"{spread:>23} {fmt_rate(row['wall_rate']):>11} "
-                    f"{fmt_rate(row['flow_rate']):>11} {paused:>7}"
-                )
-        blocks.append("\n".join(lines).rstrip())
+        blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
 def render_text(
@@ -1751,14 +1872,9 @@ def render_text(
     sweeps = collect_sweeps(traces, pause_ms)
     if sweeps:
         blocks.append(render_sweeps(sweeps))
-    knob = bool(sweeps and sweeps[0].get("knob"))
-    if len(traces) > 1 and not knob:
     if len(traces) > 1 and not sweeps:
         blocks.append(render_comparison(traces, pause_ms, skip))
-    if knob:
-        blocks.append(render_trace_text(default_trace(traces), pause_ms, skip, expected))
-    else:
-        blocks.extend(render_trace_text(trace, pause_ms, skip, expected) for trace in traces)
+    blocks.extend(render_trace_text(trace, pause_ms, skip, expected) for trace in traces)
     residual = render_residual(traces, baseline, skip) if baseline else ""
     if residual:
         blocks.append(residual)
@@ -2055,17 +2171,9 @@ function drawProbeTimeline() {
   }
 }
 
-function median(values) {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a,b) => a-b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid-1] + sorted[mid]) / 2;
-}
-
 function drawSweeps() {
   (DATA.sweeps || []).forEach((sweep, index) => {
     const c = setup(`sweepChart${index}`); if (!c) return;
-    const runs = RUNS.filter(r => r.bench && r.bench.group === sweep.group && r.completion.length);
     const runs = RUNS.filter(r => sweep.run_paths.includes(r.path) && r.completion.length);
     if (!runs.length) return;
     const {ctx, w, h, pad} = c;
@@ -2074,10 +2182,7 @@ function drawSweeps() {
     const {xScale, yScale} = axes(ctx, w, h, pad, 0, x1, 0, y1,
       "seconds since first payload", "cumulative MiB");
     const sizeIndex = new Map(sweep.sizes.map((s, i) => [String(s.mib), i]));
-    const knobIndex = new Map((sweep.knob_values || []).map((v, i) => [String(v), i]));
-    const colorForRun = run => sweep.knob
-      ? COLORS[(knobIndex.get(String(run.bench.knob_value)) ?? 0) % COLORS.length]
-      : COLORS[(sizeIndex.get(String(run.bench.mib)) ?? 0) % COLORS.length];
+    const colorForRun = run => COLORS[(sizeIndex.get(String(run.bench.mib)) ?? 0) % COLORS.length];
     const drawRun = (run, alpha, width) => {
       ctx.strokeStyle = colorForRun(run);
       ctx.globalAlpha = alpha;
@@ -2086,25 +2191,7 @@ function drawSweeps() {
       for (const [t, mib] of run.completion) ctx.lineTo(xScale(t), yScale(mib));
       ctx.stroke();
     };
-    if (sweep.knob) {
-      for (const run of runs) drawRun(run, 0.12, 1);
-      const groups = new Map();
-      for (const run of runs) {
-        const key = `${run.bench.knob_value}:${run.bench.mib}`;
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(run);
-      }
-      for (const members of groups.values()) {
-        const medianMs = median(members.map(r => r.payload_ms).filter(Number.isFinite));
-        if (medianMs === null) continue;
-        const best = members.reduce((a, b) =>
-          Math.abs((a.payload_ms ?? Infinity) - medianMs) <=
-          Math.abs((b.payload_ms ?? Infinity) - medianMs) ? a : b);
-        drawRun(best, 0.9, 2);
-      }
-    } else {
-      for (const run of runs) drawRun(run, 0.65, 1.5);
-    }
+    for (const run of runs) drawRun(run, 0.65, 1.5);
     ctx.globalAlpha = 1;
   });
 }
@@ -2452,14 +2539,6 @@ def run_section(
             ("frames", f"{trace.frames:,}"),
             ("exit", exit_note(trace)),
         ]
-    if trace.cell:
-        cell = trace.cell
-        if cell.get("cpu_pct") is not None:
-            cards.append(("daemon CPU", f"{cell['cpu_pct']:.0f}%"))
-        if cell.get("runqueue_ms_per_s") is not None:
-            cards.append(("runqueue", f"{cell['runqueue_ms_per_s']:.0f} ms/s"))
-        if cell.get("rss_bytes") is not None:
-            cards.append(("RSS", human_bytes(cell["rss_bytes"])))
 
     card_html = "".join(
         f'<div class="card"><span>{html.escape(label)}</span><b>{html.escape(value)}</b></div>'
@@ -2526,6 +2605,7 @@ Probe pre-roll {html.escape(fmt_ms(trace.pre_sleep_ms))} and post-roll
 <section class="run">
   {identity_html}
   {verdict_html}
+  <p class="small">{html.escape(" ".join(quality_lines(trace)))}</p>
   <div class="cards">{card_html}</div>
   {detail_html}
   {direction_html}
@@ -2534,8 +2614,6 @@ Probe pre-roll {html.escape(fmt_ms(trace.pre_sleep_ms))} and post-roll
 
 
 def sweep_section(sweep: dict, index: int) -> str:
-    has_knob = bool(sweep.get("knob"))
-    show_paused = any((row["paused"] or 0) > 0 for row in sweep["rows"])
 
     def rows_html(rows: list[dict]) -> str:
         body = []
@@ -2561,91 +2639,14 @@ def sweep_section(sweep: dict, index: int) -> str:
 <th>wall rate</th><th>flow rate</th><th>paused</th></tr></thead>
 <tbody>{''.join(body)}</tbody></table></div>"""
 
-    def knob_rows_html(rows: list[dict]) -> str:
-        body = []
-        for row in rows:
-            completion = row["completion_p50"]
-            spread = "-"
-            if completion is not None and row["runs"] > 1:
-                low = human_duration(row["completion_min"])
-                high = human_duration(row["completion_max"])
-                spread = f"{low} – {high}"
-            paused = "-" if row["paused"] is None else f"{row['paused'] * 100:.0f}%"
-            cells = (
-                f"<td>{html.escape(sweep['knob'])}={row['knob_value']}</td>"
-                f"<td>{row['runs']}</td>"
-                f"<td>{html.escape(human_duration(completion))}</td>"
-                f"<td>{html.escape(spread)}</td>"
-                f"<td>{html.escape(fmt_rate(row['wall_rate']))}</td>"
-            )
-            if show_paused:
-                cells += f"<td>{html.escape(paused)}</td>"
-            body.append(f"<tr>{cells}</tr>")
-        header = (
-            "<th>knob</th><th>runs</th><th>completion p50</th><th>min–max</th>"
-            "<th>rate</th>"
-            + ("<th>paused</th>" if show_paused else "")
-        )
-        return f"""
-<div class="panel"><table>
-<thead><tr>{header}</tr></thead>
-<tbody>{''.join(body)}</tbody></table></div>"""
-
-    if has_knob:
-        blocks = []
-        for mib in sorted({row["mib"] for row in sweep["rows"]}):
-            rows = [row for row in sweep["rows"] if row["mib"] == mib]
-            blocks.append(f"<h3>{mib} MiB</h3>{knob_rows_html(rows)}")
-        resources = sweep.get("resources") or {}
-        if resources:
-            body = []
-            for value in sweep.get("knob_values") or []:
-                cells = resource_cells(resources, value)
-                if not cells:
-                    continue
-                body.append(
-                    f"<tr><td>{html.escape(sweep['knob'])}={value}</td>"
-                    f"<td>{html.escape(cells[0])}</td>"
-                    f"<td>{html.escape(cells[1])}</td>"
-                    f"<td>{html.escape(cells[2])}</td></tr>"
-                )
-            blocks.append(
-                "<h3>Member daemon cost</h3>"
-                '<div class="panel"><table>' 
-                "<thead><tr><th>knob</th><th>daemon CPU</th><th>runqueue (ms/s)</th><th>RSS</th></tr></thead>"
-                f"<tbody>{''.join(body)}</tbody></table></div>"
-                '<p class="small">Daemon CPU is the member process across all threads '
-                "over the whole client session; runqueue is summed across its threads.</p>"
-            )
-        tables = "".join(blocks)
-        description = (
-            f"Knob {html.escape(sweep['knob'])} = "
-            f"{', '.join(str(value) for value in sweep.get('knob_values') or [])}. "
-            f"{html.escape(KNOB_HELP.get(str(sweep['knob']), ''))} "
-            "Tables compare the knob at each payload size; values are medians across "
-            "repeats, the range is the payload-window min–max. Rate is payload bytes "
-            "over that window."
-            + (
-                " Paused is time in gaps at the threshold."
-                if show_paused
-                else ""
-            )
-            + " Faint lines are repeats; bold lines are the median repeat for each "
-            "knob and size."
-        )
-        legend_items = [
-            (f"{sweep['knob']}={value}", i)
-            for i, value in enumerate(sweep.get("knob_values") or [])
-        ]
-    else:
-        tables = rows_html(sweep["rows"])
-        description = (
-            f"{len(sweep['sizes'])} sizes · {sweep['direction']}"
-            f"{f' · {html.escape(sweep['source'])}' if sweep.get('source') else ''}. "
-            "Each line is one repeat; color is payload size. Values are medians "
-            "across repeats; the range is the payload-window min–max."
-        )
-        legend_items = [(size["label"], i) for i, size in enumerate(sweep["sizes"])]
+    tables = rows_html(sweep["rows"])
+    description = (
+        f"{len(sweep['sizes'])} sizes · {html.escape(sweep['direction'])}"
+        f"{f' · {html.escape(sweep['source'])}' if sweep.get('source') else ''}. "
+        "Each line is one repeat; color is payload size. Values are medians "
+        "across complete repeats; the range is the payload-window min–max."
+    )
+    legend_items = [(size["label"], i) for i, size in enumerate(sweep["sizes"])]
     legend = "".join(
         f'<span><i class="dot" style="background:{PALETTE[i % len(PALETTE)]}"></i>'
         f"{html.escape(label)}</span>"
@@ -2672,7 +2673,6 @@ def build_html(
     detail_trace = default_trace(traces)
     detail_label = trace_label(detail_trace)
     default_selected = detail_trace.name if len(traces) > 1 else "all"
-    is_knob = bool(sweeps and sweeps[0].get("knob"))
     has_pauses = pause_total(detail_trace, pause_ms)[0] > 0
     runs = []
     for trace in traces:
@@ -2681,8 +2681,12 @@ def build_html(
                 "name": trace.name,
                 "path": str(trace.path),
                 "label": trace_label(trace),
+                "direction": trace.direction,
+                "source": trace.source,
+                "incomplete": trace.lossy,
                 "interactive": trace.interactive,
-                "end": (trace.payload_ms or 0.0) / 1000.0,
+                "end": ((delta(trace.last_recv_ms, trace.first_recv_ms) or 0.0)
+                        if trace.lossy else (trace.payload_ms or 0.0)) / 1000.0,
                 "first": trace.first_recv_ms,
                 "payload_ms": trace.payload_ms,
                 "payload_bytes": trace.payload_bytes,
@@ -2719,8 +2723,8 @@ def build_html(
             {
                 "group": sweep["group"],
                 "sizes": sweep["sizes"],
-                "knob": sweep.get("knob"),
-                "knob_values": sweep.get("knob_values", []),
+                "direction": sweep["direction"],
+                "source": sweep["source"],
                 "run_paths": sweep["run_paths"],
             }
             for sweep in sweeps
@@ -2729,20 +2733,14 @@ def build_html(
     }
     payload = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     any_pairs = any(trace.pairs and trace.max_pending <= 1 for trace in traces)
-    if is_knob:
-        runs_html = (
-            "<h2>Detailed trace</h2>"
-            f'<p class="small">{html.escape(detail_label)}</p>'
-            f"{run_section(detail_trace, pause_ms, expected, show_identity=False)}"
-        )
-    elif sweeps:
+    if sweeps:
         runs_html = "".join(run_section(trace, pause_ms, expected) for trace in traces)
         runs_html = (
             f'<details class="runs"><summary>Individual runs ({len(traces)})</summary>'
             f"{runs_html}</details>"
         )
     else:
-        runs_html = run_section(traces[0], pause_ms, expected)
+        runs_html = "".join(run_section(trace, pause_ms, expected) for trace in traces)
     sweep_html = "".join(sweep_section(sweep, index) for index, sweep in enumerate(sweeps))
     work_html = "".join(work_section(group) for group in work_groups(traces))
     timeline_html = '<h2>Where did elapsed time go?</h2><p>Shared time axis across repeats separates fixed startup from payload-dependent cost.</p>'
@@ -2789,7 +2787,14 @@ control RTT by wall clock.</p>
         .replace("__SKIP__", str(skip))
     )
     bucket_label = f"{bucket_s:g} s" if bucket_s >= 1.0 else f"{bucket_s * 1000:g} ms"
-    if has_pauses:
+    if any(trace.lossy for trace in traces):
+        intro = (
+            "Observed-event charts incomplete for lossy runs. Exact byte totals remain valid; "
+            "pause, throughput and residual conclusions are suppressed. Flat segments in an "
+            "incomplete cumulative curve may be lost events, not stalls. Trace clock/queue/CPU "
+            "overhead exists even with zero event loss."
+        )
+    elif has_pauses:
         intro = (
             "Client frame boundaries from <code>SWITCHBOARD_TRACE</code>. Phases split "
             "startup, readiness, first byte, payload, and exit. A <b>pause</b> is a gap "
@@ -2822,11 +2827,11 @@ control RTT by wall clock.</p>
 <details class="event-diagnostics"><summary>Transfer shape, pauses and probe diagnostics</summary>
 <div id="cumulativeSection">
 <h2>Cumulative bytes and stalls</h2>
-<p>Cumulative payload in the detailed trace against time since the first
-payload frame. Each step is a frame in the measured direction. A flat segment
-is time with no bytes. Shaded bands are pauses ≥100 ms and ticks along the
-baseline are shorter pauses ≥{pause_ms:g} ms. A steep early curve that flattens
-shows a queue or source that ran out, not a lower average rate.</p>
+<p>Observed cumulative payload against time since the first observed payload
+frame. Each step is an observed frame in the measured direction. Only complete
+timelines support stall interpretation: a flat segment then means no bytes.
+For incomplete timelines it may instead mean lost events. Shaded bands are
+pauses ≥100 ms and ticks are shorter pauses ≥{pause_ms:g} ms, only for complete timelines.</p>
 <div class="panel chart"><canvas id="cumulative"></canvas></div>
 </div>
 <div id="flowSection">
@@ -2919,6 +2924,8 @@ def main() -> int:
         if not trace.control_trace:
             continue
         control_path = Path(trace.control_trace)
+        if not control_path.is_absolute():
+            control_path = trace.path.parent / control_path
         if not control_path.exists():
             trace.control_error = f"missing {control_path}"
             continue

@@ -17,7 +17,9 @@ The optional `demo-control` actor bridge receives `&swactor_engine::BlockingWork
 
 The control-plane page fuses machine stats, actor telemetry, and a 50-line
 stdout/stderr tail per node stream: node cards (CPU/GPU/net + actor rollup) →
-per-node actor roster and output cue → per-actor dossier.
+per-node actor roster and output cue → per-actor dossier. A stream's chosen label
+is its primary card and node title; the full node identity is available in the
+title tooltip, with a shortened identity used when no label exists.
 Pre-join provisioning output is keyed by run/node identity and merges into the
 worker's independently allocated telemetry lifetime once that run is observed.
 Myelin's explicit lifecycle observations keep idle managed workers live and move
@@ -25,6 +27,25 @@ stopped workers to the stale pool. Other streams become stale after silence
 beyond the liveness window. Superseded `life` generations are evicted immediately,
 and the stale pool is hard-capped at 50.
 The Rust type name is the actor's display name; its address is the unique key.
+
+`runtime.pressure` adds a read-only runtime card summary and a fixed seven-kind
+task roster. Click a task kind for compact active/churn gauges and bounded live
+trends. Lifetime counters, timing sums, fixed histogram buckets, detailed
+blocking/timer/core counters and sampling semantics live in disclosures.
+Off is unavailable; timing requires a stable Detailed epoch. Timing never
+changes the runtime instrumentation level. Live polls patch dashboard-owned
+regions in place, preserving the dossier and its ancestors, scroll position,
+focus, text selection and open disclosures; reading does not pause sampling.
+Each family is stale independently after eight seconds. Reordered/duplicate
+samples are rejected; counter regressions and epoch changes clear rate baselines.
+Task-group age starts only after an observed zero-to-active transition; last
+activity is sampled counter movement, not exact execution time or oldest-task
+age. Cancellation includes unfinished task drops and panic unwind.
+Chunked publications use `record_assembly::RecordAssembly`: one in-flight snapshot,
+at most 1 MiB / 129 chunks, three-second expiry, and visible incomplete coverage.
+The fleet emits `dashboard-fleet-render` with `{snapshot, stream}` after each
+render so application scripts registered with `page_script_urls` can decorate
+cards without owning a second fleet implementation.
 
 ## Routes
 
@@ -37,6 +58,7 @@ The Rust type name is the actor's display name; its address is the unique key.
 - `GET /view/fleet` — fused control-plane page (machine + actors per node)
 - `GET /api/view/fleet` — live/stale pools with per-node machine and roster snapshot
 - `GET /api/view/fleet/detail?stream=<node#life>&actor=<addr>` — bounded per-actor dossier detail (diet, history, sampled receipts)
+- `GET /api/view/fleet/detail?stream=<node#life>&task=<kind>` — read-only runtime task-group detail
 
 Every page carries the unified top navbar, built from the view and plugin-page registries at serve time. Pages include a `<!--swactor:nav-->` placeholder and the server substitutes the links, so registered telemetry views and application plugin pages appear automatically.
 
@@ -85,14 +107,22 @@ corrupted-observation oracle-negative test that minimizes a real history while
 keeping the failure identity.
 
 `crates/dashboard/examples/fuzz_browser_smoke.rs` starts the real HTTP
-listener on an ephemeral port, publishes one catalog-qualified actor frame and
-one process-output frame, and prints the actual URL. It is the harness for
-external rendered-page evidence; Rust snapshots and route tests do not claim
-DOM rendering by themselves.
+listener on an ephemeral port, publishes a catalog-qualified actor frame,
+process output and changing task-pressure samples, and prints the actual URL.
+It is the harness for external rendered-page evidence; Rust snapshots and route
+tests do not claim DOM rendering by themselves. Start it with
+`cargo run -p dashboard --example fuzz_browser_smoke`, open the printed fleet URL
+in a real browser, then evaluate `examples/fleet_reading_regression.js` in that
+page (for example through the browser driver's evaluate operation). Use a normal
+desktop viewport with a height around 800 px. The async regression reads actual
+UI state while real HTTP samples advance and fails if label-first titles, node
+identity, dossier/ancestor identity, scroll, selection, focus, disclosures,
+filtering or close/reopen behavior regress. It neither mocks HTTP nor calls the
+page's render functions.
 
 Exclusions: `demo-control` routes are delivered but deliberately not enabled;
 `RemoteTelemetry`/iroh adapters and hardware folds need their own real-resource
 evidence. SSE lag counts model tokio broadcast's power-of-two slot rounding;
-exact wall-clock scheduling is never claimed. The browser smoke proves the
-fleet page's nav, totals, node identity/label and actor count; it does not
-claim every interactive browser behavior.
+exact wall-clock scheduling is never claimed. The browser harness covers fleet
+identity and task-reading behavior; it does not claim every interactive browser
+behavior or transport instrumentation.

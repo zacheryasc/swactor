@@ -74,6 +74,52 @@ cancels the adapter, its readers, and ordered writers, including idle waits.
 state, callable from any thread. The `shutdown` method closes the endpoint via
 an engine-hosted task, blocking on a synchronous channel until completion.
 
+## Transport observations
+
+`driver.transport_observer()` returns a cloneable, synchronous `TransportObserver`.
+Membership/actor connections are registered automatically. Applications register
+shell and telemetry connections with `observer.register(&connection)` and retain
+the returned `ConnectionRegistration` for the connection's lifetime. The final
+guard removes its row; it does not explicitly close the application's connection.
+Multiple registrations of one connection share one generation and one snapshot
+row. A replacement connection or registration after the last guard drops gets a
+new monotonically allocated generation. Generations are scoped to the observer's
+lifetime and are independent of membership-cache generations.
+
+`observer.snapshot()` returns the complete registered roster, including registered
+closed connections marked disconnected. `observer.connection(generation)` returns
+that exact live connection for application-owned same-connection daemon echo;
+it never dials, reconnects, selects another peer connection, or starts tasks.
+The application owns echo authentication, dispatch, timeout and traffic budgets.
+
+The no-serde/no-UI snapshot types use documented iroh 1.4/noq 1.4 APIs:
+
+- `Connection::stats()` provides cumulative received/transmitted UDP payload
+  bytes, including QUIC overhead but excluding UDP/IP headers and relay framing.
+  These are transport bytes, not application payload or full physical-wire bytes.
+  Totals include retired paths; never sum only currently open paths for lifetime
+  connection totals.
+- Sent/lost counters are compatible QUIC packet counts, including MTU probes.
+  Off-path probes are excluded. Lost means declared lost, not proven loss.
+  Divide interval lost packets by interval sent packets, not by UDP datagrams;
+  validate connection generation, counter monotonicity and elapsed producer time.
+- `Connection::paths()` supplies typed local/remote addresses, open-path IDs and
+  the path selected for application data. Only the selected path determines
+  direct/relay classification; advertised/home relay addresses create no edges.
+- Selected-path RTT is the transport estimate (initially it may be its initial
+  estimate); MTU is the supported UDP payload size; congestion window is bytes.
+  Missing selection or closure makes those gauges unavailable, never zero.
+  `TransportAvailability` explicitly distinguishes available, no selected path,
+  connection closed and unsupported. Unknown/custom path kinds remain unknown.
+- `path_epoch` tracks changes observed in selected path ID or local/remote
+  addresses, including loss of selection. This is a **sampled** epoch: a path
+  switch away and back between observations is not detectable. Open paths and
+  statistics are concurrent reads, not a stop-the-world transaction.
+
+No observer tasks, probes, per-packet hooks, debug-string parsing, or history
+storage are introduced. Consumers own publication, monotonic timestamps, rates,
+freshness, bounded trends, and serialization.
+
 ## Event-driven cluster membership
 
 Myelin installs `TransportMembershipActor` rather than the timed SWIM actor.

@@ -143,7 +143,7 @@ impl Worker {
     /// worker never drives itself.
     pub fn try_tick(&mut self) -> bool {
         let wid = self.id;
-        self.stats.ticks.fetch_add(1, Ordering::Relaxed);
+        self.stats.count(&self.stats.ticks, 1);
         self.stats.record_queue_depths(
             self.transfer_rx.len() + self.deferred_transfers.len(),
             self.transfer_rx.overflow_len(),
@@ -154,7 +154,7 @@ impl Worker {
         // Fast idle path: only the infrequent reconciliation census can be due.
         // Between censuses this adds no actor iteration or allocation.
         if !self.has_work() {
-            let stats_started = Instant::now();
+            let stats_started = self.stats.control.start_timing();
             Self::publish_actor_stats(
                 self.id,
                 self.shared.stats_hook.get().map(Arc::as_ref),
@@ -164,11 +164,9 @@ impl Worker {
                     &mut self.last_activity_snapshot,
                     &mut self.last_census_snapshot,
                 ),
-                Instant::now(),
                 false,
             );
-            self.stats
-                .record_stats_hook(stats_started.elapsed().as_nanos() as u64);
+            self.stats.record_stats_hook(stats_started);
             return false;
         }
 
@@ -195,7 +193,7 @@ impl Worker {
         let _span = tracing::trace_span!("worker.tick", worker_id = wid.index()).entered();
 
         let mut did_work = false;
-        let t0 = Instant::now();
+        let t0 = self.stats.control.start_timing();
 
         // 1. Drain spawn queue → add actors to pool
         did_work |= Self::drain_spawns(
@@ -204,7 +202,7 @@ impl Worker {
             &tc,
             tc.config.worker_ingress_budget,
         );
-        let t1 = Instant::now();
+        let t1 = self.stats.control.start_timing();
 
         // 2. Drain retained transfers first, then the transfer queue → deliver
         // envelopes to actors or retain them until their mapped spawn installs.
@@ -215,7 +213,7 @@ impl Worker {
             &tc,
             tc.config.worker_ingress_budget,
         );
-        let t2 = Instant::now();
+        let t2 = self.stats.control.start_timing();
 
         // 3. Drain admin queue → inspect or mutate worker-owned slots before handlers
         did_work |= Self::drain_admin(
@@ -265,7 +263,7 @@ impl Worker {
                 did_work = true;
             }
         }
-        let t3 = Instant::now();
+        let t3 = self.stats.control.start_timing();
 
         #[cfg(feature = "tracing")]
         if processed > 0 {
@@ -284,7 +282,7 @@ impl Worker {
             &tc,
             tc.config.worker_ingress_budget,
         );
-        let t4 = Instant::now();
+        let t4 = self.stats.control.start_timing();
 
         // 7. Drain pending_local buffer → deliver to local actors
         let pending = pending_local.into_inner();
@@ -307,7 +305,7 @@ impl Worker {
             }
         }
 
-        let t5 = Instant::now();
+        let t5 = self.stats.control.start_timing();
 
         // 8. Publish cheap aggregate stats. Per-actor telemetry is emitted once
         // cleanup has made the worker transition complete.
@@ -321,31 +319,41 @@ impl Worker {
                 .store(mailbox_depth, Ordering::Relaxed);
             self.stats.record_mailbox_depth(mailbox_depth);
             self.stats
-                .messages_processed
-                .fetch_add(processed as u64, Ordering::Relaxed);
+                .count(&self.stats.messages_processed, processed as u64);
         }
 
-        let t6 = Instant::now();
+        let t6 = self.stats.control.start_timing();
         if did_work {
-            self.stats.busy_ticks.fetch_add(1, Ordering::Relaxed);
+            self.stats.count(&self.stats.busy_ticks, 1);
         }
-        self.stats
-            .record_tick_duration(t6.duration_since(t0).as_nanos() as u64);
-
-        // Record tick timing
-        let timing = TickTiming {
-            phase_us: [
-                t1.duration_since(t0).as_micros() as u64,
-                t2.duration_since(t1).as_micros() as u64,
-                t3.duration_since(t2).as_micros() as u64,
-                t4.duration_since(t3).as_micros() as u64,
-                t5.duration_since(t4).as_micros() as u64,
-                t6.duration_since(t5).as_micros() as u64,
-            ],
-            messages_processed: processed,
-            did_work,
-        };
-        self.stats.push_tick_timing(timing);
+        if let [
+            Some((generation, t0)),
+            Some((g1, t1)),
+            Some((g2, t2)),
+            Some((g3, t3)),
+            Some((g4, t4)),
+            Some((g5, t5)),
+            Some((g6, t6)),
+        ] = [t0, t1, t2, t3, t4, t5, t6]
+            && [g1, g2, g3, g4, g5, g6].iter().all(|g| *g == generation)
+            && self.stats.control.is_detailed_generation(generation)
+        {
+            self.stats
+                .record_tick_duration(generation, t6.duration_since(t0).as_nanos() as u64);
+            self.stats.push_tick_timing(TickTiming {
+                generation,
+                phase_us: [
+                    t1.duration_since(t0).as_micros() as u64,
+                    t2.duration_since(t1).as_micros() as u64,
+                    t3.duration_since(t2).as_micros() as u64,
+                    t4.duration_since(t3).as_micros() as u64,
+                    t5.duration_since(t4).as_micros() as u64,
+                    t6.duration_since(t5).as_micros() as u64,
+                ],
+                messages_processed: processed,
+                did_work,
+            });
+        }
 
         #[cfg(feature = "tracing")]
         if did_work {
@@ -360,7 +368,7 @@ impl Worker {
 
         // 9. Clean up poisoned and stopping actors before publishing per-actor
         if self.pool.has_vital_dirty() {
-            let stats_started = Instant::now();
+            let stats_started = self.stats.control.start_timing();
             Self::publish_actor_stats(
                 self.id,
                 shared.stats_hook.get().map(Arc::as_ref),
@@ -370,11 +378,9 @@ impl Worker {
                     &mut self.last_activity_snapshot,
                     &mut self.last_census_snapshot,
                 ),
-                t6,
                 did_work,
             );
-            self.stats
-                .record_stats_hook(stats_started.elapsed().as_nanos() as u64);
+            self.stats.record_stats_hook(stats_started);
         }
 
         // state, so observers see one complete transition.
@@ -394,7 +400,7 @@ impl Worker {
                 .store(self.pool.total_mailbox_depth(), Ordering::Relaxed);
         }
 
-        let stats_started = Instant::now();
+        let stats_started = self.stats.control.start_timing();
         Self::publish_actor_stats(
             self.id,
             shared.stats_hook.get().map(Arc::as_ref),
@@ -404,11 +410,9 @@ impl Worker {
                 &mut self.last_activity_snapshot,
                 &mut self.last_census_snapshot,
             ),
-            t6,
             did_work,
         );
-        self.stats
-            .record_stats_hook(stats_started.elapsed().as_nanos() as u64);
+        self.stats.record_stats_hook(stats_started);
 
         self.has_backlog = did_work;
         did_work
@@ -420,13 +424,14 @@ impl Worker {
         pool: &mut ActorPool,
         snapshot_buf: &mut Vec<ActorSnapshot>,
         deadlines: (&mut Option<Instant>, &mut Option<Instant>),
-        now: Instant,
         activity_possible: bool,
     ) {
         let (last_activity_snapshot, last_census_snapshot) = deadlines;
         let Some(hook) = hook else {
             return;
         };
+        // This clock drives observer publication cadence, not metrics timing.
+        let now = Instant::now();
         let census = last_census_snapshot
             .is_none_or(|last| now.duration_since(last) >= ACTOR_CENSUS_INTERVAL);
         let activity = activity_possible
@@ -775,18 +780,18 @@ impl ContextInner for WorkerContext<'_> {
     fn send_any(&self, addr: ActorAddress, msg: Box<dyn Any + Send>) -> Result<(), Error> {
         match self.tc.worker_of(&addr) {
             Some(w) if w == self.tc.worker_id() => {
-                self.stats.local_sends.fetch_add(1, Ordering::Relaxed);
+                self.stats.count(&self.stats.local_sends, 1);
                 self.pending_local.borrow_mut().push((addr, msg));
                 Ok(())
             }
             Some(w) => {
                 // Cross-worker: move the payload through shared memory.
-                self.stats.local_sends.fetch_add(1, Ordering::Relaxed);
+                self.stats.count(&self.stats.local_sends, 1);
                 self.tc.transfer_tx(w).send(Envelope::new(addr, msg));
                 Ok(())
             }
             None => {
-                self.stats.inbox_sends.fetch_add(1, Ordering::Relaxed);
+                self.stats.count(&self.stats.inbox_sends, 1);
                 self.tc.route_nonlocal(addr, msg)
             }
         }
@@ -1021,7 +1026,7 @@ impl ActorPool {
         match self.actors.get_mut(&addr) {
             Some(slot) => {
                 if !slot.stopping {
-                    stats.stops.fetch_add(1, Ordering::Relaxed);
+                    stats.count(&stats.stops, 1);
                 }
                 slot.stopping = true;
                 slot.mailbox.clear();
@@ -1089,7 +1094,7 @@ impl ActorPool {
                 }));
                 slot.started = true;
                 if start_result.is_err() {
-                    stats.panics.fetch_add(1, Ordering::Relaxed);
+                    stats.count(&stats.panics, 1);
                     eprintln!("swactor: actor {addr} panicked in on_start — poisoned");
                     #[cfg(feature = "tracing")]
                     tracing::error!(actor_addr = %addr, "actor.on_start_panicked");
@@ -1104,7 +1109,7 @@ impl ActorPool {
                     if !stops.is_empty() && stops.contains(&addr) {
                         drop(stops);
                         slot.stopping = true;
-                        stats.stops.fetch_add(1, Ordering::Relaxed);
+                        stats.count(&stats.stops, 1);
                         slot.mailbox.clear();
                         // Check for stop_with value
                         let mut sws = wctx.stop_with_values.borrow_mut();
@@ -1122,7 +1127,7 @@ impl ActorPool {
                         let (_, val) = sws.swap_remove(pos);
                         slot.exit_value = Some(val);
                         slot.stopping = true;
-                        stats.stops.fetch_add(1, Ordering::Relaxed);
+                        stats.count(&stats.stops, 1);
                         slot.mailbox.clear();
                         continue;
                     }
@@ -1143,7 +1148,7 @@ impl ActorPool {
                 // Intercept StopSignal (from external runtime.stop_actor)
                 if msg.is::<StopSignal>() {
                     slot.stopping = true;
-                    stats.stops.fetch_add(1, Ordering::Relaxed);
+                    stats.count(&stats.stops, 1);
                     slot.mailbox.clear();
                     #[cfg(feature = "tracing")]
                     tracing::info!(actor_addr = %addr, "actor.stop_requested");
@@ -1156,7 +1161,7 @@ impl ActorPool {
                         slot.exit_value = Some(sig.0);
                     }
                     slot.stopping = true;
-                    stats.stops.fetch_add(1, Ordering::Relaxed);
+                    stats.count(&stats.stops, 1);
                     slot.mailbox.clear();
                     break;
                 }
@@ -1166,10 +1171,10 @@ impl ActorPool {
                 }));
                 match result {
                     Ok(None) => {
-                        stats.type_mismatches.fetch_add(1, Ordering::Relaxed);
+                        stats.count(&stats.type_mismatches, 1);
                     }
                     Err(_) => {
-                        stats.panics.fetch_add(1, Ordering::Relaxed);
+                        stats.count(&stats.panics, 1);
                         slot.mailbox.clear();
                         eprintln!(
                             "swactor: actor {addr} panicked — poisoned, future messages will be discarded"
@@ -1211,7 +1216,7 @@ impl ActorPool {
                         }
                         drop(sws);
                         slot.stopping = true;
-                        stats.stops.fetch_add(1, Ordering::Relaxed);
+                        stats.count(&stats.stops, 1);
                         slot.mailbox.clear();
                         break;
                     }

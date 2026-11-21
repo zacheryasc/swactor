@@ -18,6 +18,7 @@ pub mod iroh_driver;
 #[cfg(feature = "data-plane")]
 pub mod stream_transport;
 pub mod telemetry_transport;
+pub mod transport_observation;
 
 #[cfg(feature = "data-plane")]
 pub use blob_transfer::{IrohBlobTransferReceiver, IrohBlobTransferSender};
@@ -45,6 +46,11 @@ pub use telemetry_transport::{
     spawn_pull_collector, spawn_pull_collector_to_actor, spawn_pull_server,
     spawn_subscription_writer, write_available_subscription, write_event, write_pull_request,
     write_subscription_until_closed,
+};
+
+pub use transport_observation::{
+    ConnectionRegistration, TransportAvailability, TransportCounters, TransportObserver,
+    TransportPathKind, TransportPathSnapshot, TransportSnapshot,
 };
 
 #[cfg(test)]

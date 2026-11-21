@@ -186,7 +186,7 @@ fn trusted_substrate_call(tcx: TyCtxt<'_>, owner: LocalDefId, callee: DefId, pat
     let caller = owner.to_def_id();
     if let Some(method) = backend_method(tcx, callee) {
         return match method.as_str() {
-            "spawn" => is_engine_method(tcx, caller, "TaskSpawner", "spawn")
+            "spawn" => is_engine_method(tcx, caller, "TaskSpawner", "spawn_labeled")
                 || is_engine_method(tcx, caller, "EngineHandle", "send_after")
                 || is_engine_method(tcx, caller, "EngineHandle", "send_every")
                 || is_named_item(tcx, caller, "swactor_engine", "core_driver", "install"),

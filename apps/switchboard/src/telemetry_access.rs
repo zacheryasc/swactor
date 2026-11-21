@@ -32,13 +32,13 @@ pub fn serve(
     engine: &EngineHandle,
     connection: Connection,
     endpoint: Arc<TelemetryEndpoint>,
-    operator: PublicKey,
-    is_operator: bool,
+    allowed_operator: Option<PublicKey>,
     slots: &Arc<Semaphore>,
+    observability: crate::observability::Observability,
 ) {
     // The operator only collects. A member serves only the authenticated operator,
     // even if other peers have been explicitly admitted to its actor transport.
-    if is_operator || connection.remote_id() != operator {
+    if allowed_operator != Some(connection.remote_id()) {
         connection.close(1u32.into(), b"operator telemetry access required");
         return;
     }
@@ -47,8 +47,11 @@ pub fn serve(
         return;
     };
     let engine = engine.clone();
+    let registration = observability.register_connection(&connection);
+    observability.serve_auxiliary(connection.clone());
     tasks.spawn(async move {
         let _permit = permit;
+        let _registration = registration;
         let result: Result<()> = async {
             let mut recv = engine
                 .timeout(REQUEST_TIMEOUT, connection.accept_uni())
@@ -102,6 +105,7 @@ pub fn collect(
     endpoint: Endpoint,
     peer: EndpointAddr,
     dashboard: DashboardHandle,
+    observability: crate::observability::Observability,
 ) -> Collector {
     let (cancel, mut cancelled) = watch::channel(());
     let (retry, mut retries) = watch::channel(());
@@ -123,6 +127,7 @@ pub fn collect(
             };
             let result = match connected {
                 Ok(Ok(connection)) => {
+                    let _registration = observability.register_connection(&connection);
                     let result = tokio::select! {
                         _ = cancelled.changed() => {
                             connection.close(0u32.into(), b"telemetry collection cancelled");

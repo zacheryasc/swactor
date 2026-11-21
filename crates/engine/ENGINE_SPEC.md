@@ -1,7 +1,7 @@
 # swactor engine — specification
 
 Id: 1
-Last modified: efdf2ea4bd9330831e814057ef2ccc7135d07d4c
+Last modified: a32b43af1e6bc31f088e762dd49e59727187b3c44646f5b582b6b86528f7c5ac
 Last reviewed: f8fc594b95871813a890b5d60f60dee505ef93bc
 > Any edit to this spec must update `Last modified` above to the current `git HEAD` commit.
 
@@ -152,3 +152,53 @@ The boundary, stated plainly:
 - Cross-process / cross-isolation delivery and serialization.
 - Specific protocols and codecs.
 - Provider adapters (e.g. the VastAI provider adapter) and their private runtimes / provider lifecycle.
+
+## 11. Shared runtime and engine metrics
+
+Every engine constructs one `EngineMetrics`, available through `Engine::metrics`,
+and adopts `Runtime::metrics_control()`. The single `Engine::new` constructor has
+no metrics option. `MetricsControl` starts at Basic and changes its level and
+generation atomically. Setting the same level is not a transition.
+
+- Off records no aggregate events, maxima, durations, or timing-ring entries.
+  Ownership/lifecycle bookkeeping continues, so enabling observation exposes
+  actual active work rather than subtracting recorded creation/completion counts.
+- Basic records task starts, polls, completion, cancellation, active/peak-active;
+  blocking submission/start/completion/panic/discard/active; timer arm/fire/cancel;
+  per-core polls/busy/idle/parks; runtime ticks/messages and queue/mailbox pressure.
+  There are no metrics clock reads or timing samples at Basic.
+- Detailed adds first-poll wait, each poll's run, pending intervals, successful
+  task lifetime, blocking queue/run, timer lateness, core park and runtime tick
+  distributions. Both duration boundaries must be Detailed in the same generation;
+  a transition through another level invalidates an in-flight sample.
+
+Seven fixed task kinds are the complete aggregate roster: node, client,
+shell-session, telemetry, dashboard, transport and other. No dynamic label or
+per-task identity registry is allocated. Task wrapping is inline in the backend's
+single task allocation. Cancellation means dropping before completion, including
+panic unwinds. Per-poll samples are retained for cancelled tasks.
+
+Histograms have 64 cumulative power-of-two nanosecond buckets: bucket zero [0,1],
+bucket i (2^(i-1),2^i], and an unbounded final bucket. Snapshots expose count,
+sum and buckets; percentile helpers return bounds, not interpolated precision.
+Percentile ranks use the ceiling of count times percentile divided by 100,
+without intermediate overflow; zero selects the first sample and values above
+100 select the last. Empty distributions have no percentile bounds.
+Existing runtime recent-tick consumers remain separate from non-destructive
+cumulative snapshots and only receive samples from the current Detailed epoch.
+
+Snapshots include capture-start/end monotonic timestamps, effective level,
+start/end generation and timing availability. They are concurrent observations,
+not transactions. Reject interval arithmetic when generations differ or change
+between samples. Off values are unavailable, not measured zeros; old cumulative
+timing must not be displayed as current outside stable Detailed capture.
+Active values are gauges; peak-active and queue/mailbox/timer maxima are lifetime
+maxima, never interval deltas. Cumulative count identities need not hold during
+concurrent capture or across level transitions.
+
+`TaskSpawner::diagnostic`, `EngineHandle::diagnostic` and
+`BlockingWorkSender::diagnostic` exclude profiler/writer/sampler work from engine
+aggregates without changing task ownership or joined-thread safety. Diagnostic
+handles also exclude timers and intervals. OS process cost still includes that
+work. Backend-native metrics declare availability and independent instrumentation;
+unsupported backend defaults are not measured zeros.

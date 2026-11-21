@@ -178,6 +178,8 @@ impl ExecutionBackend for TokioBackend {
                 .collect();
             BackendMetrics {
                 kind: "tokio",
+                available: true,
+                instrumentation: "backend-native; independent of shared metrics level",
                 workers,
                 alive_tasks: metrics.num_alive_tasks(),
                 global_queue_depth: metrics.global_queue_depth(),
