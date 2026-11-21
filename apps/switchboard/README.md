@@ -119,38 +119,104 @@ both operator and member before using `exec`; older nodes reject it.
 
 ### Latency and transfer tracing
 
-`trace` runs the normal client, writes one JSONL trace, and generates an HTML
-report. It prints the report path and never opens a browser. `--out PATH` names
 the report; the trace is the same path with a `.jsonl` extension. The default is
 `$TMPDIR/switchboard-trace.html`, so runs overwrite each other unless you choose
 a path; there is no trace archive, index, or retention pass. A control probe
 writes `<stem>.probe.jsonl` beside the trace.
+`switchboard trace <computer>` is the default performance workflow: a fixed
+16, 64, 256 MiB size sweep, interleaved over three repeats (nine transfers).
+It runs the normal client and builds one HTML report, printing a compact summary
+and artifact paths without opening a browser. Choose `--mib LIST` sizes that give
+several seconds of actual transfer on your target, excluding probe pre/post
+sleeps. The defaults are a starting point, not a duration guarantee; there is no
+adaptive sizing, automatic retry, or performance gate. A tiny functional transfer
+is not an adequate scaling study. Sizes and rates use **MiB and MiB/s**, not megabits.
+
+`--out PATH` names the report. Each sweep run has its own size/repeat-named JSONL
+beside it; a single-session trace uses the report path with a `.jsonl` extension.
+Defaults go under a unique `target/trace/<run>/` directory
+(`SWITCHBOARD_TRACE_DIR` overrides the root). Existing artifacts are never
+overwritten. Versioned client/operator snapshots live in each trace's
+`<stem>.client.metrics.json` and `<stem>.operator.metrics.json` sidecars;
+a control probe writes `<stem>.probe.jsonl`. Complete raw data stays in these
+artifacts, not a giant visible cost-field dump.
 
 ```sh
-switchboard trace exec linux-demo -- cat /remote/file
-switchboard trace workload linux-demo --out /tmp/download.html  # 16 MiB download
-switchboard trace workload linux-demo --direction up  # upload, remote count check
-switchboard trace workload linux-demo --direction both
-switchboard trace workload linux-demo --source zero    # no remote disk
+switchboard trace linux-demo                           # default performance sweep
+switchboard trace linux-demo --mib 64,256,1024 --repeat 3 --out /tmp/sweep.html
+switchboard trace sweep linux-demo --direction up      # explicit sweep spelling
+switchboard trace linux-demo --source zero --probe     # sweep without remote disk
+switchboard trace connect linux-demo                   # one interactive session
+switchboard trace exec linux-demo -- cat /remote/file  # one command
+switchboard trace workload linux-demo --out /tmp/download.html  # one 16 MiB download
+switchboard trace workload linux-demo --direction up   # upload, remote count check
+switchboard trace workload linux-demo --direction both # upload and echo
 switchboard trace workload linux-demo --source paced --block 65536 --gap-ms 10
-switchboard trace workload linux-demo --probe          # add a control session
-switchboard trace workload linux-demo --label loopback # local-member baseline
-switchboard trace sweep linux-demo --mib 1,4,16 --repeat 3 --out /tmp/sweep.html
+switchboard trace --help
 ```
 
-`sweep` runs the sizes interleaved by repeat, writes one JSONL per run beside
-the report, and builds one HTML report. Its top section is a completion-curve
-chart over all repeats plus a per-size table of completion p50/range, wall
-rate, flow rate, and paused share. The detailed charts default to the largest
-first repeat; the selector exposes all runs. Use it for scaling questions, not
-for a single transfer diagnosis.
+The shorthand accepts sweep and workload options. Explicit `connect`, `exec`, and
+`workload` retain single-session behavior; use `trace sweep <computer>` if the
+computer name is a reserved command (`connect`, `exec`, `workload`, `sweep`, `probe`).
+Sizes are sorted/deduplicated and interleaved by repeat, not exhausted one size at
+a time. Compare compatible direction/source/workload groups, never pool unlike work.
+
+The report separates scaling, client versus operator resource cost, elapsed
+phases, work performed, and instrumentation completeness:
+
+- **Resources:** process CPU milliseconds, CPU milliseconds per MiB, average CPU
+  utilization, and RSS before → after with its change, associated with sizes and
+  repeats. 100% CPU means one occupied core; processes can exceed 100%. Each
+  process uses its own measured interval. RSS is endpoint memory, not allocations
+  or a peak; thread counts and lifetime maxima are not resource summaries.
+- **Elapsed phases:** a horizontal timeline places connect/handshake, request,
+  readiness, first byte, payload, and exit in temporal order. Local writes have a
+  separate overlapping lane, not an added sequential phase. Compare fixed startup
+  overhead with payload-dependent time.
+- **Activity:** a compact family-grouped table compares median counts by size,
+  with total/per-MiB selection and expandable repeats. Tasks created/completed,
+  runtime messages and busy/idle polls, blocking submissions/completions, and timer
+  arms/fires/cancellations remain separately attributed to client and operator.
+  All-zero rows are omitted; unavailable instrumentation is not zero. Poll counts
+  are not useful-work counts, and their ratio to messages is not an efficiency verdict.
+- **Execution:** active task-category charts show accumulated poll-run milliseconds
+  by size, median and repeat range, with total/per-MiB selection. Categories remain
+  node, client, shell session, telemetry, dashboard, transport, and other.
+  Blocking-run and runtime-tick time have separate charts. These elapsed spans
+  overlap each other and process CPU: do not sum them or call them attributed CPU.
+- **Delay:** horizontal percentile-range candles separate client/operator and sizes
+  for task first-poll wait, blocking queue wait, and timer lateness. Boxes span
+  p25–p75 with p50, p5–p95 whiskers, a p99 marker, and sample count. The default pools
+  compatible histogram bucket counts across repeats, not percentiles; selecting a
+  repeat shows its distribution. Estimates are bucket-bounded, not exact, and small
+  or empty samples need caution. Optional task pending time is “Waiting, not
+  necessarily contention”: it may be normal network/input waiting.
+
+Per-MiB normalization uses exact measured useful bytes from the reliable footer:
+download stdout + stderr, upload stdin, or the larger of those two totals for
+bidirectional sessions (dominant-direction bytes, counting an equal echo once).
+This applies to single sessions too and is independent of event loss, configured
+payload size, and total wire traffic. Median run totals and pooled event percentiles
+answer different questions; diagnostics expand in place.
 
 One process-level knob can be swept the same way:
+measurement lease at a time. Basic records counters without timing distributions;
+Off has no engine/runtime interval metrics. Compact run metadata distinguishes
+recording level, capability availability, “no Detailed samples,” and “Detailed
+unavailable.” Unsupported recording configurations return an error, not a silent fallback.
 
 ```sh
 switchboard trace sweep --knob threads=1,2,4 --mib 1,4,16 --repeat 3 \
   --out /tmp/threads.html
 ```
+Frame events use a bounded nonblocking queue and dedicated writer. Event loss is
+a separate measurement: dropped count and percentage of attempted events, tied
+to the affected run/repeat rather than hidden inside a sweep median. Queue
+pressure/high-water details live in diagnostics. Exact byte checks remain valid
+independently of event admission, but missing events invalidate pause,
+throughput-shape, and residual conclusions that require a complete timeline.
+Safe matched samples may remain; observed-event charts are labeled incomplete.
+Zero loss does not mean zero tracing overhead: clocks, queues, and writer CPU cost time.
 
 With `--knob`, the sweep starts a disposable local member for each value, joins
 the operator the CLI already uses, runs the same cells, and removes the member.
@@ -161,6 +227,19 @@ client session, setup included). Supported knobs are `workers`, `threads`,
 `max_blocking_threads`, `event_interval`, and `global_queue_interval`. Values
 run in blocks, not interleaved across restarts, so compare repeat spread before
 treating a difference as real.
+Resource costs bracket the connection/session, not only the payload. Client and
+operator have different measurement intervals and independent clocks. Process CPU
+includes diagnostic OS threads; engine aggregates exclude diagnostic workers.
+Operator measurements include concurrent unrelated activity and probe traffic;
+probe child resources are not captured. These are not exclusive workload costs.
+Process averages can hide a saturated thread; scaling symptoms do not establish
+CPU saturation or causal operations. Finer attribution needs finer instrumentation.
+Counters, timing sums, and histogram buckets use validated before/after deltas;
+gauges use endpoints. Lifetime maxima cannot be subtracted into interval maxima.
+Unsupported resource fields are disclosed and omitted, not zero-filled; process-wide
+runqueue is unavailable because per-thread snapshots lose exited-thread cost.
+Hardware/member capture and knob sweeps are outside this pipeline. Prior native
+verification was Linux-only, not a guarantee of native non-Linux recording support.
 
 `workload` uses POSIX `sh`, `yes`, `head`, `wc`, `sleep`, and `cat` on the remote host.
 The download sources are a generated text file, `/dev/zero`, a generator pipe,
@@ -169,8 +248,8 @@ remote verify the byte count. Bidirectional runs a remote `cat` echo. Every run
 records schema-versioned metadata (direction, source, expected bytes, client
 build, control trace) in the JSONL.
 
-The terminal and HTML reports separate client connect/handshake, remote
-readiness, first byte, payload window, and exit; they also report throughput and
+The phase timeline separates client connect/handshake, request, remote
+readiness, first byte, payload window, and exit. Expanded diagnostics include throughput and
 pauses (gaps in the measured direction of ≥20 ms after the previous write), with
 the longest pause and a sensitivity table. Round trips (one input frame to the
 next output chunk) are only meaningful for request/response sessions; a bulk

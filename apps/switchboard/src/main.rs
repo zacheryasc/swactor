@@ -96,21 +96,25 @@ const HELP: &str = "Switchboard — a standalone swactor node\n\
 Usage: switchboard [identity] [OPTIONS]\n\
        switchboard connect <computer>\n\
        switchboard exec <computer> -- <program> [args...]\n\
+       switchboard trace <computer> [--mib 16,64,256] [--repeat N] [workload options]\n\
        switchboard trace connect <computer> [--out PATH]\n\
        switchboard trace exec <computer> [--out PATH] -- <program> [args...]\n\
        switchboard trace workload <computer> [--out PATH] [--mib N] [--direction ...] [--source ...] [--probe]\n\
-       switchboard trace sweep <computer> [--mib 1,4,16] [--repeat N] [--out PATH]\n\
+       switchboard trace sweep <computer> [--mib 16,64,256] [--repeat N] [--out PATH]\n\
        switchboard trace sweep [--mib 1,4,16] [--repeat N] --knob NAME=V1,V2 [--out PATH]\n\
        switchboard forget-name <computer>\n\
   connect COMPUTER         Open an interactive terminal (redirected I/O uses ordinary pipes)\n\
   exec COMPUTER -- PROGRAM [ARG...]  Execute directly with byte-exact pipes (no shell expansion)\n\
+  trace COMPUTER           Default performance sweep: 16,64,256 MiB, 3 interleaved repeats\n\
   trace connect COMPUTER   Run the real client, keep a trace, and show its report\n\
   trace exec COMPUTER -- PROGRAM [ARG...]  Byte-exact exec with a trace and report\n\
   trace workload COMPUTER [--mib N] [--direction ...] [--source ...] [--probe]\n\
                                               Run a deterministic transfer workload\n\
                                               Reports default to $TMPDIR/switchboard-trace.html\n\
   trace sweep COMPUTER [--mib LIST] [--repeat N]\n\
-                                              Interleaved size sweep with one report\n\
+                                              Same sweep, explicit command; sizes are fixed, not adaptive\n\
+                                              Choose sizes for several seconds of transfer, excluding probe sleeps\n\
+  trace --help             Show all sweep/workload options (rates in MiB/s)\n\
   trace sweep --knob NAME=V1,V2 [--mib LIST] [--repeat N]\n\
                                               Restart a disposable member per knob\n\
                                               value; group the sweep by it\n\

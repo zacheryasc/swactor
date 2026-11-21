@@ -22,6 +22,7 @@ use crate::trace_member::CellStats;
 
 const USAGE: &str = "\
 usage:
+  switchboard trace <computer> [sweep options] [workload options]
   switchboard trace connect <computer> [--out PATH]
   switchboard trace exec <computer> [--out PATH] -- <program> [args...]
   switchboard trace workload <computer> [options]
@@ -33,7 +34,7 @@ options:
                              extension (default: <temp>/switchboard-trace.html)
 
 sweep options:
-  --mib LIST                 comma-separated payload sizes (default 1,4,16)
+  --mib LIST                 comma-separated MiB sizes (default 16,64,256)
   --repeat N                 repeats per size, interleaved (default 3)
   --knob NAME=V1,V2          restart a disposable local member for each value
                              and group the sweep by it (omit <computer>);
@@ -43,13 +44,17 @@ sweep options:
                              global_queue_interval
 
 workload options:
-  --mib N                    payload size (default 16)
+  --mib N                    single workload size in MiB (default 16)
   --direction down|up|both   default down
   --source file|zero|generator|paced   default file (down only)
   --block BYTES --gap-ms MS  paced source (down only)
   --label TEXT               label stored in trace metadata
   --probe                    run a control probe alongside the workload
 
+The default is a size sweep: 16,64,256 MiB, interleaved over 3 repeats.
+Choose sizes giving several seconds of transfer, excluding probe sleeps;
+sizes are fixed, not adaptive. Rates are MiB/s, not megabits/s.
+Use explicit sweep for computers named connect, exec, workload, sweep, or probe.
 workload uses POSIX sh, yes, head, wc, sleep, and cat on the remote host.";
 
 const WORKLOAD_MIB: u64 = 16;
@@ -379,7 +384,7 @@ impl SweepOptions {
             }
             index += 1;
         }
-        let mut sizes = sizes.unwrap_or_else(|| vec![1, 4, 16]);
+        let mut sizes = sizes.unwrap_or_else(|| vec![16, 64, 256]);
         sizes.sort_unstable();
         sizes.dedup();
         ensure!(!sizes.is_empty(), "sweep needs at least one size");
@@ -439,8 +444,27 @@ struct WorkloadPlan {
 
 #[cfg(not(test))]
 pub fn run(args: Vec<String>, mut runner: impl FnMut(RunSpec) -> Result<i32>) -> Result<i32> {
+/// Explicit commands stay reserved; any other non-option target starts a sweep.
+fn sweep_args(args: &[String]) -> Option<&[String]> {
+    match args.first().map(String::as_str) {
+        Some("sweep") => Some(&args[1..]),
+        Some("connect" | "exec" | "workload" | "probe") | None => None,
+        Some(target) if target.starts_with('-') => None,
+        Some(_) => Some(args),
+    }
+}
+
+    if let Some(args) = sweep_args(&args) {
+        let mut options = SweepOptions::parse(args)?;
+        options.workload.metrics = metrics;
+        return sweep(options, &mut runner);
+    }
     match args.as_slice() {
         [] => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        [flag] if flag == "--help" || flag == "-h" => {
             println!("{USAGE}");
             Ok(0)
         }
@@ -471,10 +495,7 @@ pub fn run(args: Vec<String>, mut runner: impl FnMut(RunSpec) -> Result<i32>) ->
             let options = WorkloadOptions::parse(rest)?;
             workload(target.clone(), options, &mut runner)
         }
-        [command, rest @ ..] if command == "sweep" => {
             let options = SweepOptions::parse(rest)?;
-            sweep(options, &mut runner)
-        }
         _ => bail!("{USAGE}"),
     }
 }
@@ -1349,12 +1370,68 @@ mod tests {
     }
 
     #[test]
-    fn sweep_options_default_to_one_four_sixteen_thrice() {
+    fn sweep_options_default_to_sixteen_sixty_four_two_fifty_six_thrice() {
         let options = SweepOptions::parse(&[]).unwrap();
         assert_eq!(options.target, None);
-        assert_eq!(options.sizes, vec![1, 4, 16]);
+        assert_eq!(options.sizes, vec![16, 64, 256]);
         assert_eq!(options.repeat, 3);
-        assert_eq!(options.workload.mib, 1);
+        assert_eq!(options.workload.mib, 16);
+    }
+
+    #[test]
+    fn shorthand_and_explicit_sweep_use_the_same_options() {
+        let shorthand = args(&[
+            "host", "--mib", "64,16", "--repeat", "2", "--direction", "up",
+        ]);
+        let explicit = args(&[
+            "sweep", "host", "--mib", "64,16", "--repeat", "2", "--direction", "up",
+        ]);
+        assert_eq!(sweep_args(&shorthand), sweep_args(&explicit));
+        let options = SweepOptions::parse(sweep_args(&shorthand).unwrap()).unwrap();
+        assert_eq!(options.target.as_deref(), Some("host"));
+        assert_eq!(options.sizes, vec![16, 64]);
+        assert_eq!(options.repeat, 2);
+        assert_eq!(options.workload.direction, Direction::Up);
+        assert_eq!(options.workload.source, None);
+    }
+
+    #[test]
+    fn default_target_dispatch_runs_nine_interleaved_transfers() {
+        let values = args(&["host"]);
+        let options = SweepOptions::parse(sweep_args(&values).unwrap()).unwrap();
+        let runs = sweep_runs(
+            Path::new("/tmp/sweep.html"),
+            &options.sizes,
+            options.repeat,
+            "g",
+        );
+        let sizes: Vec<_> = runs
+            .iter()
+            .map(|(_, meta)| (meta.mib, meta.repeat))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![
+                (16, 1), (64, 1), (256, 1),
+                (16, 2), (64, 2), (256, 2),
+                (16, 3), (64, 3), (256, 3),
+            ]
+        );
+        assert_eq!(WorkloadOptions::parse(&[]).unwrap().mib, 16);
+    }
+
+    #[test]
+    fn shorthand_preserves_explicit_commands_and_rejects_option_targets() {
+        for command in [
+            "connect", "exec", "workload", "probe", "--help", "-h", "--bogus",
+        ] {
+            assert!(sweep_args(&args(&[command])).is_none());
+            assert!(sweep_args(&args(&[command, "host"])).is_none());
+        }
+        assert!(sweep_args(&[]).is_none());
+        let values = args(&["sweep", "connect"]);
+        let options = SweepOptions::parse(sweep_args(&values).unwrap()).unwrap();
+        assert_eq!(options.target.as_deref(), Some("connect"));
     }
 
     #[test]
