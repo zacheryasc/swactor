@@ -1,14 +1,14 @@
 # Switchboard
 
 Switchboard connects persistent devices over authenticated QUIC, with operator-only
-remote shells, direct execution, streaming file copies, and a read-only fleet
-and telemetry dashboard. It runs independently of Myelin; the app needs no SSH,
+remote shells, direct execution, streaming file copies, and a live fleet dashboard
+with optional wire measurements on the operator. It needs no Myelin, SSH,
 Docker, provisioning service, or VPN.
 
 Commands below run from the repository root. See the [behavior contract](SWITCHBOARD_SPEC.md)
 and [testing and platform qualification guide](TESTING.md) for acceptance details.
 
-## Build and first installation
+## Connect your first member
 
 Builds require Git and a native SHA-256 checkout, not a source archive or the old
 SHA-1 repository:
@@ -16,7 +16,8 @@ SHA-1 repository:
 ```sh
 git clone --branch development ssh://git@zachery.lol:2223/zacheryasc/swactor.git
 cd swactor
-cargo build -p switchboard
+cargo build --locked -p switchboard
+umask 077
 mkdir -p .config/switchboard
 test -f .config/switchboard/bootstrap.json || \
   cp apps/switchboard/bootstrap.json .config/switchboard/bootstrap.json
@@ -32,14 +33,38 @@ cp .config/switchboard/bootstrap.json target/debug/bootstrap.json
 target/debug/switchboard --state .config/switchboard --name operator
 ```
 
-Open <http://127.0.0.1:9091/>. Distribute exactly the executable (`switchboard` or
-`switchboard.exe`) and the configured `bootstrap.json` in a ZIP. Never distribute
-private keys/state or the unconfigured template. The executable always reads its
-adjacent bootstrap, regardless of working directory; missing/invalid configuration
-is a startup error. POSIX extraction must preserve executable permissions, or
-require `chmod +x switchboard`.
+Leave the operator running. Its startup output says `Role: operator` and lists
+its dashboard URL (normally <http://127.0.0.1:9091/>).
 
-**Upgrades:** keep the existing operator identity; do not generate a replacement.
+On a second machine, put a platform-compatible executable from the same revision
+and the configured `bootstrap.json` in one directory. Copy only those two files,
+not the operator's state or private key. Switchboard always reads bootstrap
+beside the executable, regardless of the working directory.
+
+On a Unix member, from that directory:
+
+```sh
+chmod +x switchboard
+./switchboard --name laptop
+```
+
+The startup output says `Role: member`. Check that **laptop** appears in the
+operator's **Fleet** view and that its node ID matches the one printed by the
+member. Then, in a second terminal **on the operator machine**, under the same
+user and application-data environment as the operator daemon:
+
+```sh
+target/debug/switchboard exec laptop -- uname -s
+target/debug/switchboard connect laptop
+```
+
+The first command prints the member's OS name; the second opens its shell.
+Type `exit` to return to the operator. Expand **Wire vitals** on the member's
+card or open **Topology** to see how the devices are connected.
+
+## Upgrades
+
+Keep the existing operator identity; do not generate a replacement.
 Preserve `identity.key`, operator `names.json`, and `telemetry-generation` separately
 from release binaries. Each startup advances the telemetry lifetime. State defaults
 to a per-user directory; `--state DIR` overrides identity storage. Never share a
@@ -345,10 +370,11 @@ end-to-end RTT. Relays are actual nodes; advertised relay addresses alone are
 not evidence of active relay traffic.
 Detail trends are bounded live state, not a history or archive product.
 
-On the operator's loopback dashboard, click **Authorize samples**. This explicitly
-trusts access to the local browser/machine; it does not prove the OS user or use
-the private local-control socket. Other local processes/users with dashboard
-access can authorize too. The browser session expires after 15 minutes or operator
+On the operator's loopback dashboard, open a member card, then under **Wire
+sample**, click **Enable samples**. Choose **echo**, **upload**, or **download**
+and click **Run sample**. This trusts access to the local machine, not the
+identity of the OS user. Other local users and processes with dashboard access
+can authorize too. The browser session expires after 15 minutes or operator
 restart. Member dashboards and non-loopback HTTP listeners cannot authorize.
 Requests require JSON, `X-Switchboard-Authorize: 1`, and an exact matching Origin
 and Host: the bound loopback address or `localhost`, at the listener's actual

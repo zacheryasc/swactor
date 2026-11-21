@@ -24,8 +24,9 @@ VPN or a drop-in implementation of Ray's APIs.
 - **Keep the real terminal.** Interactive shells support editing, resizing and
   Ctrl-C; direct exec preserves arguments, binary stdin, separate stdout/stderr
   and the program's exit status.
-- **See the fleet.** CPU, memory, storage, network, available GPU observations,
-  actor rosters and live telemetry share one dashboard.
+- **See the fleet.** Inspect hardware, runtime tasks, and live session I/O.
+  Compare transport RTT with daemon echo RTT and see direct or relayed paths
+  in the topology.
 - **Run it as a daemon.** The same executable serves as operator or member, under
   the host's existing supervisor: systemd, SysV or OpenWrt procd.
 
@@ -43,7 +44,7 @@ switchboard exec laptop -- sh -c 'cat > "$1"' sh /remote/file < local-file
 reads/writes, not resumable or atomic file replacement. No port forwarding,
 SFTP compatibility or session reattachment is implied.
 
-[Set up Switchboard](apps/switchboard/README.md) ·
+[Make your first Switchboard connection](apps/switchboard/README.md#connect-your-first-member) ·
 [Behavior contract](apps/switchboard/SWITCHBOARD_SPEC.md) ·
 [Platform tests](apps/switchboard/TESTING.md)
 
@@ -66,15 +67,18 @@ distributed-training workflow is finished. See its
 
 ## See the system
 
-The shared Fleet dashboard connects hardware observations to workers and actors.
-These screenshots come from a disposable local-process Myelin demo, not a live
-private fleet.
+On Switchboard's operator dashboard, open **Fleet** and expand **Wire vitals**
+on a device card. Open **Topology** to see the observed paths between devices.
+
+![Switchboard Fleet with Wire vitals expanded for a disposable member](docs/images/switchboard-fleet.webp)
+
+The following screenshots are from a disposable local-process Myelin demo.
 
 ![Fleet dashboard with local workers and hardware observations](docs/images/fleet-dashboard.png)
 
 ![Myelin provisioning controls for local worker processes](docs/images/myelin-provision.png)
 
-## Try it locally
+## Try Myelin locally
 
 Use the repository's pinned Rust toolchain and a current Git with SHA-256
 repository support:
@@ -153,7 +157,10 @@ not yet a repository-wide one-command deployer. For an existing Linux fleet:
 3. **Keep a rollback, then activate.** Save the old executable; make the staged
    one executable and rename it into place on the same filesystem. Preserve
    `bootstrap.json`, `identity.key`, `names.json` and `telemetry-generation`.
-   Upgrade the local operator too; never distribute its private state.
+   Upgrade and verify members one at a time using the old operator, then restart
+   the operator on the new build. The new operator expects session framing that
+   older members do not support. After the operator restart, use the matching CLI
+   build and recheck every member. Never distribute the operator's private state.
 
 4. **Restart through the existing supervisor.** For a systemd user member,
    `systemctl --user restart switchboard.service`; use its init script on SysV
