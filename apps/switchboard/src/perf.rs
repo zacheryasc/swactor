@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 #[cfg(not(test))]
 use std::sync::Arc;
-#[cfg(all(not(test), target_os = "linux"))]
+#[cfg(not(test))]
 use std::time::Duration;
 
 #[cfg(all(not(test), target_os = "linux"))]
@@ -15,14 +15,12 @@ use anyhow::Context;
 #[cfg(not(test))]
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-#[cfg(all(not(test), target_os = "linux"))]
+#[cfg(not(test))]
 use swactor::config::RuntimeConfig;
 #[cfg(not(test))]
 use swactor::runtime::Runtime;
-#[cfg(all(not(test), target_os = "linux"))]
-use swactor_engine::TokioConfig;
 #[cfg(not(test))]
-use swactor_engine::{EngineHandle, EngineMetrics};
+use swactor_engine::{EngineHandle, EngineMetrics, TokioConfig};
 
 #[cfg(all(not(test), target_os = "linux"))]
 use std::collections::BTreeMap;
@@ -79,7 +77,7 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    #[cfg(all(not(test), target_os = "linux"))]
+    #[cfg(not(test))]
     pub(crate) fn runtime_config(&self) -> RuntimeConfig {
         let mut config = RuntimeConfig::default();
         if let Some(workers) = self.workers {
@@ -97,7 +95,7 @@ impl Config {
         config
     }
 
-    #[cfg(all(not(test), target_os = "linux"))]
+    #[cfg(not(test))]
     pub(crate) fn tokio_config(&self) -> TokioConfig {
         let mut config = TokioConfig::default();
         if let Some(threads) = self.threads {
