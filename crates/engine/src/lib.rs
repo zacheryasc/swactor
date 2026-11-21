@@ -8,6 +8,7 @@
 mod backend;
 mod core_driver;
 mod engine;
+mod metrics;
 mod stepping;
 mod time;
 
@@ -18,6 +19,10 @@ pub use backend::{BoxTask, BoxTimer, BoxWork, Capabilities, EngineError, Executi
 pub use engine::{
     ActorCompletion, ActorTimer, BlockingWorkHandle, BlockingWorkSender, Engine, EngineHandle,
     EngineOwnershipSnapshot, OwnedIoThread, TaskSpawner,
+};
+pub use metrics::{
+    BackendMetrics, BackendWorkerMetrics, BlockingAggregate, CoreDriverAggregate, EngineMetrics,
+    EngineMetricsSnapshot, TaskAggregate, TaskKind, TimerAggregate,
 };
 pub use stepping::SteppingBackend;
 pub use time::{Elapsed, EngineInstant, Interval, Timeout, Timer};

@@ -965,6 +965,20 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
     ),
     timing(
         "swactor-engine",
+        "timeout_resolves_inner_output_and_enforces_virtual_deadline::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "deterministic stepping timeout success path against the virtual clock",
+    ),
+    timing(
+        "swactor-engine",
+        "timeout_resolves_inner_output_and_enforces_virtual_deadline::{closure#1}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "deterministic stepping timeout deadline path against the virtual clock",
+    ),
+    timing(
+        "swactor-engine",
         "engine_interval_recurs",
         "std::sync::mpsc::Receiver::recv_timeout",
         1,
@@ -1123,5 +1137,19 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "std::sync::mpsc::Receiver::recv_timeout",
         1,
         "local stream transport test completion fuse",
+    ),
+    timing(
+        "switchboard",
+        "perf::recorder_loop",
+        "std::thread::sleep",
+        1,
+        "aggregate perf sample cadence, never a product timeout",
+    ),
+    timing(
+        "switchboard",
+        "trace_cli::wait_for_member",
+        "std::thread::sleep",
+        1,
+        "disposable trace member startup polling, bounded by its 20 s external launch deadline",
     ),
 ];

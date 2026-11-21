@@ -49,7 +49,9 @@ state directory between running nodes. Ctrl-C or SIGTERM stops a node.
 unstaged, or non-ignored untracked changes anywhere in the checkout. It needs no
 runtime Git or configuration, and refreshes on each build without `cargo clean`.
 This is source provenance, not a binary/toolchain fingerprint; install only clean
-commits. Follow the [live release procedure](../../README.md#live-release-procedure)
+commits. A running daemon must be restarted after its binary is replaced: clients
+verify the daemon's build over the control socket and refuse a mismatched daemon
+instead of failing later with an opaque frame error. Follow the [live release procedure](../../README.md#live-release-procedure)
 for building, staging, restarting, verification, and rollback.
 
 ## Trust, enrollment, and names
@@ -143,6 +145,23 @@ rate, flow rate, and paused share. The detailed charts default to the largest
 first repeat; the selector exposes all runs. Use it for scaling questions, not
 for a single transfer diagnosis.
 
+One process-level knob can be swept the same way:
+
+```sh
+switchboard trace sweep --knob threads=1,2,4 --mib 1,4,16 --repeat 3 \
+  --out /tmp/threads.html
+```
+
+With `--knob`, the sweep starts a disposable local member for each value, joins
+the operator the CLI already uses, runs the same cells, and removes the member.
+Omit `<computer>`; the member is always local. The report groups the table by
+knob value and adds member CPU and runqueue per cell (measured over the whole
+client session, setup included). Supported knobs are `workers`, `threads`,
+`idle_poll_us`, `actor_budget`, `ingress_budget`, `channel_buffer`,
+`max_blocking_threads`, `event_interval`, and `global_queue_interval`. Values
+run in blocks, not interleaved across restarts, so compare repeat spread before
+treating a difference as real.
+
 `workload` uses POSIX `sh`, `yes`, `head`, `wc`, `sleep`, and `cat` on the remote host.
 The download sources are a generated text file, `/dev/zero`, a generator pipe,
 or a paced zero stream. Upload sends a deterministic local pattern and has the
@@ -223,8 +242,10 @@ The live explorer is `/view/telemetry/live`; JSON snapshots are `/api/view/fleet
 and `/api/view/telemetry/live`; `/events` carries SSE. `switchboard.node` includes
 identity, membership/connectivity and build provenance. Host probes run every
 second; CPU/network need two samples. CPU/memory/storage/network collectors use
-Linux host interfaces; GPU requires NVIDIA `nvidia-smi`. Missing probes report
-diagnostics, not fabricated zeroes. Upgrade members to publish newer channels.
+Linux host interfaces; GPU uses NVIDIA `nvidia-smi` when present, and hosts
+without an NVIDIA GPU publish an empty GPU sample instead of a probe error.
+Other missing probes report diagnostics, not fabricated zeroes. Upgrade members
+to publish newer channels.
 
 Members serve network telemetry only to their pinned operator; the operator does
 not serve network pulls. Enrollment grants no telemetry access. Authenticated

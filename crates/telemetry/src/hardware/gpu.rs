@@ -70,15 +70,25 @@ pub struct GpuProcessSample {
 }
 
 pub fn sample(seq: u64) -> HostGpuSample {
+    sample_with_command(seq, "nvidia-smi")
+}
+
+fn sample_with_command(seq: u64, program: &str) -> HostGpuSample {
     let started = Instant::now();
     let sample_unix_ms = unix_ms_now();
 
-    let gpu_output = match run_nvidia_smi(GPU_QUERY_ARGS) {
+    let gpu_output = match run_nvidia_smi(program, GPU_QUERY_ARGS) {
         Ok(output) => output,
-        Err(error) => return HostGpuSample::error(seq, error),
+        Err(NvidiaSmiError::NotFound) => {
+            return no_gpu_sample(seq, sample_unix_ms, elapsed_ms(started));
+        }
+        Err(NvidiaSmiError::Failed(error)) => return HostGpuSample::error(seq, error),
     };
 
     if !gpu_output.success {
+        if reports_no_gpu(&gpu_output) {
+            return no_gpu_sample(seq, sample_unix_ms, elapsed_ms(started));
+        }
         return HostGpuSample {
             schema: SCHEMA.to_string(),
             seq,
@@ -91,7 +101,7 @@ pub fn sample(seq: u64) -> HostGpuSample {
     }
 
     let gpus = parse_gpu_rows(&gpu_output.stdout);
-    let process_output = run_nvidia_smi(PROCESS_QUERY_ARGS);
+    let process_output = run_nvidia_smi(program, PROCESS_QUERY_ARGS);
     let mut error = None;
     let processes = match process_output {
         Ok(output) if output.success => parse_process_rows(&output.stdout),
@@ -99,7 +109,11 @@ pub fn sample(seq: u64) -> HostGpuSample {
             error = Some(format_query_error("process", &output));
             Vec::new()
         }
-        Err(err) => {
+        Err(NvidiaSmiError::NotFound) => {
+            error = Some("run nvidia-smi: not found".to_owned());
+            Vec::new()
+        }
+        Err(NvidiaSmiError::Failed(err)) => {
             error = Some(err);
             Vec::new()
         }
@@ -116,6 +130,18 @@ pub fn sample(seq: u64) -> HostGpuSample {
     }
 }
 
+fn no_gpu_sample(seq: u64, sample_unix_ms: u64, query_elapsed_ms: u64) -> HostGpuSample {
+    HostGpuSample {
+        schema: SCHEMA.to_string(),
+        seq,
+        sample_unix_ms,
+        query_elapsed_ms: Some(query_elapsed_ms),
+        gpus: Vec::new(),
+        processes: Vec::new(),
+        error: None,
+    }
+}
+
 #[derive(Debug)]
 struct QueryOutput {
     success: bool,
@@ -124,17 +150,36 @@ struct QueryOutput {
     status: Option<i32>,
 }
 
-fn run_nvidia_smi(args: &[&str]) -> Result<QueryOutput, String> {
-    let output = Command::new("nvidia-smi")
-        .args(args)
-        .output()
-        .map_err(|err| format!("run nvidia-smi: {err}"))?;
+#[derive(Debug)]
+enum NvidiaSmiError {
+    NotFound,
+    Failed(String),
+}
+
+fn run_nvidia_smi(program: &str, args: &[&str]) -> Result<QueryOutput, NvidiaSmiError> {
+    let output = Command::new(program).args(args).output().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            NvidiaSmiError::NotFound
+        } else {
+            NvidiaSmiError::Failed(format!("run nvidia-smi: {err}"))
+        }
+    })?;
     Ok(QueryOutput {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         status: output.status.code(),
     })
+}
+
+/// A host without an NVIDIA GPU is a normal configuration, not a probe failure.
+/// `nvidia-smi` reports this on machines where the utility exists but no driver
+/// or device is present.
+fn reports_no_gpu(output: &QueryOutput) -> bool {
+    let message = format!("{}\n{}", output.stdout, output.stderr).to_ascii_lowercase();
+    message.contains("no devices were found")
+        || message.contains("no nvidia gpu")
+        || message.contains("communicate with the nvidia driver")
 }
 
 fn format_query_error(name: &str, output: &QueryOutput) -> String {
@@ -322,5 +367,40 @@ mod tests {
         let failure = HostGpuSample::error(2, "nvidia-smi unavailable");
         let value = crate::record::decode_record_value(&failure.encode()).expect("decode failure");
         assert_eq!(value["error"], "nvidia-smi unavailable");
+    }
+
+    #[test]
+    fn absent_nvidia_smi_is_a_normal_empty_sample() {
+        let sample = sample_with_command(4, "swactor-test-missing-nvidia-smi");
+
+        assert_eq!(sample.seq, 4);
+        assert!(sample.gpus.is_empty());
+        assert!(sample.processes.is_empty());
+        assert_eq!(sample.error, None);
+    }
+
+    #[test]
+    fn no_device_messages_are_not_probe_errors() {
+        for stderr in [
+            "No devices were found",
+            "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.",
+            "no NVIDIA GPU detected",
+        ] {
+            let output = QueryOutput {
+                success: false,
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+                status: Some(9),
+            };
+            assert!(reports_no_gpu(&output), "{stderr}");
+        }
+
+        let unrelated = QueryOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "permission denied".to_owned(),
+            status: Some(1),
+        };
+        assert!(!reports_no_gpu(&unrelated));
     }
 }

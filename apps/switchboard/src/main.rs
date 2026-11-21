@@ -40,17 +40,15 @@ mod lifecycle;
 #[cfg(any(not(test), unix))]
 mod local_control;
 mod names;
+mod perf;
 mod protocol;
 mod remote_shell;
 mod shell_cli;
 #[cfg(not(test))]
 mod telemetry;
 mod telemetry_access;
-#[cfg_attr(
-    test,
-    expect(dead_code, reason = "command entrypoints run outside unit tests")
-)]
 mod trace_cli;
+mod trace_member;
 
 #[cfg(test)]
 mod fuzz_ir;
@@ -79,7 +77,9 @@ use swactor::actor::ActorAddress;
 #[cfg(not(test))]
 use swactor::runtime::Runtime;
 #[cfg(not(test))]
-use swactor_engine::{ActorCompletion, Engine, TaskSpawner, TokioBackend, TokioConfig};
+use swactor_engine::{
+    ActorCompletion, Engine, EngineMetrics, TaskKind, TaskSpawner, TokioBackend, TokioConfig,
+};
 
 #[cfg(not(test))]
 use bootstrap::Bootstrap;
@@ -100,6 +100,7 @@ Usage: switchboard [identity] [OPTIONS]\n\
        switchboard trace exec <computer> [--out PATH] -- <program> [args...]\n\
        switchboard trace workload <computer> [--out PATH] [--mib N] [--direction ...] [--source ...] [--probe]\n\
        switchboard trace sweep <computer> [--mib 1,4,16] [--repeat N] [--out PATH]\n\
+       switchboard trace sweep [--mib 1,4,16] [--repeat N] --knob NAME=V1,V2 [--out PATH]\n\
        switchboard forget-name <computer>\n\
   connect COMPUTER         Open an interactive terminal (redirected I/O uses ordinary pipes)\n\
   exec COMPUTER -- PROGRAM [ARG...]  Execute directly with byte-exact pipes (no shell expansion)\n\
@@ -110,9 +111,13 @@ Usage: switchboard [identity] [OPTIONS]\n\
                                               Reports default to $TMPDIR/switchboard-trace.html\n\
   trace sweep COMPUTER [--mib LIST] [--repeat N]\n\
                                               Interleaved size sweep with one report\n\
+  trace sweep --knob NAME=V1,V2 [--mib LIST] [--repeat N]\n\
+                                              Restart a disposable member per knob\n\
+                                              value; group the sweep by it\n\
   forget-name COMPUTER     Explicitly remove a remembered name-to-key binding\n\
   identity                 Create/load the identity and print its public node ID, then exit\n\
-  --state PATH             Identity directory (default: per-user application data)\n\
+  --state PATH             Identity and name directory (default: per-user application data).\n\
+                           The CLI control socket always stays in that default directory.\n\
   --name NAME              Dashboard node label (default: Switchboard)\n\
   --relay URL              Override the relay (default: bootstrap URL or iroh public relays)\n\
   --peer NODE_ID           Trust and automatically join an additional peer (repeatable)\n\
@@ -444,7 +449,7 @@ fn main() -> Result<()> {
     if first.as_deref() == Some("trace") {
         let code = trace_cli::run(args.collect(), |spec| {
             let engine = client_engine()?;
-            let tasks = engine.task_spawner();
+            let tasks = engine.task_spawner().with_label(TaskKind::Client);
             if let Some(probe) = spec.probe {
                 run_probe(engine, tasks, spec.target, probe)
             } else {
@@ -486,7 +491,7 @@ fn main() -> Result<()> {
             None
         };
         let engine = client_engine()?;
-        let tasks = engine.task_spawner();
+        let tasks = engine.task_spawner().with_label(TaskKind::Client);
         let code = if forget_name {
             run_forget_name(engine, tasks, target)?
         } else {
@@ -541,14 +546,29 @@ fn main() -> Result<()> {
             allow.add_peer(NodeId(*peer.as_bytes()), peer.to_string());
         }
     }
-    let (parts, codec, router) = cluster::runtime_parts();
+    let perf = perf::load()?;
+    let runtime_config = perf
+        .as_ref()
+        .map(|(config, _)| config.runtime_config())
+        .unwrap_or_default();
+    let tokio_config = perf
+        .as_ref()
+        .map(|(config, _)| config.tokio_config())
+        .unwrap_or_default();
+    let core_workers = runtime_config.worker_count;
+    let (parts, codec, router) = cluster::runtime_parts_with(runtime_config);
     let runtime = parts.runtime().clone();
     let telemetry = telemetry::NodeTelemetry::new(&options.state, secret.public(), &options.name)?;
     telemetry.install_stats_hook(&runtime);
-    let engine = Engine::new(parts, TokioBackend::new(TokioConfig::default())?)?;
+    let metrics = perf
+        .as_ref()
+        .filter(|(config, _)| config.recording)
+        .map(|_| Arc::new(EngineMetrics::new(core_workers)));
+    let engine =
+        Engine::new_with_metrics(parts, TokioBackend::new(tokio_config)?, metrics.clone())?;
     let clock = engine.handle();
     let mut driver = IrohDriver::with_engine(
-        engine.task_spawner(),
+        engine.task_spawner().with_label(TaskKind::Transport),
         clock.clone(),
         IrohDriverConfig {
             secret_key: Some(secret),
@@ -604,7 +624,7 @@ fn main() -> Result<()> {
         ..Default::default()
     });
     let shell_service = Arc::new(remote_shell::Service {
-        tasks: engine.task_spawner(),
+        tasks: engine.task_spawner().with_label(TaskKind::ShellSession),
         clock: clock.clone(),
         driver: driver.clone(),
         relay: relay.clone(),
@@ -614,8 +634,9 @@ fn main() -> Result<()> {
         shell: options.shell,
         names,
     });
+    let telemetry_tasks = engine.task_spawner().with_label(TaskKind::Telemetry);
     let telemetry_wake = telemetry.spawn(
-        &engine.task_spawner(),
+        &telemetry_tasks,
         &clock,
         TelemetryPeers {
             driver: driver.clone(),
@@ -626,12 +647,13 @@ fn main() -> Result<()> {
         },
     );
     let server = dashboard.http_server();
+    let perf_runtime = runtime.clone();
     let terminal = TerminalObservation {
         runtime: runtime.clone(),
         owner,
         result: None,
     };
-    engine.task_spawner().spawn(async move {
+    engine.task_spawner().with_label(TaskKind::Node).spawn(async move {
         let mut terminal = terminal;
         tokio::pin!(server);
         let remote_shells = shell_service.run();
@@ -643,6 +665,14 @@ fn main() -> Result<()> {
             };
             println!("Version: {}", build_info::VERSION);
             println!("Node: {}\nRole: {}\nOperator: {operator}\nDashboard: http://{address}/", driver.listen_addr(), if is_operator { "operator (public enrollment)" } else { "member" });
+            #[cfg(unix)]
+            match local_control::socket_path(operator) {
+                Ok(path) if is_operator => println!("Control: {}", path.display()),
+                Ok(_) => println!(
+                    "Control: none (member node; only the pinned operator serves local CLI sessions)"
+                ),
+                Err(error) => println!("Control: unavailable ({error:#})"),
+            }
             tokio::select! {
                 result = stop_signal() => result,
                 result = drive_peers(&driver, &peers, &runtime, owner, effect_requests, telemetry_wake) => result,
@@ -654,6 +684,16 @@ fn main() -> Result<()> {
         driver.close().await;
         terminal.result = Some(result.map_err(|error| error.to_string()));
     });
+    let _perf = match (&perf, &metrics) {
+        (Some((config, output)), Some(metrics)) => Some(perf::Recorder::start(
+            config,
+            output,
+            perf_runtime,
+            clock.clone(),
+            Arc::clone(metrics),
+        )?),
+        _ => None,
+    };
     let result = completion.wait().map_err(anyhow::Error::msg);
     drop(engine);
     result

@@ -5,7 +5,7 @@ use criterion::measurement::WallTime;
 use criterion::{BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput};
 use swactor::config::RuntimeConfig;
 use swactor::runtime::RuntimeParts;
-use swactor_benchmarks::{SetupPolicy, WorkUnits, Workload, codec, telemetry, validate};
+use swactor_benchmarks::{SetupPolicy, WorkUnits, Workload, codec, engine, telemetry, validate};
 use swactor_engine::{Engine, TokioBackend, TokioConfig};
 
 fn register<W>(group: &mut BenchmarkGroup<'_, WallTime>, workload: &W)
@@ -61,6 +61,9 @@ fn main() {
     let blocking_work = engine.handle().blocking_work_sender();
     let mut group = criterion.benchmark_group("swactor");
     for workload in codec::workloads() {
+        register(&mut group, &workload);
+    }
+    for workload in engine::workloads(tasks.clone()) {
         register(&mut group, &workload);
     }
     for workload in telemetry::workloads(tasks, blocking_work) {

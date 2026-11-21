@@ -301,9 +301,11 @@ class TimeAllocationTests(unittest.TestCase):
         self.assertEqual(parts["total"], 1200)
         self.assertEqual(parts["paused"], 400)
         self.assertEqual(parts["moving"], 600)
-        bar = TR.time_bar(trace, 20)
-        self.assertIn("seg moving", bar)
-        self.assertIn("seg paused", bar)
+        donut = TR.time_donut(trace, 20)
+        self.assertIn("donut", donut)
+        self.assertIn("conic-gradient", donut)
+        self.assertIn("moving", donut)
+        self.assertIn("paused", donut)
 
     def test_expected_lines_report_ok_and_mismatch(self) -> None:
         trace = make_trace(stdout_bytes=8192, stdin_bytes=8192)
@@ -407,6 +409,30 @@ class SweepTests(unittest.TestCase):
         self.assertIn("sweep g", text)
         self.assertIn("1 MiB", text)
         self.assertIn("2 MiB", text)
+
+    def test_knob_sweep_groups_values_and_medians_cpu(self) -> None:
+        traces = []
+        for value, cpu, runq in [(1, 90.0, 120.0), (2, 140.0, 480.0)]:
+            trace = self.sweep_trace(1, 1, 1000, 0)
+            trace.name = f"threads-{value}"
+            trace.bench["knob"] = "threads"
+            trace.bench["knob_value"] = value
+            trace.cell = {"cpu_pct": cpu, "runqueue_ms_per_s": runq, "rss_bytes": 1024}
+            traces.append(trace)
+        traces.append(self.sweep_trace(1, 1, 1200, 0))
+        sweeps = TR.collect_sweeps(traces, 20)
+        self.assertEqual(len(sweeps), 1)
+        rows = sweeps[0]["rows"]
+        self.assertEqual([row["knob_value"] for row in rows], [1, 2, None])
+        self.assertEqual(rows[0]["cpu_pct"], 90.0)
+        self.assertEqual(rows[1]["runqueue_ms_per_s"], 480.0)
+        html = TR.sweep_section(sweeps[0], 0)
+        self.assertIn("threads=1", html)
+        self.assertIn("threads=2", html)
+        self.assertIn("Member daemon cost", html)
+        text = TR.render_sweeps(sweeps)
+        self.assertIn("threads={1, 2}", text)
+        self.assertIn("Member daemon cost", text)
 
     def test_full_html_has_all_views_and_defaults_to_largest_run(self) -> None:
         traces = [

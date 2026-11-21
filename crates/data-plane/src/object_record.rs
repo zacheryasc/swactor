@@ -162,11 +162,6 @@ impl ObjectRecordBuilder {
         self
     }
 
-    pub fn partial_payload(mut self, payload: Vec<u8>) -> Self {
-        self.payload = payload;
-        self
-    }
-
     pub fn unsupported_magic(mut self) -> Self {
         self.magic = u32::from_le_bytes(*b"BAD!");
         self

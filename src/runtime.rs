@@ -19,7 +19,7 @@ use crate::channel::{AsyncReceiver, Receiver, Sender};
 pub use crate::config::RuntimeConfig;
 use crate::delivery::{AddressMap, Envelope, InboxRegistry, WorkerId};
 use crate::extension::RuntimeExtension;
-use crate::stats::{RuntimeStats, StatsHook, WorkerInfo, WorkerStats};
+use crate::stats::{RuntimeMetrics, RuntimeStats, StatsHook, WorkerInfo, WorkerStats};
 // Re-export stats types so existing code using `runtime::*` still works
 use crate::Error;
 use crate::worker::Worker;
@@ -527,6 +527,24 @@ impl Runtime {
             workers,
             actor_details: Vec::new(),
             tick_timings,
+        }
+    }
+
+    /// Returns aggregate performance counters without draining tick timings.
+    ///
+    /// Unlike [`Runtime::stats`], this is safe to call while running a
+    /// measurement: it only reads monotonic atomics and histograms.
+    pub fn metrics(&self) -> RuntimeMetrics {
+        let num_workers = self.shared.worker_count();
+        RuntimeMetrics {
+            num_workers,
+            workers: self
+                .shared
+                .worker_stats
+                .iter()
+                .enumerate()
+                .map(|(index, stats)| stats.aggregate(index))
+                .collect(),
         }
     }
 

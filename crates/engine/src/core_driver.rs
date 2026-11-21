@@ -15,6 +15,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::backend::{BoxTask, BoxTimer, ExecutionBackend};
+use crate::metrics::{CoreDriverMetrics, EngineMetrics, elapsed_ns};
+use crate::time::EngineInstant;
 use swactor::worker::Worker;
 
 /// One core-driving loop for one worker.
@@ -53,6 +55,9 @@ struct CoreDriver {
     idle_poll: Duration,
     /// The armed idle timer, present only while parked.
     idle_timer: Option<BoxTimer>,
+    metrics: Option<Arc<CoreDriverMetrics>>,
+    /// Wall-clock instant when the current idle park began.
+    park_started: Option<EngineInstant>,
 }
 
 // Core drivers are the engine's sole core-progression path; this is the one
@@ -63,7 +68,15 @@ impl Future for CoreDriver {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         // `CoreDriver` is `Unpin`; it contains no self-referential state.
         let this = self.get_mut();
+        if let Some(started) = this.park_started.take()
+            && let Some(metrics) = &this.metrics
+        {
+            metrics.record_park(elapsed_ns(started, EngineInstant::now()));
+        }
         let did_work = this.worker.try_tick();
+        if let Some(metrics) = &this.metrics {
+            metrics.record_poll(did_work);
+        }
 
         if did_work || this.idle_poll.is_zero() {
             // Busy (or the backend has no idle parking): drop any armed
@@ -83,6 +96,9 @@ impl Future for CoreDriver {
                 return Poll::Pending;
             };
             this.idle_timer = Some(backend.timer(this.idle_poll));
+            if this.metrics.is_some() {
+                this.park_started = Some(EngineInstant::now());
+            }
         }
         // Poll the armed timer to register `cx` with it; when it fires the
         // task is woken, re-polled, and ticks again.
@@ -105,14 +121,23 @@ impl Future for CoreDriver {
 ///
 /// One task is allocated per worker at engine construction and runs for the
 /// engine's lifetime; the substrate cancels it when the backend is dropped.
-pub(crate) fn install(workers: Vec<Worker>, backend: &Arc<dyn ExecutionBackend>) {
+pub(crate) fn install(
+    workers: Vec<Worker>,
+    backend: &Arc<dyn ExecutionBackend>,
+    metrics: Option<Arc<EngineMetrics>>,
+) {
     let idle_poll = backend.core_idle_poll();
-    for worker in workers {
+    for (index, worker) in workers.into_iter().enumerate() {
+        let core_metrics = metrics
+            .as_ref()
+            .and_then(|metrics| metrics.core_metrics(index));
         let driver: BoxTask = Box::pin(CoreDriver {
             worker,
             backend: Arc::downgrade(backend),
             idle_poll,
             idle_timer: None,
+            metrics: core_metrics,
+            park_started: None,
         });
         backend.spawn(driver);
     }

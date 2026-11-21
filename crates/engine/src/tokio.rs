@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::backend::{BoxTask, BoxTimer, BoxWork, Capabilities, EngineError, ExecutionBackend};
+use crate::metrics::{BackendMetrics, BackendWorkerMetrics};
 use crate::time::EngineInstant;
 
 /// Configuration for [`TokioBackend`].
@@ -24,6 +25,13 @@ pub struct TokioConfig {
     /// (an external send, transport delivery, process output). Busy workers
     /// never park. `Duration::ZERO` restores the always-immediate re-arm.
     pub core_idle_poll: Duration,
+    /// Maximum blocking-pool threads used by `spawn_blocking`.
+    pub max_blocking_threads: usize,
+    /// Tasks a worker may poll before checking the I/O driver.
+    pub event_interval: u32,
+    /// Tasks a worker may poll before checking the global queue. `None` keeps
+    /// Tokio's queue-size-dependent default.
+    pub global_queue_interval: Option<u32>,
 }
 
 impl Default for TokioConfig {
@@ -31,6 +39,9 @@ impl Default for TokioConfig {
         Self {
             worker_threads: 2,
             core_idle_poll: Duration::from_micros(500),
+            max_blocking_threads: 512,
+            event_interval: 61,
+            global_queue_interval: None,
         }
     }
 }
@@ -56,9 +67,16 @@ impl TokioBackend {
     // The engine's Tokio backend is the substrate owner: it is the one place
     // permitted to construct a Tokio runtime (ENGINE_SPEC.md §2).
     pub fn new(config: TokioConfig) -> Result<Self, EngineError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder
             .worker_threads(config.worker_threads)
-            .enable_all()
+            .max_blocking_threads(config.max_blocking_threads)
+            .event_interval(config.event_interval)
+            .enable_all();
+        if let Some(interval) = config.global_queue_interval {
+            builder.global_queue_interval(interval);
+        }
+        let runtime = builder
             .build()
             .map_err(|e| EngineError::BackendSetup(e.to_string()))?;
         Ok(Self {
@@ -141,6 +159,34 @@ impl ExecutionBackend for TokioBackend {
 
     fn core_idle_poll(&self) -> Duration {
         self.core_idle_poll
+    }
+
+    fn metrics(&self) -> BackendMetrics {
+        #[cfg(target_has_atomic = "64")]
+        {
+            let metrics = self.runtime.as_ref().expect("live backend").metrics();
+            let workers = (0..metrics.num_workers())
+                .map(|index| BackendWorkerMetrics {
+                    index,
+                    busy_ns: metrics
+                        .worker_total_busy_duration(index)
+                        .as_nanos()
+                        .min(u128::from(u64::MAX)) as u64,
+                    park_count: metrics.worker_park_count(index),
+                    park_unpark_count: metrics.worker_park_unpark_count(index),
+                })
+                .collect();
+            BackendMetrics {
+                kind: "tokio",
+                workers,
+                alive_tasks: metrics.num_alive_tasks(),
+                global_queue_depth: metrics.global_queue_depth(),
+            }
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            BackendMetrics::default()
+        }
     }
 }
 

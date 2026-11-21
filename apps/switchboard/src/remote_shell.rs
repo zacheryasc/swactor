@@ -20,6 +20,8 @@ use swactor_process::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(not(test))]
+use crate::build_info;
+#[cfg(not(test))]
 use crate::cluster::Membership;
 #[cfg(not(test))]
 use crate::local_control::{self, Listener, LocalStream};
@@ -261,20 +263,35 @@ impl Service {
     #[cfg(not(test))]
     async fn local_session(&self, mut stream: LocalStream) -> Result<()> {
         let result = async {
-            let mut request = self
-                .clock
-                .timeout(Duration::from_secs(10), read_frame(&mut stream))
-                .await
-                .map_err(|_| anyhow::anyhow!("local shell request timed out"))??
-                .context("local shell request closed")?;
+            let mut request = loop {
+                let request = self
+                    .clock
+                    .timeout(Duration::from_secs(10), read_frame(&mut stream))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("local shell request timed out"))??
+                    .context("local shell request closed")?;
+                match request {
+                    Frame::Describe => {
+                        // The client probes the daemon build before opening a
+                        // session, so a stale daemon fails with a restart
+                        // instruction instead of a frame-level parse error.
+                        write_frame(&mut stream, &Frame::Version(build_info::VERSION.to_owned()))
+                            .await?;
+                    }
+                    Frame::ForgetName { name } => {
+                        self.update_name(name, None).await?;
+                        write_frame(&mut stream, &Frame::Ready).await?;
+                        return Ok(());
+                    }
+                    request @ (Frame::Open { .. }
+                    | Frame::Exec { .. }
+                    | Frame::OpenTerminal { .. }) => break request,
+                    _ => bail!("expected a shell or exec open request"),
+                }
+            };
             let (target, terminal) = match &mut request {
                 Frame::Open { target } | Frame::Exec { target, .. } => (target, false),
                 Frame::OpenTerminal { target, .. } => (target, true),
-                Frame::ForgetName { name } => {
-                    self.update_name(std::mem::take(name), None).await?;
-                    write_frame(&mut stream, &Frame::Ready).await?;
-                    return Ok(());
-                }
                 _ => bail!("expected a shell or exec open request"),
             };
             let peer = self.resolve(target).await?;

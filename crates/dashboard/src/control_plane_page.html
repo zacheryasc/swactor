@@ -527,6 +527,8 @@ function machineDetail(node, mirrored = false) {
   const gpuDevices = gpu?.gpus || [];
   const gpuLoads = gpuDevices.map(device => device.utilization_gpu_percent).filter(value => value != null);
   const gpuMax = gpuLoads.length ? Math.max(...gpuLoads) : null;
+  const gpuStatus = gpuDevices.length ? ' · ' + fmt(gpuDevices.length) + ' devices' : gpu?.error ? ' · unavailable' : gpu ? ' · none' : '';
+  const gpuEmpty = gpu?.error ? 'GPU telemetry unavailable' : gpu ? 'No NVIDIA GPU detected' : 'Waiting for GPU samples';
   const gpuRows = gpuDevices.map((device, index) => {
     const utilization = device.utilization_gpu_percent;
     const memoryPercent = percentOf(device.memory_used_mib, device.memory_total_mib);
@@ -568,8 +570,8 @@ function machineDetail(node, mirrored = false) {
       <div class="metric-pair"><span>I/O PSI · 10s</span><strong class="pressure-value ${pressureTone(ioPressure)}">${ioPressure == null ? '—' : fmt(ioPressure, 2) + '%'}</strong></div>
     </section>
     <section class="hw-card gpu">
-      <div class="hw-card-head"><span class="hw-card-title">GPU${gpu ? ' · ' + (gpu.error && !gpuDevices.length ? 'unavailable' : fmt(gpuDevices.length) + ' devices') : ''}</span><span class="hw-card-value">${gpuMax == null ? '—' : fmt(gpuMax) + '%'}</span></div>
-      ${gpuRows || '<div class="hw-empty">No GPU telemetry</div>'}
+      <div class="hw-card-head"><span class="hw-card-title">GPU${gpuStatus}</span><span class="hw-card-value">${gpuMax == null ? '—' : fmt(gpuMax) + '%'}</span></div>
+      ${gpuRows || `<div class="hw-empty">${gpuEmpty}</div>`}
     </section>
     <section class="hw-card network">
       <div class="hw-card-head"><span class="hw-card-title">Network</span><span class="hw-card-value">${fmt(net?.interfaces?.length || 0)}</span></div>

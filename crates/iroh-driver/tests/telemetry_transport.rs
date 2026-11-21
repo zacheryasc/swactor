@@ -154,6 +154,29 @@ fn zstd_batch_preserves_exact_frames_and_rejects_truncation() {
 }
 
 #[test]
+fn telemetry_batch_rejects_non_monotonic_frame_positions() {
+    let stream = StreamId::new(NodeId::new("non-monotonic-source"), Lifetime(5));
+    let frame = |position| {
+        TelemetryEvent::Frame(FrameDelivery {
+            channel: ChannelRef {
+                stream: stream.clone(),
+                channel: ChannelId(1),
+            },
+            position: Position(position),
+            payload: vec![0; 8],
+        })
+    };
+    let events = vec![frame(5), frame(4)];
+
+    let error = encode_event_batch(&events, &mut Vec::new())
+        .expect_err("decreasing positions cannot be delta-encoded");
+    assert!(
+        error.to_string().contains("not monotonic"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn pull_collector_cancellation_interrupts_inflight_io() {
     let parts = RuntimeParts::new(RuntimeConfig::default());
     let engine = Engine::new(

@@ -1,16 +1,24 @@
 //! `switchboard trace`: run the real client, keep a trace, show a report.
 
 use std::fs;
+#[cfg(not(test))]
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(not(test))]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(not(test))]
 use serde::Deserialize;
 use serde_json::json;
 
+#[cfg(not(test))]
 use crate::shell_cli::ProbeConfig;
+use crate::trace_member;
+#[cfg(not(test))]
+use crate::trace_member::CellStats;
 
 const USAGE: &str = "\
 usage:
@@ -18,6 +26,7 @@ usage:
   switchboard trace exec <computer> [--out PATH] -- <program> [args...]
   switchboard trace workload <computer> [options]
   switchboard trace sweep <computer> [sweep options] [workload options]
+  switchboard trace sweep [sweep options] --knob NAME=V1,V2 [workload options]
 
 options:
   --out PATH                 HTML report path; the trace is PATH with a .jsonl
@@ -26,6 +35,12 @@ options:
 sweep options:
   --mib LIST                 comma-separated payload sizes (default 1,4,16)
   --repeat N                 repeats per size, interleaved (default 3)
+  --knob NAME=V1,V2          restart a disposable local member for each value
+                             and group the sweep by it (omit <computer>);
+                             NAME is one of workers, threads, idle_poll_us,
+                             actor_budget, ingress_budget, channel_buffer,
+                             max_blocking_threads, event_interval,
+                             global_queue_interval
 
 workload options:
   --mib N                    payload size (default 16)
@@ -41,8 +56,10 @@ const WORKLOAD_MIB: u64 = 16;
 const WORKLOAD_PATH: &str = "/tmp/switchboard-trace-workload.txt";
 const PROBE_PRE_SLEEP_MS: u64 = 3000;
 const PROBE_POST_SLEEP_MS: u64 = 5000;
+#[cfg(not(test))]
 const REPORT_SCRIPT: &str = include_str!("../../../tools/trace-report.py");
 
+#[cfg(not(test))]
 #[derive(Deserialize)]
 struct Event {
     t_ns: u64,
@@ -52,6 +69,7 @@ struct Event {
     bytes: usize,
 }
 
+#[cfg(not(test))]
 #[derive(Default)]
 struct Summary {
     duration_s: f64,
@@ -62,6 +80,7 @@ struct Summary {
 }
 
 /// One traced client run. `workload` needs setup and measurement calls.
+#[cfg(not(test))]
 pub struct RunSpec {
     pub target: String,
     pub exec: Option<(String, Vec<String>)>,
@@ -80,6 +99,7 @@ enum Direction {
 }
 
 impl Direction {
+    #[cfg(not(test))]
     fn as_str(self) -> &'static str {
         match self {
             Self::Down => "down",
@@ -106,6 +126,7 @@ enum Source {
 }
 
 impl Source {
+    #[cfg(not(test))]
     fn as_str(self) -> &'static str {
         match self {
             Self::File => "file",
@@ -256,32 +277,78 @@ struct SweepMeta {
     repeat: u64,
     repeats: u64,
     order: u64,
+    knob: Option<String>,
+    knob_value: Option<u64>,
 }
 
 impl SweepMeta {
     fn json(&self) -> serde_json::Value {
-        json!({
+        let mut value = json!({
             "group": self.group,
             "mib": self.mib,
             "size_bytes": self.mib.saturating_mul(1024 * 1024),
             "repeat": self.repeat,
             "repeats": self.repeats,
             "order": self.order,
+        });
+        if let Some(knob) = &self.knob {
+            value["knob"] = json!(knob);
+        }
+        if let Some(knob_value) = self.knob_value {
+            value["knob_value"] = json!(knob_value);
+        }
+        value
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KnobSweep {
+    name: String,
+    values: Vec<u64>,
+}
+
+impl KnobSweep {
+    fn parse(value: &str) -> Result<Self> {
+        let (name, values) = value
+            .split_once('=')
+            .with_context(|| format!("expected --knob NAME=V1,V2, got {value}"))?;
+        trace_member::validate_knob(name)?;
+        let mut parsed = Vec::new();
+        for part in values.split(',') {
+            let part = part.trim();
+            ensure!(!part.is_empty(), "--knob needs at least one value");
+            let value: u64 = part.parse().context("--knob expects numbers")?;
+            trace_member::validate_value(name, value)?;
+            if !parsed.contains(&value) {
+                parsed.push(value);
+            }
+        }
+        ensure!(!parsed.is_empty(), "--knob needs at least one value");
+        Ok(Self {
+            name: name.to_owned(),
+            values: parsed,
         })
     }
 }
 
 #[derive(Debug)]
 struct SweepOptions {
+    target: Option<String>,
     sizes: Vec<u64>,
     repeat: u64,
     workload: WorkloadOptions,
+    knob: Option<KnobSweep>,
 }
 
 impl SweepOptions {
     fn parse(args: &[String]) -> Result<Self> {
+        let (target, args) = match args.first() {
+            Some(first) if !first.starts_with('-') => (Some(first.clone()), &args[1..]),
+            _ => (None, args),
+        };
         let mut sizes = None;
         let mut repeat = 3;
+        let mut knob = None;
         let mut workload_args = Vec::new();
         let mut index = 0;
         while index < args.len() {
@@ -299,6 +366,12 @@ impl SweepOptions {
                         .parse()
                         .context("--repeat expects a number")?;
                     ensure!(repeat > 0, "--repeat must be positive");
+                }
+                "--knob" => {
+                    index += 1;
+                    ensure!(knob.is_none(), "only one --knob axis is supported");
+                    let value = args.get(index).context("--knob needs a value")?;
+                    knob = Some(KnobSweep::parse(value)?);
                 }
                 argument => workload_args.push(argument.to_owned()),
             }
@@ -325,9 +398,11 @@ impl SweepOptions {
             }
         }
         Ok(Self {
+            target,
             sizes,
             repeat,
             workload,
+            knob,
         })
     }
 }
@@ -360,6 +435,7 @@ struct WorkloadPlan {
     post_sleep_ms: u64,
 }
 
+#[cfg(not(test))]
 pub fn run(args: Vec<String>, mut runner: impl FnMut(RunSpec) -> Result<i32>) -> Result<i32> {
     match args.as_slice() {
         [] => {
@@ -393,9 +469,9 @@ pub fn run(args: Vec<String>, mut runner: impl FnMut(RunSpec) -> Result<i32>) ->
             let options = WorkloadOptions::parse(rest)?;
             workload(target.clone(), options, &mut runner)
         }
-        [command, target, rest @ ..] if command == "sweep" => {
+        [command, rest @ ..] if command == "sweep" => {
             let options = SweepOptions::parse(rest)?;
-            sweep(target.clone(), options, &mut runner)
+            sweep(options, &mut runner)
         }
         _ => bail!("{USAGE}"),
     }
@@ -426,6 +502,7 @@ fn output_paths(out: Option<PathBuf>) -> Result<(PathBuf, PathBuf)> {
     Ok((trace, report))
 }
 
+#[cfg(not(test))]
 fn traced(
     target: String,
     exec: Option<(String, Vec<String>)>,
@@ -453,6 +530,7 @@ fn traced(
     result
 }
 
+#[cfg(not(test))]
 fn probe_child(
     target: String,
     args: &[String],
@@ -615,26 +693,47 @@ fn plan_workload(options: &WorkloadOptions) -> Result<WorkloadPlan> {
     })
 }
 
+#[cfg(not(test))]
 fn workload(
     target: String,
     options: WorkloadOptions,
     runner: &mut impl FnMut(RunSpec) -> Result<i32>,
 ) -> Result<i32> {
     let (trace, report) = output_paths(options.out.clone())?;
-    run_workload(target, options, runner, &trace, Some(&report), None, false)
+    run_workload(
+        target,
+        options,
+        runner,
+        WorkloadOutput {
+            trace: &trace,
+            report: Some(&report),
+            sweep: None,
+            quiet: false,
+            meter: None,
+        },
+    )
+    .map(|(code, _)| code)
 }
 
+/// Output paths and reporting options for one workload run.
+#[cfg(not(test))]
+struct WorkloadOutput<'a> {
+    trace: &'a Path,
+    report: Option<&'a Path>,
+    sweep: Option<&'a SweepMeta>,
+    quiet: bool,
+    meter: Option<u32>,
+}
+
+#[cfg(not(test))]
 fn run_workload(
     target: String,
     options: WorkloadOptions,
     runner: &mut impl FnMut(RunSpec) -> Result<i32>,
-    trace: &Path,
-    report: Option<&Path>,
-    sweep: Option<&SweepMeta>,
-    quiet: bool,
-) -> Result<i32> {
+    output: WorkloadOutput<'_>,
+) -> Result<(i32, Option<CellStats>)> {
     let plan = plan_workload(&options)?;
-    if !quiet && std::io::stderr().is_terminal() {
+    if !output.quiet && std::io::stderr().is_terminal() {
         eprintln!(
             "  trace · preparing {} MiB · {} · {}",
             options.mib,
@@ -659,13 +758,15 @@ fn run_workload(
         );
     }
 
-    let probe_trace = options.probe.then(|| trace.with_extension("probe.jsonl"));
+    let probe_trace = options
+        .probe
+        .then(|| output.trace.with_extension("probe.jsonl"));
     let probe = if let Some(path) = &probe_trace {
         Some(ProbeChild::start(&target, path)?)
     } else {
         None
     };
-    if options.probe && !quiet && std::io::stderr().is_terminal() {
+    if options.probe && !output.quiet && std::io::stderr().is_terminal() {
         eprintln!(
             "  trace · control ready · pre-roll {} · post-roll {}",
             human_duration(plan.pre_sleep_ms as f64 / 1000.0),
@@ -677,29 +778,36 @@ fn run_workload(
         &plan,
         options.label.as_deref(),
         probe_trace.as_deref(),
-        sweep,
+        output.sweep,
     );
+    let before = output.meter.and_then(trace_member::snapshot);
+    let started = Instant::now();
     let result = runner(RunSpec {
         target: target.clone(),
         exec: Some(plan.run.clone()),
-        trace_path: Some(trace.to_path_buf()),
+        trace_path: Some(output.trace.to_path_buf()),
         discard_stdout: true,
         input_bytes: plan.input_bytes,
         info: Some(info),
         probe: None,
     });
+    let elapsed = started.elapsed();
+    let cell = match (before, output.meter.and_then(trace_member::snapshot)) {
+        (Some(before), Some(after)) => Some(trace_member::cell_stats(before, after, elapsed)),
+        _ => None,
+    };
     if let Some(probe) = probe
         && let Err(error) = probe.stop()
     {
         eprintln!("switchboard trace: control probe stop failed: {error:#}");
     }
-    if let Some(report) = report
-        && let Err(error) = finish_trace(trace, report, &target, "workload")
+    if let Some(report) = output.report
+        && let Err(error) = finish_trace(output.trace, report, &target, "workload")
     {
         eprintln!("switchboard trace: {error:#}");
     }
     let code = result?;
-    let summary = summarize(trace).unwrap_or_default();
+    let summary = summarize(output.trace).unwrap_or_default();
     let mut mismatch = false;
     if let Some(expected) = plan.expected_out
         && summary.stdout_bytes != expected
@@ -720,17 +828,26 @@ fn run_workload(
         mismatch = true;
     }
     if mismatch {
-        return Ok(if code == 0 { 1 } else { code });
+        return Ok((if code == 0 { 1 } else { code }, cell));
     }
-    Ok(code)
+    Ok((code, cell))
 }
 
-fn sweep_trace_path(report: &Path, mib: u64, repeat: u64, repeats: u64) -> PathBuf {
+fn sweep_trace_path(
+    report: &Path,
+    mib: u64,
+    repeat: u64,
+    repeats: u64,
+    knob: Option<(&str, u64)>,
+) -> PathBuf {
     let stem = report
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or("switchboard-sweep");
-    report.with_file_name(format!("{stem}-{mib}MiB-r{repeat}of{repeats}.jsonl"))
+    let tag = knob
+        .map(|(name, value)| format!("-{name}-{value}"))
+        .unwrap_or_default();
+    report.with_file_name(format!("{stem}{tag}-{mib}MiB-r{repeat}of{repeats}.jsonl"))
 }
 
 fn sweep_runs(
@@ -738,6 +855,7 @@ fn sweep_runs(
     sizes: &[u64],
     repeats: u64,
     group: &str,
+    knob: Option<(&str, u64)>,
 ) -> Vec<(PathBuf, SweepMeta)> {
     let mut runs = Vec::with_capacity(sizes.len().saturating_mul(repeats as usize));
     let mut order = 0;
@@ -745,13 +863,15 @@ fn sweep_runs(
         for size in sizes {
             order += 1;
             runs.push((
-                sweep_trace_path(report, *size, repeat, repeats),
+                sweep_trace_path(report, *size, repeat, repeats, knob),
                 SweepMeta {
                     group: group.to_owned(),
                     mib: *size,
                     repeat,
                     repeats,
                     order,
+                    knob: knob.map(|(name, _)| name.to_owned()),
+                    knob_value: knob.map(|(_, value)| value),
                 },
             ));
         }
@@ -759,47 +879,169 @@ fn sweep_runs(
     runs
 }
 
-fn sweep(
-    target: String,
-    options: SweepOptions,
-    runner: &mut impl FnMut(RunSpec) -> Result<i32>,
-) -> Result<i32> {
+#[cfg(not(test))]
+fn wait_for_member(target: &str, runner: &mut impl FnMut(RunSpec) -> Result<i32>) -> Result<()> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let result = runner(RunSpec {
+            target: target.to_owned(),
+            exec: Some((
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), "exit 0".to_owned()],
+            )),
+            trace_path: None,
+            discard_stdout: true,
+            input_bytes: None,
+            info: None,
+            probe: None,
+        });
+        if matches!(&result, Ok(0)) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let last = match result {
+                Ok(code) => format!("exit {code}"),
+                Err(error) => format!("{error:#}"),
+            };
+            bail!("disposable member {target} did not become reachable: {last}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+#[cfg(not(test))]
+fn write_cell(trace: &Path, cell: &CellStats) -> Result<()> {
+    let path = trace.with_extension("cell.json");
+    fs::write(&path, serde_json::to_vec(cell)?).with_context(|| format!("write {}", path.display()))
+}
+
+#[cfg(not(test))]
+fn sweep(options: SweepOptions, runner: &mut impl FnMut(RunSpec) -> Result<i32>) -> Result<i32> {
     let report = options
         .workload
         .out
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("switchboard-sweep.html"));
     let (_, report) = output_paths(Some(report))?;
+    let target = match (&options.knob, options.target.clone()) {
+        (Some(_), Some(_)) => {
+            bail!("--knob starts a disposable local member; omit <computer>")
+        }
+        (Some(_), None) => None,
+        (None, Some(target)) => Some(target),
+        (None, None) => bail!("sweep needs <computer> or --knob NAME=V1,V2"),
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let group = format!("sweep-{now}-{}", std::process::id());
-    let runs = sweep_runs(&report, &options.sizes, options.repeat, &group);
-    let total = runs.len();
-    let mut traces = Vec::with_capacity(total);
-    for (index, (trace, meta)) in runs.into_iter().enumerate() {
-        let size = meta.mib;
-        let repeat = meta.repeat;
-        let mut run = options.workload.clone();
-        run.mib = size;
-        run.label = Some(match &options.workload.label {
-            Some(label) => format!("{label} · {size} MiB r{repeat}"),
-            None => format!("{size} MiB r{repeat}"),
-        });
-        if std::io::stderr().is_terminal() {
+    let mut traces = Vec::new();
+    let mut index = 0usize;
+    if let Some(knob) = &options.knob {
+        let root = report.with_extension("members");
+        if root.exists() {
+            fs::remove_dir_all(&root)
+                .with_context(|| format!("clear old member fixtures {}", root.display()))?;
+        }
+        fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+        let total = knob
+            .values
+            .len()
+            .saturating_mul(options.sizes.len())
+            .saturating_mul(options.repeat as usize);
+        for value in &knob.values {
+            let dir = root.join(format!("{}-{value}", knob.name));
+            let member = trace_member::Member::start(&knob.name, *value, &dir)?;
+            wait_for_member(member.key(), runner)?;
+            let runs = sweep_runs(
+                &report,
+                &options.sizes,
+                options.repeat,
+                &group,
+                Some((&knob.name, *value)),
+            );
+            for (trace, meta) in runs {
+                index += 1;
+                let size = meta.mib;
+                let repeat = meta.repeat;
+                let mut run = options.workload.clone();
+                run.mib = size;
+                run.label = Some(format!("{}={value} · {size} MiB r{repeat}", knob.name));
+                if std::io::stderr().is_terminal() {
+                    eprintln!(
+                        "  trace · sweep {index}/{total} · {}={value} · {size} MiB · repeat {repeat}/{}",
+                        knob.name, options.repeat
+                    );
+                }
+                let (code, cell) = run_workload(
+                    member.key().to_owned(),
+                    run,
+                    runner,
+                    WorkloadOutput {
+                        trace: &trace,
+                        report: None,
+                        sweep: Some(&meta),
+                        quiet: true,
+                        meter: Some(member.pid()),
+                    },
+                )?;
+                ensure!(
+                    code == 0,
+                    "sweep run {}={value} {size} MiB repeat {repeat} exited with {code}",
+                    knob.name
+                );
+                if let Some(cell) = cell {
+                    write_cell(&trace, &cell)?;
+                }
+                traces.push(trace);
+            }
+            member.finish()?;
+        }
+        if let Err(error) = fs::remove_dir_all(&root) {
             eprintln!(
-                "  trace · sweep {}/{total} · {size} MiB · repeat {repeat}/{}",
-                index + 1,
-                options.repeat
+                "switchboard trace: could not remove {}: {error}",
+                root.display()
             );
         }
-        let code = run_workload(target.clone(), run, runner, &trace, None, Some(&meta), true)?;
-        ensure!(
-            code == 0,
-            "sweep run {size} MiB repeat {repeat} exited with {code}"
-        );
-        traces.push(trace);
+    } else {
+        let target = target.expect("target checked above");
+        let runs = sweep_runs(&report, &options.sizes, options.repeat, &group, None);
+        let total = runs.len();
+        for (trace, meta) in runs {
+            index += 1;
+            let size = meta.mib;
+            let repeat = meta.repeat;
+            let mut run = options.workload.clone();
+            run.mib = size;
+            run.label = Some(match &options.workload.label {
+                Some(label) => format!("{label} · {size} MiB r{repeat}"),
+                None => format!("{size} MiB r{repeat}"),
+            });
+            if std::io::stderr().is_terminal() {
+                eprintln!(
+                    "  trace · sweep {index}/{total} · {size} MiB · repeat {repeat}/{}",
+                    options.repeat
+                );
+            }
+            let (code, _) = run_workload(
+                target.clone(),
+                run,
+                runner,
+                WorkloadOutput {
+                    trace: &trace,
+                    report: None,
+                    sweep: Some(&meta),
+                    quiet: true,
+                    meter: None,
+                },
+            )?;
+            ensure!(
+                code == 0,
+                "sweep run {size} MiB repeat {repeat} exited with {code}"
+            );
+            traces.push(trace);
+        }
     }
     let text = generate_report(&traces, &report)?;
     print!("{text}");
@@ -807,6 +1049,7 @@ fn sweep(
     Ok(0)
 }
 
+#[cfg(not(test))]
 fn workload_info(
     target: &str,
     plan: &WorkloadPlan,
@@ -844,6 +1087,7 @@ fn workload_info(
     .to_string()
 }
 
+#[cfg(not(test))]
 fn session_info(target: &str, mode: &str) -> serde_json::Value {
     json!({
         "v": 1,
@@ -854,6 +1098,7 @@ fn session_info(target: &str, mode: &str) -> serde_json::Value {
     })
 }
 
+#[cfg(not(test))]
 fn finish_trace(trace: &Path, report: &Path, target: &str, mode: &str) -> Result<()> {
     let nonempty = fs::metadata(trace)
         .map(|meta| meta.len() > 0)
@@ -883,6 +1128,7 @@ fn finish_trace(trace: &Path, report: &Path, target: &str, mode: &str) -> Result
     Ok(())
 }
 
+#[cfg(not(test))]
 fn summarize(path: &Path) -> Result<Summary> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut first = None;
@@ -907,6 +1153,7 @@ fn summarize(path: &Path) -> Result<Summary> {
     Ok(summary)
 }
 
+#[cfg(not(test))]
 fn human_duration(seconds: f64) -> String {
     if seconds < 1.0 {
         format!("{:.0}ms", seconds * 1000.0)
@@ -917,6 +1164,7 @@ fn human_duration(seconds: f64) -> String {
     }
 }
 
+#[cfg(not(test))]
 fn human_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let value = bytes as f64;
@@ -931,6 +1179,7 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(not(test))]
 fn generate_report(traces: &[PathBuf], report: &Path) -> Result<String> {
     let mut last_error = String::new();
     for program in ["python3", "python"] {
@@ -956,12 +1205,14 @@ fn generate_report(traces: &[PathBuf], report: &Path) -> Result<String> {
     bail!("report generator failed: {last_error}");
 }
 
+#[cfg(not(test))]
 struct ProbeChild {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stopped: bool,
 }
 
+#[cfg(not(test))]
 impl ProbeChild {
     fn start(target: &str, trace: &Path) -> Result<Self> {
         let executable = std::env::current_exe().context("resolve switchboard executable")?;
@@ -1012,6 +1263,7 @@ impl ProbeChild {
     }
 }
 
+#[cfg(not(test))]
 impl Drop for ProbeChild {
     fn drop(&mut self) {
         if self.stopped {
@@ -1088,9 +1340,10 @@ mod tests {
     #[test]
     fn sweep_options_sort_and_deduplicate_sizes() {
         let options = SweepOptions::parse(&args(&[
-            "--mib", "16,1,4,4", "--repeat", "2", "--source", "zero",
+            "operator", "--mib", "16,1,4,4", "--repeat", "2", "--source", "zero",
         ]))
         .unwrap();
+        assert_eq!(options.target.as_deref(), Some("operator"));
         assert_eq!(options.sizes, vec![1, 4, 16]);
         assert_eq!(options.repeat, 2);
         assert_eq!(options.workload.mib, 1);
@@ -1100,6 +1353,7 @@ mod tests {
     #[test]
     fn sweep_options_default_to_one_four_sixteen_thrice() {
         let options = SweepOptions::parse(&[]).unwrap();
+        assert_eq!(options.target, None);
         assert_eq!(options.sizes, vec![1, 4, 16]);
         assert_eq!(options.repeat, 3);
         assert_eq!(options.workload.mib, 1);
@@ -1117,7 +1371,7 @@ mod tests {
 
     #[test]
     fn sweep_runs_are_repeat_major_and_order_numbered() {
-        let runs = sweep_runs(Path::new("/tmp/bench.html"), &[1, 4], 2, "group");
+        let runs = sweep_runs(Path::new("/tmp/bench.html"), &[1, 4], 2, "group", None);
         assert_eq!(runs.len(), 4);
         assert_eq!(runs[0].0, PathBuf::from("/tmp/bench-1MiB-r1of2.jsonl"));
         assert_eq!(runs[1].0, PathBuf::from("/tmp/bench-4MiB-r1of2.jsonl"));
@@ -1130,6 +1384,8 @@ mod tests {
                 repeat: 1,
                 repeats: 2,
                 order: 2,
+                knob: None,
+                knob_value: None,
             }
         );
         assert_eq!(runs[3].1.order, 4);
@@ -1143,6 +1399,8 @@ mod tests {
             repeat: 2,
             repeats: 3,
             order: 5,
+            knob: None,
+            knob_value: None,
         };
         let value = meta.json();
         assert_eq!(value["group"], "g");
@@ -1154,12 +1412,51 @@ mod tests {
     }
 
     #[test]
+    fn knob_sweep_parses_values_and_rejects_bad_names() {
+        let options = SweepOptions::parse(&args(&["--knob", "threads=1,2,2,4"])).unwrap();
+        assert_eq!(
+            options.knob,
+            Some(KnobSweep {
+                name: "threads".to_owned(),
+                values: vec![1, 2, 4],
+            })
+        );
+        assert!(SweepOptions::parse(&args(&["--knob", "nope=1"])).is_err());
+        assert!(SweepOptions::parse(&args(&["--knob", "threads=0"])).is_err());
+        assert!(SweepOptions::parse(&args(&["--knob", "threads="])).is_err());
+        assert!(
+            SweepOptions::parse(&args(&["--knob", "threads=1", "--knob", "workers=2"])).is_err()
+        );
+    }
+
+    #[test]
+    fn knob_runs_tag_trace_files_and_metadata() {
+        let runs = sweep_runs(
+            Path::new("/tmp/bench.html"),
+            &[4],
+            1,
+            "group",
+            Some(("threads", 2)),
+        );
+        assert_eq!(
+            runs[0].0,
+            PathBuf::from("/tmp/bench-threads-2-4MiB-r1of1.jsonl")
+        );
+        let value = runs[0].1.json();
+        assert_eq!(value["knob"], "threads");
+        assert_eq!(value["knob_value"], 2);
+    }
+
+    #[test]
     fn workload_plan_separates_down_up_and_echo_streams() {
         let down = plan_workload(
             &WorkloadOptions::parse(&args(&["--mib", "2", "--source", "zero"])).unwrap(),
         )
         .unwrap();
         assert_eq!(down.bytes, 2 * 1024 * 1024);
+        assert_eq!(down.direction, Direction::Down);
+        assert_eq!(down.block, None);
+        assert_eq!(down.gap_ms, None);
         assert_eq!(down.expected_out, Some(2 * 1024 * 1024));
         assert_eq!(down.expected_in, None);
         assert_eq!(down.input_bytes, None);
@@ -1207,6 +1504,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(paced.source, Source::Paced);
+        assert_eq!(paced.block, Some(65536));
+        assert_eq!(paced.gap_ms, Some(10));
         assert!(paced.setup.is_none());
         assert!(paced.run.1[1].contains("sleep 0.010"));
 
