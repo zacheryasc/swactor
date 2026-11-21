@@ -20,289 +20,7 @@ use crate::cli_terminal::Terminal;
 use crate::local_control;
 use crate::protocol::{Frame, MAX_DATA, read_frame, write_frame};
 
-/// Optional JSONL trace of the real client's frame boundary timestamps.
-///
-/// `SWITCHBOARD_TRACE=/path/to/session.jsonl` enables one line per event.
-/// Disabled by default: no clock read, no lock, no allocation.
-mod trace {
-    use std::fs::File;
-    use std::io::{BufWriter, Write};
-    #[cfg(not(test))]
-    use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, LazyLock};
-    #[cfg(not(test))]
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use parking_lot::Mutex;
-    use serde::Serialize;
-
-    static TRACE: LazyLock<Mutex<Option<Arc<Trace>>>> = LazyLock::new(|| Mutex::new(None));
-    static ENABLED: AtomicBool = AtomicBool::new(false);
-
-    fn current() -> Option<Arc<Trace>> {
-        if !ENABLED.load(Ordering::Acquire) {
-            return None;
-        }
-        TRACE.lock().clone()
-    }
-
-    #[derive(Serialize)]
-    struct Event {
-        t_ns: u64,
-        dir: &'static str,
-        phase: &'static str,
-        bytes: usize,
-        kind: &'static str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        wall_ns: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        status: Option<i32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        seq: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        info: Option<String>,
-    }
-
-    #[cfg(not(test))]
-    #[derive(Default)]
-    struct Progress {
-        received: AtomicU64,
-        sent: AtomicU64,
-    }
-
-    struct Trace {
-        start: std::time::Instant,
-        writer: Mutex<BufWriter<File>>,
-        #[cfg(not(test))]
-        progress: Progress,
-        #[cfg(not(test))]
-        show_progress: bool,
-        #[cfg(not(test))]
-        last_print_ns: AtomicU64,
-    }
-
-    #[cfg(not(test))]
-    pub(super) struct FlushOnDrop {
-        progress: bool,
-    }
-
-    #[cfg(not(test))]
-    impl Drop for FlushOnDrop {
-        fn drop(&mut self) {
-            stop();
-            if self.progress {
-                clear_progress();
-            }
-        }
-    }
-
-    #[cfg(not(test))]
-    fn stop() {
-        ENABLED.store(false, Ordering::Release);
-        let trace = TRACE.lock().take();
-        if let Some(trace) = trace {
-            let _ = trace.writer.lock().flush();
-        }
-    }
-
-    #[cfg(not(test))]
-    pub(super) fn guard(
-        path: Option<std::path::PathBuf>,
-        allow_env: bool,
-        show_progress: bool,
-        info: Option<&str>,
-    ) -> Option<FlushOnDrop> {
-        let path = path.or_else(|| {
-            allow_env
-                .then(|| std::env::var_os("SWITCHBOARD_TRACE").map(std::path::PathBuf::from))
-                .flatten()
-        })?;
-        if path.as_os_str().is_empty() {
-            return None;
-        }
-        let file = match File::create(&path) {
-            Ok(file) => file,
-            Err(error) => {
-                eprintln!(
-                    "switchboard trace: cannot create {}: {error}",
-                    path.display()
-                );
-                return None;
-            }
-        };
-        stop();
-        let trace = Arc::new(Trace {
-            start: std::time::Instant::now(),
-            writer: Mutex::new(BufWriter::new(file)),
-            progress: Progress::default(),
-            show_progress,
-            last_print_ns: AtomicU64::new(0),
-        });
-        *TRACE.lock() = Some(trace.clone());
-        ENABLED.store(true, Ordering::Release);
-        let wall_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
-        let mut event = base_event(&trace, "meta", "start", 0, "control");
-        event.wall_ns = Some(wall_ns);
-        event.info = info.map(str::to_owned);
-        write_event(&trace, event);
-        Some(FlushOnDrop {
-            progress: show_progress,
-        })
-    }
-
-    fn base_event(
-        trace: &Trace,
-        dir: &'static str,
-        phase: &'static str,
-        bytes: usize,
-        kind: &'static str,
-    ) -> Event {
-        Event {
-            t_ns: trace.start.elapsed().as_nanos() as u64,
-            dir,
-            phase,
-            bytes,
-            kind,
-            wall_ns: None,
-            status: None,
-            seq: None,
-            info: None,
-        }
-    }
-
-    fn write_event(trace: &Trace, event: Event) {
-        let mut writer = trace.writer.lock();
-        if serde_json::to_writer(&mut *writer, &event).is_ok() {
-            let _ = writer.write_all(b"\n");
-        }
-    }
-
-    pub(super) fn record(dir: &'static str, phase: &'static str, bytes: usize, kind: &'static str) {
-        if let Some(trace) = current() {
-            #[cfg(not(test))]
-            {
-                match (dir, phase) {
-                    ("out", "recv") => {
-                        trace
-                            .progress
-                            .received
-                            .fetch_add(bytes as u64, Ordering::Relaxed);
-                    }
-                    ("in", "sent") => {
-                        trace
-                            .progress
-                            .sent
-                            .fetch_add(bytes as u64, Ordering::Relaxed);
-                    }
-                    _ => {}
-                }
-                write_event(&trace, base_event(&trace, dir, phase, bytes, kind));
-                if bytes > 0 && matches!((dir, phase), ("out", "recv") | ("in", "sent")) {
-                    maybe_print_progress(&trace);
-                }
-            }
-            #[cfg(test)]
-            write_event(&trace, base_event(&trace, dir, phase, bytes, kind));
-        }
-    }
-
-    pub(super) fn record_exit(status: i32) {
-        if let Some(trace) = current() {
-            let mut event = base_event(&trace, "out", "exit", 0, "control");
-            event.status = Some(status);
-            write_event(&trace, event);
-        }
-    }
-
-    #[cfg(not(test))]
-    pub(super) fn record_probe(phase: &'static str, seq: u64, bytes: usize) {
-        if let Some(trace) = current() {
-            let mut event = base_event(&trace, "probe", phase, bytes, "control");
-            event.seq = Some(seq);
-            write_event(&trace, event);
-        }
-    }
-
-    #[cfg(not(test))]
-    fn maybe_print_progress(trace: &Trace) {
-        if !trace.show_progress {
-            return;
-        }
-        let elapsed = trace.start.elapsed();
-        let now = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        let last = trace.last_print_ns.load(Ordering::Relaxed);
-        if last != 0 && now.saturating_sub(last) < 250_000_000 {
-            return;
-        }
-        trace.last_print_ns.store(now, Ordering::Relaxed);
-        let received = trace.progress.received.load(Ordering::Relaxed);
-        let sent = trace.progress.sent.load(Ordering::Relaxed);
-        let bytes = received.saturating_add(sent);
-        let rate = bytes as f64 / elapsed.as_secs_f64().max(0.001);
-        print_progress(elapsed.as_secs_f64(), bytes, rate);
-    }
-
-    #[cfg(not(test))]
-    fn print_progress(elapsed: f64, bytes: u64, rate: f64) {
-        let spinner = ['|', '/', '-', '\\'][((elapsed * 4.0) as usize) % 4];
-        let (dim, cyan, yellow, reset) = if std::env::var_os("NO_COLOR").is_none() {
-            ("\x1b[2m", "\x1b[36m", "\x1b[33m", "\x1b[0m")
-        } else {
-            ("", "", "", "")
-        };
-        eprint!(
-            "\r\x1b[2K  {dim}trace{reset} {:>6}  {cyan}{}{reset}  {yellow}{}{reset}  {spinner}",
-            progress_duration(elapsed),
-            progress_bytes(bytes as f64),
-            progress_rate(rate),
-        );
-        let _ = std::io::stderr().flush();
-    }
-
-    #[cfg(not(test))]
-    fn clear_progress() {
-        eprint!("\r\x1b[2K");
-        let _ = std::io::stderr().flush();
-    }
-
-    #[cfg(not(test))]
-    fn progress_duration(seconds: f64) -> String {
-        if seconds < 60.0 {
-            format!("{seconds:.1}s")
-        } else {
-            format!("{}m{:02}s", (seconds / 60.0).floor(), seconds % 60.0)
-        }
-    }
-
-    #[cfg(not(test))]
-    fn progress_bytes(value: f64) -> String {
-        const KIB: f64 = 1024.0;
-        if value < KIB {
-            format!("{value:.0} B")
-        } else if value < KIB * KIB {
-            format!("{:.1} KiB", value / KIB)
-        } else if value < KIB * KIB * KIB {
-            format!("{:.1} MiB", value / (KIB * KIB))
-        } else {
-            format!("{:.2} GiB", value / (KIB * KIB * KIB))
-        }
-    }
-
-    #[cfg(not(test))]
-    fn progress_rate(value: f64) -> String {
-        const KIB: f64 = 1024.0;
-        if value < KIB {
-            format!("{value:.0} B/s")
-        } else if value < KIB * KIB {
-            format!("{:.1} KiB/s", value / KIB)
-        } else {
-            format!("{:.1} MiB/s", value / (KIB * KIB))
-        }
-    }
-}
+use crate::trace::{self, Kind, Sink, Stream};
 
 /// Where a trace should be written. Explicit paths never consult the
 /// environment, so workloads can run an untraced setup step.
@@ -356,7 +74,11 @@ impl AsyncRead for PayloadReader {
 }
 
 #[cfg(not(test))]
-pub(crate) async fn probe(target: String, config: ProbeConfig) -> Result<()> {
+pub(crate) async fn probe(
+    target: String,
+    config: ProbeConfig,
+    blocking: &BlockingWorkSender,
+) -> Result<()> {
     use std::io::Write;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -368,11 +90,13 @@ pub(crate) async fn probe(target: String, config: ProbeConfig) -> Result<()> {
         "cadence": "daemon ping",
     })
     .to_string();
-    let _trace = trace::guard(Some(config.trace_path.clone()), false, false, Some(&info));
+    let recording = trace::Session::start(blocking, config.trace_path, Some(info), false, false)?;
+    let sink = Some(recording.sink());
+    let result = async {
     let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
     let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
     handshake(&mut stream).await?;
-    trace::record("meta", "handshake", 0, "control");
+    trace::record(sink, Kind::Handshake, Stream::Control, 0, None);
     write_frame(
         &mut stream,
         &Frame::Exec {
@@ -382,9 +106,9 @@ pub(crate) async fn probe(target: String, config: ProbeConfig) -> Result<()> {
         },
     )
     .await?;
-    trace::record("out", "open", 0, "control");
+    trace::record(sink, Kind::Open, Stream::Control, 0, None);
     let (mut reader, mut writer) = tokio::io::split(stream);
-    await_ready(&mut reader).await?;
+    await_ready(&mut reader, sink).await?;
 
     let mut control = BufReader::new(tokio::io::stdin());
     let mut control_line = String::new();
@@ -398,7 +122,8 @@ pub(crate) async fn probe(target: String, config: ProbeConfig) -> Result<()> {
     let first = sequence;
     let line = format!("probe {first}\n");
     write_frame(&mut writer, &Frame::Stdin(line.clone().into_bytes())).await?;
-    trace::record_probe("sent", first, line.len());
+    recording.sink().probe(Kind::ProbeSent, first, line.len());
+    trace::record(sink, Kind::Sent, Stream::Stdin, line.len(), None);
     let mut outstanding: Option<u64> = Some(first);
     sequence += 1;
 
@@ -407,6 +132,8 @@ pub(crate) async fn probe(target: String, config: ProbeConfig) -> Result<()> {
             frame = read_frame(&mut reader) => {
                 match frame? {
                     Some(Frame::Stdout(bytes)) => {
+                        let chunk = trace::record(sink, Kind::Recv, Stream::Stdout, bytes.len(), None);
+                        trace::record(sink, Kind::Written, Stream::Stdout, bytes.len(), Some(chunk));
                         remote.push_str(&String::from_utf8_lossy(&bytes));
                         while let Some(position) = remote.find('\n') {
                             let line = remote[..position].trim().to_owned();
@@ -418,22 +145,24 @@ pub(crate) async fn probe(target: String, config: ProbeConfig) -> Result<()> {
                                 continue;
                             };
                             if outstanding == Some(received) {
-                                trace::record_probe("recv", received, line.len());
+                                recording.sink().probe(Kind::ProbeRecv, received, line.len());
                                 outstanding = None;
                             }
                         }
                     }
                     Some(Frame::Ping) => {
                         if outstanding.take().is_some() {
-                            trace::record_probe("missed", sequence.saturating_sub(1), 0);
+                            recording.sink().probe(Kind::ProbeMissed, sequence.saturating_sub(1), 0);
                         }
                         let line = format!("probe {sequence}\n");
                         write_frame(&mut writer, &Frame::Stdin(line.clone().into_bytes())).await?;
-                        trace::record_probe("sent", sequence, line.len());
+                        recording.sink().probe(Kind::ProbeSent, sequence, line.len());
+                        trace::record(sink, Kind::Sent, Stream::Stdin, line.len(), None);
                         outstanding = Some(sequence);
                         sequence += 1;
                     }
-                    Some(Frame::Exit(_)) => break,
+                    Some(Frame::Exit(0)) => break,
+                    Some(Frame::Exit(status)) => bail!("probe exited with status {status}"),
                     Some(Frame::Error(error)) => bail!("{error}"),
                     Some(_) => {}
                     None => bail!("probe session disconnected"),
@@ -450,6 +179,15 @@ pub(crate) async fn probe(target: String, config: ProbeConfig) -> Result<()> {
         }
     }
     Ok(())
+    }.await;
+    recording.end_window();
+    match result {
+        Ok(()) => recording.finish(),
+        Err(error) => match recording.abort() {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!("aborting probe trace: {cleanup:#}"))),
+        },
+    }
 }
 
 /// Refuse to speak to a daemon built from different sources.
@@ -491,6 +229,7 @@ pub async fn run(
     trace: TraceOptions,
     discard_stdout: bool,
     input_bytes: Option<u64>,
+    recording: &mut Option<trace::Session>,
 ) -> Result<i32> {
     // Only shell connections complete the final command and opt into a terminal.
     let shell = exec.is_none();
@@ -498,18 +237,29 @@ pub async fn run(
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal();
-    let _trace = trace::guard(
-        trace.path,
-        trace.env,
-        !interactive
-            && std::io::stderr().is_terminal()
-            && (discard_stdout || !std::io::stdout().is_terminal()),
-        trace.info.as_deref(),
-    );
+    let raw = trace.path.is_none() && trace.env;
+    let path = trace.path.or_else(|| {
+        trace
+            .env
+            .then(|| std::env::var_os("SWITCHBOARD_TRACE").map(std::path::PathBuf::from))
+            .flatten()
+    });
+    if let Some(path) = path.filter(|path| !path.as_os_str().is_empty()) {
+        *recording = Some(trace::Session::start(
+            blocking,
+            path,
+            trace.info,
+            !interactive
+                && std::io::stderr().is_terminal()
+                && (discard_stdout || !std::io::stdout().is_terminal()),
+            raw,
+        )?);
+    }
+    let sink = recording.as_ref().map(trace::Session::sink);
     let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
     let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
     handshake(&mut stream).await?;
-    trace::record("meta", "handshake", 0, "control");
+    trace::record(sink, Kind::Handshake, Stream::Control, 0, None);
     let mut terminal = if interactive {
         Some(Terminal::open(blocking)?)
     } else {
@@ -530,7 +280,7 @@ pub async fn run(
         },
     };
     write_frame(&mut stream, &open).await?;
-    trace::record("out", "open", 0, "control");
+    trace::record(sink, Kind::Open, Stream::Control, 0, None);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut output: Box<dyn AsyncWrite + Unpin + Send> = if discard_stdout {
         Box::new(tokio::io::sink())
@@ -544,21 +294,21 @@ pub async fn run(
     };
     let send = async {
         match &mut terminal {
-            Some(terminal) => forward_terminal(terminal, &mut writer).await,
-            None => forward_input(&mut *input, &mut writer, shell)
+            Some(terminal) => forward_terminal(terminal, &mut writer, sink).await,
+            None => forward_input(&mut *input, &mut writer, shell, sink)
                 .await
                 .map(|()| 1),
         }
     };
     let receive = async {
-        await_ready(&mut reader).await?;
+        await_ready(&mut reader, sink).await?;
         if interactive {
             error
                 .write_all(format!("Connected to {target:?}. Ctrl-] disconnects.\r\n").as_bytes())
                 .await?;
             error.flush().await?;
         }
-        forward_output(&mut reader, &mut *output, &mut error).await
+        forward_output(&mut reader, &mut *output, &mut error, sink).await
     };
     let result = tokio::select! {
         result = send => result,
@@ -569,9 +319,27 @@ pub async fn run(
     drop(writer);
     // Restore the console before any potentially blocked local output flush.
     drop(terminal);
-    output.flush().await?;
-    error.flush().await?;
-    result
+    let flush = async {
+        output.flush().await?;
+        error.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Some(recording) = recording.as_ref() {
+        recording.end_window();
+    }
+    match (result, flush) {
+        (Err(error), Err(cleanup)) => {
+            Err(error.context(format!("flushing shell output: {cleanup:#}")))
+        }
+        (Err(error), _) => Err(error),
+        (Ok(status), Err(error)) if status != 0 => {
+            eprintln!("switchboard: flushing output after exit {status}: {error:#}");
+            Ok(status)
+        }
+        (Ok(_), Err(error)) => Err(error),
+        (Ok(status), Ok(())) => Ok(status),
+    }
 }
 
 #[cfg(not(test))]
@@ -587,11 +355,14 @@ pub async fn forget_name(name: String) -> Result<()> {
     }
 }
 
-pub(crate) async fn await_ready(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+pub(crate) async fn await_ready(
+    reader: &mut (impl AsyncRead + Unpin),
+    sink: Option<&Sink>,
+) -> Result<()> {
     loop {
         match read_frame(reader).await? {
             Some(Frame::Ready) => {
-                trace::record("in", "ready", 0, "control");
+                trace::record(sink, Kind::Ready, Stream::Control, 0, None);
                 return Ok(());
             }
             Some(Frame::Ping) => {}
@@ -612,6 +383,7 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite +
     input: &mut R,
     writer: &mut W,
     complete_shell_line: bool,
+    sink: Option<&Sink>,
 ) -> Result<()> {
     let mut data = Vec::with_capacity(MAX_DATA);
     let mut needs_newline = false;
@@ -626,7 +398,7 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite +
             needs_newline = complete_shell_line && data.last() != Some(&b'\n');
             let bytes = data.len();
             let frame = Frame::Stdin(data);
-            trace::record("in", "read", bytes, "stdin");
+            let chunk = trace::record(sink, Kind::Read, Stream::Stdin, bytes, None);
             if let Err(error) = write_frame(writer, &frame).await {
                 if is_broken_pipe(&error) {
                     // The remote process may have exited after consuming the
@@ -637,7 +409,7 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite +
                 }
                 return Err(error);
             }
-            trace::record("in", "sent", bytes, "stdin");
+            trace::record(sink, Kind::Sent, Stream::Stdin, bytes, Some(chunk));
             data = match frame {
                 Frame::Stdin(data) => data,
                 _ => unreachable!(),
@@ -650,7 +422,7 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite +
                 }
                 return Err(error);
             }
-            trace::record("in", "eof", 0, "control");
+            trace::record(sink, Kind::Eof, Stream::Control, 0, None);
             // EOF closes only remote stdin. Output owns normal session completion.
             return std::future::pending().await;
         }
@@ -661,28 +433,30 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite +
 async fn forward_terminal<W: AsyncWrite + Unpin>(
     terminal: &mut Terminal,
     writer: &mut W,
+    sink: Option<&Sink>,
 ) -> Result<i32> {
     let completion = terminal.take_completion();
-    forward_terminal_events(terminal.events(), completion, writer).await
+    forward_terminal_events(terminal.events(), completion, writer, sink).await
 }
 
 async fn forward_terminal_events<W: AsyncWrite + Unpin>(
     events: &mut tokio::sync::mpsc::Receiver<Event>,
     completion: tokio::sync::oneshot::Receiver<std::io::Result<()>>,
     writer: &mut W,
+    sink: Option<&Sink>,
 ) -> Result<i32> {
     let send = async {
         while let Some(event) = events.recv().await {
             let (frame, kind, bytes) = match event {
-                Event::Resize(size) => (Frame::Resize(size), "resize", 0),
+                Event::Resize(size) => (Frame::Resize(size), Stream::Resize, 0),
                 Event::Input(bytes) => {
                     let bytes_len = bytes.len();
-                    (Frame::Stdin(bytes), "stdin", bytes_len)
+                    (Frame::Stdin(bytes), Stream::Stdin, bytes_len)
                 }
             };
-            trace::record("in", "read", bytes, kind);
+            let chunk = trace::record(sink, Kind::Read, kind, bytes, None);
             write_frame(writer, &frame).await?;
-            trace::record("in", "sent", bytes, kind);
+            trace::record(sink, Kind::Sent, kind, bytes, Some(chunk));
         }
         // Completion owns EOF, cancellation, and explicit overload errors.
         std::future::pending::<Result<i32>>().await
@@ -690,8 +464,8 @@ async fn forward_terminal_events<W: AsyncWrite + Unpin>(
     tokio::select! {
         biased;
         result = completion => {
-            trace::record("in", "closed", 0, "control");
             result.context("terminal input worker disappeared")??;
+            trace::record(sink, Kind::Closed, Stream::Control, 0, None);
             Ok(0)
         }
         result = send => result,
@@ -706,6 +480,7 @@ pub(crate) async fn forward_output<
     reader: &mut R,
     output: &mut O,
     error: &mut E,
+    sink: Option<&Sink>,
 ) -> Result<i32> {
     loop {
         // This future remains inside the independent output pump across input
@@ -716,23 +491,37 @@ pub(crate) async fn forward_output<
         {
             Frame::Ping => {}
             Frame::Stdout(bytes) => {
-                trace::record("out", "recv", bytes.len(), "stdout");
+                let chunk = trace::record(sink, Kind::Recv, Stream::Stdout, bytes.len(), None);
                 output.write_all(&bytes).await?;
                 output.flush().await?;
-                trace::record("out", "written", bytes.len(), "stdout");
+                trace::record(
+                    sink,
+                    Kind::Written,
+                    Stream::Stdout,
+                    bytes.len(),
+                    Some(chunk),
+                );
             }
             Frame::Stderr(bytes) => {
-                trace::record("out", "recv", bytes.len(), "stderr");
+                let chunk = trace::record(sink, Kind::Recv, Stream::Stderr, bytes.len(), None);
                 error.write_all(&bytes).await?;
                 error.flush().await?;
-                trace::record("out", "written", bytes.len(), "stderr");
+                trace::record(
+                    sink,
+                    Kind::Written,
+                    Stream::Stderr,
+                    bytes.len(),
+                    Some(chunk),
+                );
             }
             Frame::Exit(status) => {
-                trace::record_exit(status);
+                if let Some(sink) = sink {
+                    sink.exit(status);
+                }
                 return Ok(status);
             }
             Frame::Error(error) => {
-                trace::record("out", "error", error.len(), "control");
+                trace::record(sink, Kind::Error, Stream::Control, error.len(), None);
                 bail!("{error}")
             }
             _ => bail!("operator daemon sent an unexpected shell frame"),
@@ -829,7 +618,7 @@ mod tests {
                     }
                 };
                 let bytes = tokio::select! {
-                    result = forward_input(&mut input, &mut writer, shell) => panic!("EOF ended the session: {result:?}"),
+                    result = forward_input(&mut input, &mut writer, shell, None) => panic!("EOF ended the session: {result:?}"),
                     bytes = receive => bytes,
                 };
                 let mut expected = script.to_vec();
@@ -850,10 +639,10 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let client = async {
-                await_ready(&mut reader).await.unwrap();
+                await_ready(&mut reader, None).await.unwrap();
                 tokio::select! {
-                    result = forward_input(&mut input, &mut writer, true) => panic!("input ended: {result:?}"),
-                    result = forward_output(&mut reader, &mut stdout, &mut stderr) => result.unwrap(),
+                    result = forward_input(&mut input, &mut writer, true, None) => panic!("input ended: {result:?}"),
+                    result = forward_output(&mut reader, &mut stdout, &mut stderr, None) => result.unwrap(),
                 }
             };
             let server = async {
@@ -887,7 +676,7 @@ mod tests {
                     .send(Event::Input(vec![b'x'; MAX_DATA]))
                     .await
                     .unwrap();
-                let pump = forward_terminal_events(&mut input, completion, &mut writer);
+                let pump = forward_terminal_events(&mut input, completion, &mut writer, None);
                 tokio::pin!(pump);
                 assert!(
                     std::future::poll_fn(|cx| std::task::Poll::Ready(pump.as_mut().poll(cx)))

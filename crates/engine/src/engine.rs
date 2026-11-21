@@ -2,19 +2,18 @@
 
 use parking_lot::{Condvar, Mutex};
 use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use crate::backend::{Capabilities, EngineError, ExecutionBackend};
-use crate::metrics::{
-    BackendMetrics, BlockingWorkGuard, EngineMetrics, ObservedTask, ObservedTimer, TaskKind,
-    observe_blocking,
-};
-use crate::time::{EngineInstant, Interval, Timeout, Timer};
+use crate::metrics::{BackendMetrics, BlockingWorkGuard, EngineMetrics, ObservedTask, TaskKind};
+use crate::time::{EngineInstant, Interval, Timeout, Timer, backend_now};
 use swactor::actor::{ActorAddress, Message};
 use swactor::runtime::{ExternalSender, Runtime, RuntimeParts};
+use swactor::stats::MetricsControl;
 
 /// The composite engine: retains a configured core runtime handle and its
 /// execution backend, and owns one core-driving loop per worker.
@@ -27,7 +26,7 @@ pub struct Engine {
     /// lifetime. Core workers are moved into substrate tasks at construction.
     _runtime: Runtime,
     ownership: Arc<OwnershipCounters>,
-    metrics: Option<Arc<EngineMetrics>>,
+    metrics: Arc<EngineMetrics>,
 }
 
 impl Engine {
@@ -38,35 +37,32 @@ impl Engine {
     /// if `backend` does not advertise a capability the engine requires (at
     /// minimum, `tasks`).
     pub fn new(parts: RuntimeParts, backend: impl ExecutionBackend) -> Result<Self, EngineError> {
-        Self::new_with_metrics(parts, backend, None)
-    }
-
-    /// Construct an engine with opt-in aggregate metrics.
-    ///
-    /// Passing `None` is identical to [`Engine::new`]. Metrics add task,
-    /// blocking, timer, and core-driver aggregates; they do not change
-    /// scheduling behaviour.
-    pub fn new_with_metrics(
-        parts: RuntimeParts,
-        backend: impl ExecutionBackend,
-        metrics: Option<Arc<EngineMetrics>>,
-    ) -> Result<Self, EngineError> {
+        let control = parts.runtime().metrics_control();
         let backend: Arc<dyn ExecutionBackend> = Arc::new(backend);
         if !backend.capabilities().tasks {
             return Err(EngineError::MissingRequiredCapability);
         }
         let runtime = parts.runtime().clone();
         let workers = parts.into_workers();
+        let metrics = Arc::new(EngineMetrics::new(workers.len(), control));
         // Install one core-driving loop per worker. This is substrate-neutral —
         // no Tokio feature gate — so core progression does not silently
         // disappear when an alternate backend is used (ENGINE_SPEC.md).
-        crate::core_driver::install(workers, &backend, metrics.clone());
+        crate::core_driver::install(workers, &backend, &metrics);
         Ok(Engine {
             backend,
             _runtime: runtime,
             ownership: Arc::new(OwnershipCounters::default()),
             metrics,
         })
+    }
+
+    pub fn metrics(&self) -> &Arc<EngineMetrics> {
+        &self.metrics
+    }
+
+    pub fn metrics_control(&self) -> &Arc<MetricsControl> {
+        self.metrics.control()
     }
 
     /// Return a clonable handle for engine time and blocking-I/O submission.
@@ -79,7 +75,7 @@ impl Engine {
         EngineHandle {
             backend: Arc::downgrade(&self.backend),
             ownership: Arc::clone(&self.ownership),
-            metrics: self.metrics.clone(),
+            metrics: Some(Arc::clone(&self.metrics)),
         }
     }
 
@@ -92,7 +88,7 @@ impl Engine {
         TaskSpawner {
             backend: Arc::downgrade(&self.backend),
             ownership: Arc::clone(&self.ownership),
-            metrics: self.metrics.clone(),
+            metrics: Some(Arc::clone(&self.metrics)),
             label: TaskKind::Other,
         }
     }
@@ -184,6 +180,16 @@ impl Drop for OwnershipGuard {
     }
 }
 impl TaskSpawner {
+    /// Exclude diagnostic work from metrics, retaining engine ownership.
+    pub fn diagnostic(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            ownership: Arc::clone(&self.ownership),
+            metrics: None,
+            label: self.label,
+        }
+    }
+
     /// Return a clone that stamps new tasks with `label`.
     pub fn with_label(&self, label: TaskKind) -> Self {
         let mut clone = self.clone();
@@ -196,7 +202,22 @@ impl TaskSpawner {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.with_label(kind).spawn(task);
+        if let Some(backend) = self.backend.upgrade() {
+            let guard = self.ownership.begin(OwnershipKind::Task);
+            if let Some(metrics) = &self.metrics {
+                let observed =
+                    ObservedTask::new(kind, Arc::clone(metrics), self.backend.clone(), task);
+                backend.spawn(Box::pin(async move {
+                    let _guard = guard;
+                    observed.await;
+                }));
+            } else {
+                backend.spawn(Box::pin(async move {
+                    let _guard = guard;
+                    task.await;
+                }));
+            }
+        }
     }
 
     /// Schedule cooperative work, discarding it if the engine has stopped.
@@ -204,29 +225,7 @@ impl TaskSpawner {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Some(backend) = self.backend.upgrade() {
-            let guard = self.ownership.begin(OwnershipKind::Task);
-            match &self.metrics {
-                Some(metrics) => {
-                    let observed = ObservedTask::new(
-                        self.label,
-                        Arc::clone(metrics),
-                        self.backend.clone(),
-                        task,
-                    );
-                    backend.spawn(Box::pin(async move {
-                        let _guard = guard;
-                        observed.await;
-                    }));
-                }
-                None => {
-                    backend.spawn(Box::pin(async move {
-                        let _guard = guard;
-                        task.await;
-                    }));
-                }
-            }
-        }
+        self.spawn_labeled(self.label, task);
     }
 }
 
@@ -246,26 +245,19 @@ impl BlockingWorkSender {
     ///
     /// Use this for diagnostic threads that must not contaminate the workload's
     /// blocking queue and run-time statistics.
-    pub fn without_metrics(&self) -> Self {
-        let mut clone = self.clone();
-        clone.metrics = None;
-        clone
+    pub fn diagnostic(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            ownership: Arc::clone(&self.ownership),
+            metrics: None,
+        }
     }
 
     /// Submit one blocking I/O operation without occupying an actor worker.
     ///
     /// Returns the operation unchanged if the owning engine has stopped.
     pub fn submit(&self, work: crate::BoxWork) -> Result<(), crate::BoxWork> {
-        let Some(backend) = self.backend.upgrade() else {
-            return Err(work);
-        };
-        let guard = self.ownership.begin(OwnershipKind::Blocking);
-        let work = observe_blocking(self.metrics.clone(), work);
-        backend.spawn_blocking(Box::new(move || {
-            let _guard = guard;
-            work();
-        }));
-        Ok(())
+        self.submit_owned(work, |work| work())
     }
 
     /// Submit owned I/O state, returning it unchanged if the engine has stopped.
@@ -281,12 +273,10 @@ impl BlockingWorkSender {
             return Err(value);
         };
         let guard = self.ownership.begin(OwnershipKind::Blocking);
-        let mut work_guard = BlockingWorkGuard::new(self.metrics.clone());
+        let work_guard = BlockingWorkGuard::new(self.metrics.clone());
         backend.spawn_blocking(Box::new(move || {
             let _guard = guard;
-            work_guard.start();
-            work(value);
-            work_guard.finish_completed();
+            work_guard.run(|| work(value));
         }));
         Ok(())
     }
@@ -314,14 +304,10 @@ impl BlockingWorkSender {
             completed: false,
             ownership: Some(self.ownership.begin(OwnershipKind::Blocking)),
         };
-        let mut work_guard = BlockingWorkGuard::new(self.metrics.clone());
+        let work_guard = BlockingWorkGuard::new(self.metrics.clone());
         backend.spawn_blocking(Box::new(move || {
-            work_guard.start();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-            match &result {
-                Ok(_) => work_guard.finish_completed(),
-                Err(_) => work_guard.finish_panicked(),
-            }
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work_guard.run(work)));
             drop(completion.ownership.take());
             completion.completed = true;
             *completion.inner.0.lock() = Some(result);
@@ -358,15 +344,12 @@ impl BlockingWorkSender {
             ));
         }
         let ownership = self.ownership.begin(OwnershipKind::Blocking);
-        let mut work_guard = BlockingWorkGuard::new(self.metrics.clone());
+        let work_guard = BlockingWorkGuard::new(self.metrics.clone());
         let join = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
                 let _ownership = ownership;
-                work_guard.start();
-                let result = work();
-                work_guard.finish_completed();
-                result
+                work_guard.run(work)
             })?;
         Ok(OwnedIoThread { join: Some(join) })
     }
@@ -593,6 +576,15 @@ impl<T> ActorCompletion<T> {
 }
 
 impl EngineHandle {
+    /// Exclude diagnostic timers and blocking work without relinquishing ownership.
+    pub fn diagnostic(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            ownership: Arc::clone(&self.ownership),
+            metrics: None,
+        }
+    }
+
     /// Upgrade to the live backend, or `None` if the owning engine is gone.
     fn backend(&self) -> Option<Arc<dyn ExecutionBackend>> {
         self.backend.upgrade()
@@ -613,33 +605,18 @@ impl EngineHandle {
     /// fires.
     pub fn timer(&self, delay: Duration) -> Timer {
         match self.backend() {
-            Some(backend) => {
-                let inner = backend.timer(delay);
-                match &self.metrics {
-                    Some(metrics) => Timer {
-                        inner: Box::pin(ObservedTimer::new(
-                            inner,
-                            delay,
-                            Arc::clone(metrics),
-                            self.backend.clone(),
-                        )),
-                    },
-                    None => Timer { inner },
-                }
-            }
-            None => Timer::closed(),
+            Some(backend) => self.make_timer(delay, Some(backend.timer(delay))),
+            None => Timer::new(None, self.backend.clone(), delay, None),
         }
     }
 
     /// Produce a future that recurs every `period`.
     pub fn interval(&self, period: Duration) -> Interval {
-        Interval {
-            period,
-            backend: self.backend.clone(),
-            current: None,
-            metrics: self.metrics.clone(),
-            deadline: None,
-        }
+        Interval(self.make_timer(period, None))
+    }
+
+    fn make_timer(&self, delay: Duration, inner: Option<crate::BoxTimer>) -> Timer {
+        Timer::new(inner, self.backend.clone(), delay, self.metrics.clone())
     }
 
     /// Schedule one typed message for delivery after `delay`.
@@ -664,8 +641,8 @@ impl EngineHandle {
         let actor_timer = ActorTimer {
             cancellation: Arc::clone(&cancellation),
         };
-        let mut timer = Box::pin(self.timer(delay));
         if let Some(backend) = self.backend() {
+            let mut timer = self.make_timer(delay, Some(backend.timer(delay)));
             let guard = self.ownership.begin(OwnershipKind::ActorTimer);
             backend.spawn(Box::pin(poll_fn(move |cx| {
                 let _guard = &guard;
@@ -676,7 +653,7 @@ impl EngineHandle {
                 if cancellation.cancelled.load(Ordering::Acquire) {
                     return Poll::Ready(());
                 }
-                if Future::poll(timer.as_mut(), cx).is_ready() {
+                if Pin::new(&mut timer).poll(cx).is_ready() {
                     let _ = sender.send_to(actor, message.clone());
                     Poll::Ready(())
                 } else {
@@ -708,9 +685,8 @@ impl EngineHandle {
         let actor_timer = ActorTimer {
             cancellation: Arc::clone(&cancellation),
         };
-        let handle = self.clone();
-        let mut interval = Box::pin(handle.interval(period));
         if let Some(backend) = self.backend() {
+            let mut interval = self.interval(period);
             let guard = self.ownership.begin(OwnershipKind::ActorTimer);
             backend.spawn(Box::pin(poll_fn(move |cx| {
                 let _guard = &guard;
@@ -721,7 +697,7 @@ impl EngineHandle {
                 if cancellation.cancelled.load(Ordering::Acquire) {
                     return Poll::Ready(());
                 }
-                match Future::poll(interval.as_mut(), cx) {
+                match Pin::new(&mut interval).poll(cx) {
                     Poll::Ready(()) => {
                         if cancellation.cancelled.load(Ordering::Acquire)
                             || sender.send_to(actor, message.clone()).is_err()
@@ -751,10 +727,7 @@ impl EngineHandle {
     /// Falls back to the real wall clock once the owning engine has been
     /// dropped, since the substrate clock is no longer available.
     pub fn now(&self) -> EngineInstant {
-        match self.backend() {
-            Some(backend) => backend.now(),
-            None => EngineInstant::now(),
-        }
+        backend_now(&self.backend)
     }
 
     /// Read the backend's portable aggregate counters.

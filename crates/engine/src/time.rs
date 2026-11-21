@@ -13,7 +13,7 @@ pub(crate) use std::time::Instant;
 pub(crate) use web_time::Instant;
 
 use crate::backend::{BoxTimer, ExecutionBackend};
-use crate::metrics::{EngineMetrics, elapsed_ns};
+use crate::metrics::{EngineMetrics, TimingStamp};
 
 /// A monotonic engine time instant.
 ///
@@ -60,6 +60,12 @@ impl Add<Duration> for EngineInstant {
     }
 }
 
+pub(crate) fn backend_now(backend: &Weak<dyn ExecutionBackend>) -> EngineInstant {
+    backend
+        .upgrade()
+        .map_or_else(EngineInstant::now, |backend| backend.now())
+}
+
 /// A future that completes after a configured delay.
 ///
 /// Constructed by [`EngineHandle::timer`](crate::EngineHandle::timer). Safe to
@@ -68,17 +74,52 @@ impl Add<Duration> for EngineInstant {
 /// the substrate's time driver is available. The delay is therefore measured
 /// from first poll, not from construction.
 pub struct Timer {
-    pub(crate) inner: BoxTimer,
+    inner: Option<BoxTimer>,
+    backend: Weak<dyn ExecutionBackend>,
+    delay: Duration,
+    metrics: Option<Arc<EngineMetrics>>,
+    state: TimerState,
+}
+
+// A live arm can have no timestamp at Off or Basic.
+enum TimerState {
+    Unarmed,
+    Armed(Option<TimingStamp>),
+    Fired,
 }
 
 impl Timer {
-    /// A timer that never fires — used when the owning engine has been
-    /// dropped, so a handle can still produce a [`Timer`] without keeping the
-    /// backend alive (ENGINE_SPEC.md).
-    pub(crate) fn closed() -> Self {
-        Timer {
-            inner: Box::pin(std::future::pending()),
+    pub(crate) fn new(
+        inner: Option<BoxTimer>,
+        backend: Weak<dyn ExecutionBackend>,
+        delay: Duration,
+        metrics: Option<Arc<EngineMetrics>>,
+    ) -> Self {
+        Self {
+            inner,
+            backend,
+            delay,
+            metrics,
+            state: TimerState::Unarmed,
         }
+    }
+
+    fn arm(&mut self, now: impl FnOnce(&Weak<dyn ExecutionBackend>) -> EngineInstant) {
+        self.state = TimerState::Armed(
+            self.metrics
+                .as_ref()
+                .and_then(|metrics| metrics.timer_armed(|| now(&self.backend) + self.delay)),
+        );
+    }
+
+    fn rearm(&mut self) -> bool {
+        let Some(backend) = self.backend.upgrade() else {
+            self.inner = None;
+            return false;
+        };
+        self.inner = Some(backend.timer(self.delay));
+        self.arm(|_| backend.now());
+        true
     }
 }
 
@@ -86,11 +127,36 @@ impl Future for Timer {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        // `Timer` is `Unpin` (it holds only a `Pin<Box<…>>`), so projecting the
-        // pin onto the inner timer is sound without `unsafe`.
-        self.get_mut().inner.as_mut().poll(cx)
+        let this = self.get_mut();
+        if this.inner.is_none() {
+            return Poll::Pending;
+        }
+        if matches!(this.state, TimerState::Unarmed) {
+            this.arm(backend_now);
+        }
+        let result = this.inner.as_mut().unwrap().as_mut().poll(cx);
+        if result.is_ready()
+            && let TimerState::Armed(deadline) = this.state
+        {
+            this.state = TimerState::Fired;
+            if let Some(metrics) = &this.metrics {
+                metrics.timer_fired(deadline, || backend_now(&this.backend));
+            }
+        }
+        result
     }
 }
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if matches!(self.state, TimerState::Armed(_))
+            && let Some(metrics) = &self.metrics
+        {
+            metrics.timer_cancelled();
+        }
+    }
+}
+
 /// Error returned when a [`Timeout`] elapses before the inner future completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Elapsed;
@@ -144,82 +210,22 @@ impl<F: Future> Future for Timeout<F> {
 /// Unlike the generic `Future` convention, polling after a `Poll::Ready` is
 /// defined behavior for this type: it re-arms and fires again on the next
 /// period. This is what lets it be awaited in a loop.
-pub struct Interval {
-    pub(crate) period: Duration,
-    pub(crate) backend: Weak<dyn ExecutionBackend>,
-    pub(crate) current: Option<BoxTimer>,
-    pub(crate) metrics: Option<Arc<EngineMetrics>>,
-    pub(crate) deadline: Option<EngineInstant>,
-}
+pub struct Interval(pub(crate) Timer);
 
 impl Future for Interval {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = self.get_mut();
-        // Arm a timer on first poll (lazy: safe to construct off-runtime). If
-        // the owning engine is gone there is no substrate to arm against, so
-        // the interval simply stops firing.
-        if this.current.is_none() {
-            if let Some(backend) = this.backend.upgrade() {
-                this.current = Some(backend.timer(this.period));
-                if let Some(metrics) = &this.metrics {
-                    this.deadline = Some(backend.now() + this.period);
-                    metrics.timer_armed();
-                }
-            } else {
-                return Poll::Pending;
-            }
+        let timer = &mut self.get_mut().0;
+        // Construct lazily, and stop once the owning backend is gone.
+        if timer.inner.is_none() && !timer.rearm() {
+            return Poll::Pending;
         }
-        // Poll the active timer; the mutable borrow ends at the `;` so the
-        // re-arm assignment below is legal.
-        let ready = this
-            .current
-            .as_mut()
-            .expect("timer armed above")
-            .as_mut()
-            .poll(cx)
-            .is_ready();
-        if ready {
-            if let Some(metrics) = &this.metrics {
-                let now = this
-                    .backend
-                    .upgrade()
-                    .map_or_else(EngineInstant::now, |backend| backend.now());
-                let late_ns = this
-                    .deadline
-                    .map_or(0, |deadline| elapsed_ns(deadline, now));
-                metrics.timer_fired(late_ns);
-            }
-            this.deadline = None;
-            // Re-arm for the next period; if the engine dropped between ticks,
-            // drop the spent timer so the next poll returns Pending.
-            match this.backend.upgrade() {
-                Some(backend) => {
-                    this.current = Some(backend.timer(this.period));
-                    if let Some(metrics) = &this.metrics {
-                        this.deadline = Some(backend.now() + this.period);
-                        metrics.timer_armed();
-                    }
-                }
-                None => this.current = None,
-            }
-            Poll::Ready(())
-        } else {
-            Poll::Pending
+        let result = Pin::new(&mut *timer).poll(cx);
+        if result.is_ready() {
+            // Keep the next arm live between ticks, even if not polled again.
+            timer.rearm();
         }
-    }
-}
-
-impl Drop for Interval {
-    fn drop(&mut self) {
-        // A deadline is present only while an arm is live (armed and not yet
-        // fired). Dropping one terminates that arm as cancelled; each re-arm is
-        // counted separately, so at quiescence armed == fired + cancelled.
-        if self.deadline.is_some()
-            && let Some(metrics) = &self.metrics
-        {
-            metrics.timer_cancelled();
-        }
+        result
     }
 }

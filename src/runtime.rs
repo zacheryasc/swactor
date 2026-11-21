@@ -19,7 +19,9 @@ use crate::channel::{AsyncReceiver, Receiver, Sender};
 pub use crate::config::RuntimeConfig;
 use crate::delivery::{AddressMap, Envelope, InboxRegistry, WorkerId};
 use crate::extension::RuntimeExtension;
-use crate::stats::{RuntimeMetrics, RuntimeStats, StatsHook, WorkerInfo, WorkerStats};
+use crate::stats::{
+    MetricsControl, MetricsLevel, RuntimeMetrics, RuntimeStats, StatsHook, WorkerInfo, WorkerStats,
+};
 // Re-export stats types so existing code using `runtime::*` still works
 use crate::Error;
 use crate::worker::Worker;
@@ -117,6 +119,7 @@ pub(crate) struct RuntimeShared {
     pub(crate) spawn_txs: Vec<Sender<SpawnRequest>>,
     pub(crate) admin_txs: Vec<Sender<AdminCommand>>,
     pub(crate) worker_stats: Vec<Arc<WorkerStats>>,
+    pub(crate) metrics_control: Arc<MetricsControl>,
     /// Round-robin cursor for runtime-handle spawns.
     pub(crate) rr_worker: AtomicUsize,
     pub(crate) stats_hook: OnceLock<Arc<dyn StatsHook>>,
@@ -282,6 +285,7 @@ impl RuntimeParts {
         let mut admin_rxs = Vec::with_capacity(n);
         let mut admin_txs = Vec::with_capacity(n);
         let mut worker_stats = Vec::with_capacity(n);
+        let metrics_control = Arc::new(MetricsControl::default());
         for _ in 0..n {
             let transfer_rx = Receiver::<Envelope>::new(channel_buffer_size);
             transfer_txs.push(transfer_rx.new_sender());
@@ -295,7 +299,9 @@ impl RuntimeParts {
             admin_txs.push(admin_rx.new_sender());
             admin_rxs.push(admin_rx);
 
-            worker_stats.push(Arc::new(WorkerStats::new()));
+            worker_stats.push(Arc::new(WorkerStats::with_control(Arc::clone(
+                &metrics_control,
+            ))));
         }
 
         let shared = Arc::new(RuntimeShared {
@@ -307,6 +313,7 @@ impl RuntimeParts {
             spawn_txs,
             admin_txs,
             worker_stats,
+            metrics_control,
             rr_worker: AtomicUsize::new(0),
             stats_hook: OnceLock::new(),
             process_output_observer: OnceLock::new(),
@@ -530,21 +537,36 @@ impl Runtime {
         }
     }
 
-    /// Returns aggregate performance counters without draining tick timings.
-    ///
-    /// Unlike [`Runtime::stats`], this is safe to call while running a
-    /// measurement: it only reads monotonic atomics and histograms.
+    /// Shared instrumentation control, initially Basic.
+    pub fn metrics_control(&self) -> Arc<MetricsControl> {
+        Arc::clone(&self.shared.metrics_control)
+    }
+
+    /// Non-destructive concurrent observation. A changed generation invalidates
+    /// interval arithmetic; timing is available only during stable Detailed capture.
     pub fn metrics(&self) -> RuntimeMetrics {
-        let num_workers = self.shared.worker_count();
+        let control = &self.shared.metrics_control;
+        let state = control.state();
+        let capture_start_ns = control.capture_ns();
+        let workers = self
+            .shared
+            .worker_stats
+            .iter()
+            .enumerate()
+            .map(|(index, stats)| stats.aggregate(index))
+            .collect();
+        let capture_end_ns = control.capture_ns();
+        let generation_end = control.generation();
         RuntimeMetrics {
-            num_workers,
-            workers: self
-                .shared
-                .worker_stats
-                .iter()
-                .enumerate()
-                .map(|(index, stats)| stats.aggregate(index))
-                .collect(),
+            level: state.level,
+            generation: state.generation,
+            generation_end,
+            capture_start_ns,
+            capture_end_ns,
+            timing_available: state.level == MetricsLevel::Detailed
+                && state.generation == generation_end,
+            num_workers: self.shared.worker_count(),
+            workers,
         }
     }
 

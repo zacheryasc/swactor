@@ -1,11 +1,10 @@
 # Actor Core and Engine Performance Observability
 
-Status: implemented 2026-11-20; knob sweeps now run through
-`switchboard trace sweep --knob`. See Implementation notes at the end.
+Status: aggregate substrate implemented; trace integration superseded by
+`notes/SWITCHBOARD_TRACE_REPORT_SPEC.md`.
 
-This document is the working reference for the actor-core and engine
-observability lane. It is intentionally aggregate-first: big-picture run
-statistics now, per-event/per-tick microscopy later.
+This reference describes retained engine/runtime instrumentation and the optional
+daemon recorder. Trace workloads measure client/operator snapshots separately.
 
 ## Goal
 
@@ -13,10 +12,6 @@ Expose the performance internals of the actor core and the engine so that
 Switchboard can answer, from real running statistics:
 
 - How hard is the core working?
-- Where does control-plane latency come from: handler time, mailbox/queue wait,
-  engine idle park, scheduler runqueue wait, or task-pool contention?
-- How do engine and core knobs change throughput, latency, and CPU cost?
-- Which profile fits a particular device and process mix?
 
 Anchor the measurements on the real Switchboard daemon composition: one
 logical actor worker by default, two Tokio threads, `core_idle_poll = 500 us`,
@@ -30,10 +25,8 @@ Do not add synthetic actor topologies or a new harness composition.
   `TickTiming` ring untouched; aggregate tick duration and counters alongside it.
 - No scheduler policy changes, mailbox bounds, or fairness experiments yet.
 - No `cluster::install` refactor or new Switchboard lib target.
-- No synthetic workload harness. Knob comparisons use the real trace workload
-  and its report; the recorder is an implementation detail.
-- No per-run raw engine-metric archive. The trace cell keeps the process CPU,
-  runqueue, and RSS it needs; full JSONL remains available when requested.
+- No synthetic workload harness. Shell bulk traffic is a data-plane proxy.
+- No hardware/member resource reporting in trace reports.
 
 ## Aggregate measurements
 
@@ -107,27 +100,6 @@ Add to `TokioConfig`:
 
 Record the full tuning profile in every run's metadata.
 
-## Knob sweeps
-
-`switchboard trace sweep --knob NAME=V1,V2 --mib 1,4,16 --repeat N` starts a
-disposable local member per value, joins the operator the CLI already talks to,
-runs the existing trace cells, and writes one report grouped by the knob. The
-report adds member CPU and runqueue per cell. The synthetic `cargo xtask perf`
-harness was removed; the trace workload is the only driver.
-
-## Switchboard scenarios
-
-Drive the real daemon; no synthetic workload layer:
-
-- idle daemon;
-- membership transition fanout;
-- registry register/resolve/gossip;
-- directory claims and route handshakes;
-- lifecycle timer/peer changes;
-- session interference from real shell/process work;
-- telemetry stats-hook and sampler overhead.
-
-The recorder labels each run through its config; one scenario per run is enough.
 
 ## Implementation map
 
@@ -136,9 +108,8 @@ The recorder labels each run through its config; one scenario per run is enough.
 - New `crates/engine/src/metrics.rs`: task kinds, `EngineMetrics`, aggregate
   snapshots, backend metrics, observed task/timer/blocking wrappers.
 - `crates/engine/src/lib.rs`: exports.
-- `crates/engine/src/engine.rs`: `Engine::new_with_metrics`, optional metrics on
-  `Engine`, `EngineHandle`, `TaskSpawner`, `BlockingWorkSender`;
-  `TaskSpawner::with_label` and `spawn_labeled`.
+- `crates/engine/src/engine.rs`: always-present metrics through `Engine::new`,
+  shared Off/Basic/Detailed runtime control, labeled task capabilities.
 - `crates/engine/src/time.rs`: observed timers and interval lateness.
 - `crates/engine/src/core_driver.rs`: poll, busy/idle, and park aggregates.
 - `crates/engine/src/backend.rs`: default `metrics()` backend hook.
@@ -174,9 +145,8 @@ The recorder labels each run through its config; one scenario per run is enough.
 `SWITCHBOARD_PERF_CONFIG=/path/to/config.json` enables the recorder. The first
 line is `meta` with scenario, build, and tuning profile; each subsequent line is
 one aggregate sample with engine tasks/core, runtime worker aggregates, host
-CPU, and per-thread counters. The trace sweep uses this file to apply the knob
-configuration; it writes the per-cell CPU, runqueue, and RSS to
-`<trace>.cell.json` for the trace report.
+CPU, and per-thread counters. Trace reports instead consume client/operator
+before/after sidecars; they do not parse this recorder's JSONL.
 
 ## Verification
 
@@ -193,8 +163,7 @@ configuration; it writes the per-cell CPU, runqueue, and RSS to
 
 ## Implementation notes
 
-- `Engine::new_with_metrics(parts, backend, Option<Arc<EngineMetrics>>)` is the
-  opt-in constructor; `Engine::new` is unchanged.
+- `Engine::new` always owns the metrics substrate, with Basic recording by default.
 - `TaskSpawner::with_label(TaskKind)` and `spawn_labeled` apply coarse labels;
   `TaskSpawner::spawn` remains the only scheduling path.
 - `Runtime::metrics()` returns `WorkerAggregate` counters without draining the
@@ -206,7 +175,7 @@ configuration; it writes the per-cell CPU, runqueue, and RSS to
 - The recorder runs through
   `BlockingWorkSender::without_metrics().spawn_owned_thread(...)` so it does not
   contaminate the blocking aggregates it is measuring.
-- Recorder sampling is Linux-only; other platforms load no recorder.
+- Recorder sampling is Linux-only; unsupported requests fail explicitly.
 
 Example config:
 

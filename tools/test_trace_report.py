@@ -394,29 +394,25 @@ class SweepTests(unittest.TestCase):
         ]
         self.assertIs(TR.default_trace(traces), traces[1])
 
-    def test_knob_sweep_groups_values_and_medians_cpu(self) -> None:
-        traces = []
-        for value, cpu, runq in [(1, 90.0, 120.0), (2, 140.0, 480.0)]:
-            trace = self.sweep_trace(1, 1, 1000, 0)
-            trace.name = f"threads-{value}"
-            trace.bench["knob"] = "threads"
-            trace.bench["knob_value"] = value
-            trace.cell = {"cpu_pct": cpu, "runqueue_ms_per_s": runq, "rss_bytes": 1024}
-            traces.append(trace)
-        traces.append(self.sweep_trace(1, 1, 1200, 0))
-        sweeps = TR.collect_sweeps(traces, 20)
-        self.assertEqual(len(sweeps), 1)
-        rows = sweeps[0]["rows"]
-        self.assertEqual([row["knob_value"] for row in rows], [1, 2, None])
-        self.assertEqual(rows[0]["cpu_pct"], 90.0)
-        self.assertEqual(rows[1]["runqueue_ms_per_s"], 480.0)
-        html = TR.sweep_section(sweeps[0], 0)
-        self.assertIn("threads=1", html)
-        self.assertIn("threads=2", html)
-        self.assertIn("Member daemon cost", html)
-        text = TR.render_sweeps(sweeps)
-        self.assertIn("threads={1, 2}", text)
-        self.assertIn("Member daemon cost", text)
+
+def version_two(events: list[dict] | None = None, dropped: int = 0) -> list[dict]:
+    events = down_events() if events is None else events
+    events[0]["schema_version"] = 2
+    for index, event in enumerate(events[1:]):
+        event["event_id"] = index
+        if event.get("phase") in {"recv", "written"} and event.get("dir") == "out":
+            event.setdefault("chunk_id", 0)
+    events.append({
+        "schema_version": 2, "dir": "meta", "phase": "finish", "kind": "control",
+        "bytes": 0, "t_ns": 40_000_000, "elapsed_ns": 40_000_000,
+        "outcome": "success", "status": 0, "stdin_bytes": 0,
+        "stdout_bytes": 4096, "stderr_bytes": 4096,
+        "attempted_events": len(events) - 1 + dropped,
+        "written_events": len(events) - 1, "dropped_events": dropped,
+        "queue_capacity": 65536, "queue_high_water": 8,
+    })
+    return events
+
 
 def histogram_fixture(counts: dict[int, int], sum_ns: int = 0) -> dict:
     buckets = [counts.get(index, 0) for index in range(64)]
@@ -494,8 +490,36 @@ class HistogramTests(unittest.TestCase):
                 TR.histogram_delta(before, after)
 
 
+def metrics_fixture(role: str, level: str = "detailed", elapsed: int = 1_000_000_000) -> dict:
+    snapshots = []
+    for index in range(2):
+        histogram = {"count": index, "sum_ns": index * 8,
+                     "buckets": [index if bucket == 3 else 0 for bucket in range(64)]}
         engine = {"tasks": [{"kind": "shell-session", "spawned": 3 + index,
+                             "completed": 1 + index, "active": 2 - index, "peak_active": 5}]}
+        if level == "detailed":
+            engine["tasks"][0]["run_histogram"] = histogram
             engine["tasks"][0]["run_ns"] = histogram["sum_ns"]
+        snapshots.append({
+            "capture_start_ns": 100 + index * elapsed,
+            "capture_end_ns": 110 + index * elapsed, "wall_ns": 200 + index * elapsed,
+            "metrics_generation": 7, "engine": {} if level == "off" else engine,
+            "runtime": {},
+            "process": {"cpu_user_ns": index * 2_000_000_000, "cpu_system_ns": 0,
+                        "rss_bytes": 4096 - index * 1024, "threads": 4 - index},
+        })
+    return {
+        "schema_version": 1, "run_id": "run-123", "role": role, "build": "build-1",
+        "process": {"pid": 123 if role == "client" else 456, "instance_id": role + "-instance"},
+        "metrics": {"requested": level, "request_origin": "explicit", "previous": "basic",
+                    "effective": level},
+        "capabilities": {"process_cpu": True, "rss": True, "threads": True,
+                         "runqueue": False, "backend": False,
+                         "limitations": ["Runqueue interval unavailable because threads may disappear."]},
+        "before": snapshots[0], "after": snapshots[1],
+    }
+
+
 def synthetic_work_trace(mib: int, repeat: int, level: str = "detailed") -> TR.Trace:
     """Explicitly synthetic report fixture, also usable for isolated browser checks."""
     duration_ms = 4000 + mib * 100 + repeat * 200
@@ -722,8 +746,91 @@ class WorkAggregationTests(unittest.TestCase):
         self.assertNotEqual(selected["1"]["status"], selected["2"]["status"])
 
 
+class IntegrityAndMetricsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="trace-metrics-test-"))
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.path = self.directory / "run.jsonl"
+
+    def write_events(self, events: list[dict]) -> Path:
+        self.path.write_text("\n".join(json.dumps(event) for event in events) + "\n")
+        return self.path
+
+    def bundle(self, level: str = "detailed", mutate=None) -> Path:
+        events = version_two()
+        events[0].update({"run_id": "run-123", "build": "build-1"})
+        for role in ("client", "operator"):
+            filename = f"run.{role}.metrics.json"
+            events[0][f"{role}_metrics"] = filename
+            events[0][f"{role}_metrics_level"] = level
+            data = metrics_fixture(role, level, 1_000_000_000 if role == "client" else 2_000_000_000)
+            if mutate is not None and role == "client":
+                mutate(data)
+            (self.directory / filename).write_text(json.dumps(data))
+        return self.write_events(events)
+
+    def test_complete_footer_preserves_payload_math_and_probe_alignment(self) -> None:
+        trace = TR.load_trace(self.write_events(version_two()))
+        self.assertEqual(trace.payload_ms, 10)
+        self.assertEqual(trace.write_total_ms, 10)
+        self.assertEqual(trace.probe_start_wall_ms, 1010)
+        self.assertEqual(trace.probe_end_wall_ms, 1020)
+        self.assertEqual(trace.end_ms, 40)
+        self.assertAlmostEqual(trace.rate_mib_s, 8192 / MIB / 0.01)
         self.assertEqual(trace.footer["dropped_events"], 0)
         self.assertEqual(trace.footer["attempted_events"], trace.footer["written_events"])
+
+    def test_loss_uses_exact_totals_and_never_fifo_pairs_missing_chunks(self) -> None:
+        events = down_events()
+        # A surviving receive precedes the write belonging to a dropped receive.
+        events.pop(4)
+        events[4]["t_ns"] = 25_000_000
+        events[5]["kind"] = "stdout"
+        events[5]["chunk_id"] = 1
+        events[6]["kind"] = "stdout"
+        events[6]["chunk_id"] = 1
+        events[6]["t_ns"] = 30_000_000
+        events = version_two(events, dropped=1)
+        events[-1].update(stdout_bytes=8192, stderr_bytes=0)
+        trace = TR.load_trace(self.write_events(events))
+        self.assertEqual(trace.stdout_bytes, 8192)
+        self.assertEqual(len(trace.chunks), 1)
+        self.assertEqual(trace.chunks[0].write_ms, 10)
+        self.assertEqual(TR.expected_lines(trace, None), ["out 8.0 KiB · OK"])
+        self.assertIsNone(trace.payload_ms)
+        self.assertIsNone(trace.rate_mib_s)
+        self.assertIsNone(TR.flow_rate(trace, 20))
+        self.assertIsNone(TR.time_parts(trace, 20))
+        self.assertEqual(TR.bucket_rates(trace, 0.01), [])
+        self.assertEqual(TR.pauses(trace, 20), [])
+        self.assertEqual(TR.direction_rows(trace, 20), [])
+        trace.pairs = [TR.Pair(0, 0, 10, 1, "stdout", wall_sent_ms=1000)]
+        baseline = make_trace(pairs=[TR.Pair(0, 0, 5, 1, "stdout", wall_sent_ms=1000)])
+        TR.apply_residuals(trace, baseline, 50)
+        self.assertIsNone(trace.pairs[0].residual_ms)
+
+    def test_missing_footer_truncation_and_bad_counts_are_errors(self) -> None:
+        for mutation in (
+            lambda events: events.pop(),
+            lambda events: events[-1].update(written_events=999),
+            lambda events: events[-1].update(attempted_events=999),
+            lambda events: events[-1].update(stdout_bytes=123),
+            lambda events: events[-1].update(outcome="failed"),
+            lambda events: events[2].update(event_id=events[1]["event_id"]),
+        ):
+            with self.subTest(mutation=mutation):
+                events = version_two()
+                mutation(events)
+                with self.assertRaises(SystemExit):
+                    TR.load_trace(self.write_events(events))
+        self.write_events(version_two())
+        with self.path.open("a") as output:
+            output.write('{"t_ns":')
+        with self.assertRaisesRegex(SystemExit, "footer"):
+            TR.load_trace(self.path)
+
+    def test_client_operator_cost_uses_own_intervals_and_endpoint_gauges(self) -> None:
+        trace = TR.load_trace(self.bundle())
         for role, interval_ms, percent in (("client", 1000, 200), ("operator", 2000, 100)):
             with self.subTest(role=role):
                 cost = TR.resource_summary(trace, role)
@@ -733,7 +840,10 @@ class WorkAggregationTests(unittest.TestCase):
                 self.assertEqual(cost["cpu_ms_per_mib"], 2000 / (8192 / MIB))
                 self.assertEqual((cost["rss_before"], cost["rss_after"], cost["rss_delta"]),
                                  (4096, 3072, -1024))
+
+    def test_off_basic_and_capability_omissions_are_not_measured_zeros(self) -> None:
         for level in ("off", "basic"):
+            trace = TR.load_trace(self.bundle(level))
             work = TR.work_metrics(trace, "client")
             self.assertEqual(work["level"], level)
             self.assertEqual(work["execution"], {})
@@ -744,15 +854,25 @@ class WorkAggregationTests(unittest.TestCase):
             else:
                 self.assertEqual(work["activity"]["Tasks / shell-session / created"], 1)
 
+        def unsupported(data):
+            data["capabilities"].update(process_cpu=False, rss=False, threads=False)
+            data["before"]["process"] = {}
+            data["after"]["process"] = {}
 
+        trace = TR.load_trace(self.bundle("off", unsupported))
         cost = TR.resource_summary(trace, "client")
         for key in ("cpu_ms", "cpu_ms_per_mib", "cpu_percent",
                     "rss_before", "rss_after", "rss_delta"):
             self.assertIsNone(cost[key])
         self.assertIsNone(TR.resource_summary(make_trace(), "client"))
+
+    def test_empty_detailed_histograms_are_distinct_from_basic_omission(self) -> None:
+        def empty(data):
             for snapshot in (data["before"], data["after"]):
                 snapshot["engine"]["tasks"][0]["wait_histogram"] = histogram_fixture({})
+            data["after"]["engine"] = data["before"]["engine"]
 
+        trace = TR.load_trace(self.bundle(mutate=empty))
         work = TR.work_metrics(trace, "client")
         self.assertEqual(work["level"], "detailed")
         self.assertEqual(work["execution"]["shell-session"], 0)
@@ -763,6 +883,7 @@ class WorkAggregationTests(unittest.TestCase):
                             for bound in TR.histogram_percentiles(histogram).values()))
         basic = TR.work_metrics(TR.load_trace(self.bundle("basic")), "client")
         self.assertNotIn("Task first-poll / shell-session", basic["delays"])
+
     def test_phase_timeline_keeps_local_writes_on_an_overlapping_lane(self) -> None:
         trace = TR.load_trace(self.bundle())
         segments = TR.phase_segments(trace)
@@ -793,8 +914,56 @@ class WorkAggregationTests(unittest.TestCase):
         self.assertIsNone(TR.loss_summary(trace)["percent"])
         self.assertIsNone(TR.loss_summary(make_trace()))
 
+    def test_invalid_sidecars_fail_instead_of_showing_zero_cost(self) -> None:
+        mutations = (
+            lambda data: data.update(schema_version=9),
+            lambda data: data.update(run_id="another-run"),
+            lambda data: data.update(role="member"),
+            lambda data: data.update(build="other-build"),
+            lambda data: data["process"].update(instance_id=""),
+            lambda data: data["after"].update(capture_start_ns=0),
+            lambda data: data["after"].update(metrics_generation=8),
+            lambda data: data["after"]["engine"]["tasks"][0].update(spawned=0),
+            lambda data: data["after"]["process"].update(cpu_user_ns=-1),
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                with self.assertRaises(SystemExit):
+                    TR.load_trace(self.bundle(mutate=mutation))
+        path = self.bundle()
+        (self.directory / "run.operator.metrics.json").unlink()
+        with self.assertRaisesRegex(SystemExit, "operator metrics sidecar"):
+            TR.load_trace(path)
+        path = self.bundle()
+        (self.directory / "run.client.metrics.json").write_text("{broken")
+        with self.assertRaisesRegex(SystemExit, "client metrics sidecar"):
+            TR.load_trace(path)
+
+    def test_lossy_probe_keeps_sequence_alignment_without_inventing_misses(self) -> None:
+        events = version_two([
+            down_events()[0],
+            {"t_ns": 1_000_000, "dir": "probe", "phase": "sent", "bytes": 8, "seq": 0},
+            {"t_ns": 2_000_000, "dir": "probe", "phase": "sent", "bytes": 8, "seq": 1},
+            {"t_ns": 8_000_000, "dir": "probe", "phase": "recv", "bytes": 8, "seq": 1},
+        ], dropped=1)
+        samples = TR.load_probe(self.write_events(events))
+        self.assertIsNone(samples[0].rtt_ms)
+        self.assertFalse(samples[0].missed)
+        self.assertEqual(samples[1].rtt_ms, 6)
+        self.assertEqual(samples[1].sent_wall_ms, 1002)
+        trace = make_trace(probe_samples=samples)
+        self.assertIn("Control probe event loss", " ".join(TR.quality_lines(trace)))
+
+    def test_sweeps_keep_direction_and_source_separate(self) -> None:
         traces = [
+            make_trace(direction=direction, source=source,
+                       bench={"group": "same", "mib": 1, "size_bytes": MIB})
+            for direction, source in (("up", "local"), ("down", "zero"), ("down", "file"))
         ]
+        sweeps = TR.collect_sweeps(traces, 20)
+        self.assertEqual(len(sweeps), 3)
+        self.assertEqual({(s["direction"], s["source"]) for s in sweeps},
+                         {("up", "local"), ("down", "zero"), ("down", "file")})
 
 
 if __name__ == "__main__":

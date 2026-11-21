@@ -979,10 +979,15 @@ impl Case {
 }
 
 fn expected_view_ids() -> Vec<String> {
-    let mut ids = vec!["telemetry/live".to_owned(), "fleet".to_owned()];
-    #[cfg(feature = "demo-control")]
-    ids.push("demo-control".to_owned());
-    ids
+    [
+        "telemetry/live",
+        "fleet",
+        #[cfg(feature = "demo-control")]
+        "demo-control",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 fn expected_request(

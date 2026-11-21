@@ -443,6 +443,19 @@ impl CapabilityVisitor<'_, '_> {
             return;
         }
 
+        // The session-owned diagnostic writer is joined through the engine's
+        // owned-thread capability. Its one untimed park waits for queue admission
+        // or explicit finish/abort; it is not actor scheduling or a deadline.
+        // Exact resolved caller/callee and count deliberately exclude neighbors,
+        // closures, timed parking, and additional wait sites.
+        if self.package == "switchboard"
+            && self.caller == "trace::write_trace"
+            && normalized_path == "std::thread::park"
+            && self.next_timing_occurrence(&normalized_path) == 1
+        {
+            return;
+        }
+
         let backend_scheduling = is_backend_scheduling(self.tcx, def_id);
         let python_runtime_scheduling = is_python_runtime_scheduling(self.tcx, def_id);
         let Some(capability) = CAPABILITIES

@@ -25,6 +25,7 @@ use crate::build_info;
 use crate::cluster::Membership;
 #[cfg(not(test))]
 use crate::local_control::{self, Listener, LocalStream};
+use crate::observability::{Observability, SessionGuard};
 use crate::protocol::{Frame, read_frame, write_frame};
 
 #[cfg(not(test))]
@@ -45,6 +46,11 @@ pub struct Service {
     pub names: Option<Arc<crate::names::NameBindings>>,
     pub name: String,
     pub shell: String,
+    pub observability: Observability,
+    #[cfg(not(test))]
+    pub measurement: crate::measurement::Source,
+    #[cfg(not(test))]
+    pub measurement_lease: crate::measurement::LeaseSlot,
 }
 
 impl Service {
@@ -69,7 +75,9 @@ impl Service {
                     continue;
                 }
                 let service = self.clone();
+                let registration = self.driver.transport_observer().register(&connection);
                 self.tasks.spawn(async move {
+                    let _registration = registration;
                     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                         let service = service.clone();
                         let connection = connection.clone();
@@ -107,13 +115,25 @@ impl Service {
         recv: &mut (impl AsyncRead + Unpin),
         send: &mut (impl AsyncWrite + Unpin),
     ) -> Result<()> {
-        let request = self
+        let mut request = self
             .clock
             .timeout(Duration::from_secs(10), read_frame(recv))
             .await
             .map_err(|_| anyhow::anyhow!("shell request timed out"))??
             .context("shell request closed")?;
+        if let Frame::SessionId(id) = request {
+            write_frame(send, &Frame::SessionId(id)).await?;
+            request = self
+                .clock
+                .timeout(Duration::from_secs(10), read_frame(recv))
+                .await
+                .map_err(|_| anyhow::anyhow!("session request timed out"))??
+                .context("session request closed")?;
+        }
         let (target, size, exec) = match request {
+            request @ (Frame::Echo(_) | Frame::Sample { .. }) => {
+                return self.observability.respond(request, recv, send).await;
+            }
             Frame::Describe => {
                 write_frame(send, &Frame::Name(self.name.clone())).await?;
                 return Ok(());
@@ -182,6 +202,7 @@ impl Service {
     #[cfg(not(test))]
     async fn describe(&self, peer: PublicKey) -> Result<String> {
         let connection = ConnectionGuard(self.dial(peer).await?);
+        let _registration = self.observability.register_connection(&connection.0);
         self.clock
             .timeout(Duration::from_secs(3), async {
                 let (mut send, mut recv) = connection.0.open_bi().await?;
@@ -263,6 +284,7 @@ impl Service {
     #[cfg(not(test))]
     async fn local_session(&self, mut stream: LocalStream) -> Result<()> {
         let result = async {
+            let mut described = false;
             let mut request = loop {
                 let request = self
                     .clock
@@ -277,6 +299,13 @@ impl Service {
                         // instruction instead of a frame-level parse error.
                         write_frame(&mut stream, &Frame::Version(build_info::VERSION.to_owned()))
                             .await?;
+                        described = true;
+                    }
+                    Frame::MeasureBegin { run_id, level } => {
+                        return crate::measurement::serve(
+                            &self.measurement, &self.measurement_lease, described,
+                            &mut stream, run_id, level,
+                        ).await;
                     }
                     Frame::ForgetName { name } => {
                         self.update_name(name, None).await?;
@@ -289,6 +318,7 @@ impl Service {
                     _ => bail!("expected a shell or exec open request"),
                 }
             };
+            let exec = matches!(request, Frame::Exec { .. });
             let (target, terminal) = match &mut request {
                 Frame::Open { target } | Frame::Exec { target, .. } => (target, false),
                 Frame::OpenTerminal { target, .. } => (target, true),
@@ -296,16 +326,23 @@ impl Service {
             };
             let peer = self.resolve(target).await?;
             *target = peer.to_string();
+            let observation = self.observability.session(peer.to_string(), exec);
             // Install before open_bi or any fallible/async startup handoff.
             let connection = ConnectionGuard(self.dial(peer).await?);
+            let _registration = self.driver.transport_observer().register(&connection.0);
             let (mut send, mut recv) = connection.0.open_bi().await?;
+            write_frame(&mut send, &Frame::SessionId(observation.id())).await?;
             write_frame(&mut send, &request).await?;
+            let correlation = self.clock.timeout(Duration::from_secs(10), read_frame(&mut recv)).await
+                .map_err(|_| anyhow::anyhow!("session correlation timed out"))??;
+            ensure!(matches!(correlation, Some(Frame::SessionId(id)) if id == observation.id()), "session correlation mismatch");
             self.await_startup(&mut recv, &mut stream).await?;
+            observation.ready();
             write_frame(&mut stream, &Frame::Ready).await?;
             let (mut local_read, mut local_write) = tokio::io::split(&mut stream);
             tokio::select! {
-                result = forward_input(&mut local_read, &mut send, terminal) => result,
-                result = self.forward_output(&mut recv, &mut local_write) => result,
+                result = forward_input(&mut local_read, &mut send, terminal, Some(&observation)) => result,
+                result = self.forward_output(&mut recv, &mut local_write, Some(&observation)) => result,
             }
         }
         .await;
@@ -351,6 +388,7 @@ impl Service {
         &self,
         remote: &mut R,
         local: &mut W,
+        observation: Option<&SessionGuard>,
     ) -> Result<()> {
         loop {
             let incoming = read_frame(remote);
@@ -374,6 +412,9 @@ impl Service {
                 "invalid remote shell output"
             );
             write_frame(local, &frame).await?;
+            if let Some(observation) = observation {
+                observation.forwarded(&frame);
+            }
             if done {
                 return Ok(());
             }
@@ -547,6 +588,7 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
     terminal: bool,
+    observation: Option<&SessionGuard>,
 ) -> Result<()> {
     let mut closed = false;
     let mut stopped = false;
@@ -562,7 +604,11 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         if !stopped {
             match write_frame(writer, &frame).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(observation) = observation {
+                        observation.forwarded(&frame);
+                    }
+                }
                 Err(error)
                     if error
                         .downcast_ref::<io::Error>()
@@ -656,6 +702,13 @@ mod tests {
         );
         let service = Arc::new(Service {
             clock: engine.handle(),
+            observability: Observability::new(
+                driver.clone(),
+                engine.handle(),
+                tasks.clone(),
+                iroh::PublicKey::from_bytes(&driver.node_id().0).unwrap(),
+                true,
+            ),
             driver,
             name: "test".to_owned(),
             shell: String::new(),
@@ -788,7 +841,7 @@ mod tests {
             };
             let (result, ()) = tokio::join!(ready, peer);
             result.unwrap();
-            let output = service.forward_output(&mut remote, &mut local);
+            let output = service.forward_output(&mut remote, &mut local, None);
             let peer = async {
                 member.write_all(&[5, 0, 0, 0, 3, b'a']).await.unwrap();
                 assert_eq!(read_frame(&mut client).await.unwrap(), Some(Frame::Ping));
@@ -829,7 +882,7 @@ mod tests {
             );
             assert!(
                 service
-                    .forward_output(&mut remote, &mut local)
+                    .forward_output(&mut remote, &mut local, None)
                     .await
                     .is_err()
             );
@@ -873,7 +926,7 @@ mod tests {
         run!(|_| async move {
             let (mut source, mut local) = tokio::io::duplex(32);
             let (mut remote, mut member) = tokio::io::duplex(32);
-            let pump = forward_input(&mut local, &mut remote, false);
+            let pump = forward_input(&mut local, &mut remote, false, None);
             let peer = async {
                 write_frame(&mut source, &Frame::Stdin(b"command".to_vec()))
                     .await
@@ -936,13 +989,13 @@ mod tests {
             remote_send.finish().unwrap();
             let (mut source, mut local) = tokio::io::duplex(32);
             write_frame(&mut source, &Frame::StdinClosed).await.unwrap();
-            let input = forward_input(&mut local, &mut send, false);
+            let input = forward_input(&mut local, &mut send, false, None);
             tokio::pin!(input);
             let mut output = Vec::new();
             tokio::select! {
                 biased;
                 result = &mut input => panic!("stopped stdin masked remote exit: {result:?}"),
-                result = service.forward_output(&mut recv, &mut output) => result.unwrap(),
+                result = service.forward_output(&mut recv, &mut output, None) => result.unwrap(),
             }
             let mut bytes = output.as_slice();
             assert_eq!(
@@ -982,7 +1035,7 @@ mod tests {
             }
             let mut output = Vec::new();
             assert!(
-                forward_input(&mut source.as_slice(), &mut output, true)
+                forward_input(&mut source.as_slice(), &mut output, true, None)
                     .await
                     .is_err()
             );
@@ -997,7 +1050,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                forward_input(&mut resize.as_slice(), &mut output, false)
+                forward_input(&mut resize.as_slice(), &mut output, false, None)
                     .await
                     .is_err()
             );
@@ -1219,6 +1272,48 @@ mod tests {
             drop(session.events);
             identity.wait();
             assert!(session.input.write_all(b"late".to_vec()).await.is_err());
+        });
+    }
+}
+
+#[cfg(test)]
+mod observation_forwarding_tests {
+    use super::*;
+    #[test]
+    fn successful_forwarding_counts_payload_once() {
+        let engine = swactor_engine::Engine::new(
+            swactor::runtime::RuntimeParts::new(Default::default()),
+            swactor_engine::TokioBackend::new(Default::default()).unwrap(),
+        )
+        .unwrap();
+        let obs = Observability::for_test(
+            engine.handle(),
+            engine.task_spawner(),
+            iroh::SecretKey::generate().public(),
+        );
+        crate::test_support::run(engine.task_spawner(), async move {
+            let guard = obs.session("peer".into(), false);
+            let mut source = Vec::new();
+            write_frame(&mut source, &Frame::Stdin(vec![7; 4096]))
+                .await
+                .unwrap();
+            write_frame(&mut source, &Frame::StdinClosed).await.unwrap();
+            let mut forwarded = Vec::new();
+            // EOF ends the local owner, but the already-forwarded chunk counts.
+            assert!(
+                forward_input(&mut source.as_slice(), &mut forwarded, false, Some(&guard))
+                    .await
+                    .is_err()
+            );
+            let snapshot = obs.snapshots(1, 1);
+            assert_eq!(snapshot[1].1["rows"][0]["stdin_bytes"], 4096);
+            assert_eq!(snapshot[2].1["stdin_bytes"], 4096);
+            assert_eq!(
+                read_frame(&mut forwarded.as_slice()).await.unwrap(),
+                Some(Frame::Stdin(vec![7; 4096]))
+            );
+            drop(guard);
+            assert_eq!(obs.snapshots(2, 2)[1].1["rows"][0]["state"], "cancelled");
         });
     }
 }

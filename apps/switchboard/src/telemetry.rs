@@ -15,7 +15,7 @@ use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use iroh_driver::{IrohDriver, TELEMETRY_ALPN};
 use serde_json::json;
 use swactor::runtime::Runtime;
-use swactor_engine::{EngineHandle, TaskSpawner};
+use swactor_engine::{EngineHandle, EngineMetrics, TaskSpawner};
 
 use crate::cluster::Membership;
 use crate::telemetry_access;
@@ -31,6 +31,8 @@ pub struct TelemetryPeers {
     pub membership: Membership,
     pub operator: PublicKey,
     pub relay: Option<RelayUrl>,
+    pub observability: crate::observability::Observability,
+    pub metrics: Arc<EngineMetrics>,
 }
 
 impl NodeTelemetry {
@@ -100,6 +102,8 @@ impl NodeTelemetry {
             membership,
             operator,
             relay,
+            observability,
+            metrics,
         } = peers;
         let mut membership = membership;
         let (wake, mut ticks) = tokio::sync::mpsc::channel(1);
@@ -111,6 +115,15 @@ impl NodeTelemetry {
         );
         let remote = RemoteTelemetry::new(tasks, engine, driver.endpoint(), dashboard.clone());
         remote.observe_local(&self.endpoint);
+        let live_channels = [
+            "runtime.pressure",
+            "switchboard.wire",
+            "switchboard.sessions",
+            "switchboard.traffic",
+        ]
+        .map(|name| producer.register_channel(name, ChannelContent::JsonRecord { schema: None }));
+        let mut live_seq = 0_u64;
+        let mut live_drops = [0_u64; 4];
         // Independent engine-owned samplers keep blocking OS/GPU queries off
         // the membership loop. A slow probe cannot stall the other channels.
         self.spawn_sampler(
@@ -162,7 +175,7 @@ impl NodeTelemetry {
                 for (_, connection) in driver.drain_accepted_for_alpn(TELEMETRY_ALPN) {
                     telemetry_access::serve(
                         &connection_tasks, &collection_engine, connection, self.endpoint.clone(),
-                        operator, is_operator, &pull_slots,
+                        (!is_operator).then_some(operator), &pull_slots, observability.clone(),
                     );
                 }
                 tokio::select! {
@@ -187,13 +200,25 @@ impl NodeTelemetry {
                                 }
                                 entry.insert(telemetry_access::collect(
                                     &connection_tasks, &collection_engine, driver.endpoint(), address,
-                                    dashboard.clone(),
+                                    dashboard.clone(), observability.clone(),
                                 ));
                             }
                         }
                     }
                     tick = ticks.recv() => {
                         if tick.is_none() { return; }
+                        // The lifecycle actor owns the existing one-second sampling cadence.
+                        live_seq = live_seq.saturating_add(1);
+                        let mono = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                        let pressure = crate::runtime_pressure::snapshot(&metrics.snapshot(), live_seq, mono);
+                        crate::live_publication::publish(pressure, &mut live_drops[0], |bytes| {
+                            producer.submit_bytes(live_channels[0], bytes)
+                        });
+                        for (index, (_, record)) in observability.snapshots(live_seq, mono).into_iter().enumerate() {
+                            crate::live_publication::publish(record, &mut live_drops[index + 1], |bytes| {
+                                producer.submit_bytes(live_channels[index + 1], bytes)
+                            });
+                        }
                         for collector in subscriptions.values() { collector.retry(); }
                         let statuses = driver.join_statuses();
                         let members = membership.borrow();

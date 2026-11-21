@@ -4,21 +4,16 @@ use std::fs;
 #[cfg(not(test))]
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 #[cfg(not(test))]
-use std::process::{Child, ChildStdin, Command, Stdio};
-#[cfg(not(test))]
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Child, ChildStdin, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(not(test))]
-use serde::Deserialize;
 use serde_json::json;
 
 #[cfg(not(test))]
 use crate::shell_cli::ProbeConfig;
-use crate::trace_member;
-#[cfg(not(test))]
-use crate::trace_member::CellStats;
 
 const USAGE: &str = "\
 usage:
@@ -27,21 +22,15 @@ usage:
   switchboard trace exec <computer> [--out PATH] -- <program> [args...]
   switchboard trace workload <computer> [options]
   switchboard trace sweep <computer> [sweep options] [workload options]
-  switchboard trace sweep [sweep options] --knob NAME=V1,V2 [workload options]
 
 options:
   --out PATH                 HTML report path; the trace is PATH with a .jsonl
-                             extension (default: <temp>/switchboard-trace.html)
+                             extension (default root: target/trace/)
+  --metrics off|basic|detailed  instrumentation level (default: detailed)
 
 sweep options:
   --mib LIST                 comma-separated MiB sizes (default 16,64,256)
   --repeat N                 repeats per size, interleaved (default 3)
-  --knob NAME=V1,V2          restart a disposable local member for each value
-                             and group the sweep by it (omit <computer>);
-                             NAME is one of workers, threads, idle_poll_us,
-                             actor_budget, ingress_budget, channel_buffer,
-                             max_blocking_threads, event_interval,
-                             global_queue_interval
 
 workload options:
   --mib N                    single workload size in MiB (default 16)
@@ -58,32 +47,100 @@ Use explicit sweep for computers named connect, exec, workload, sweep, or probe.
 workload uses POSIX sh, yes, head, wc, sleep, and cat on the remote host.";
 
 const WORKLOAD_MIB: u64 = 16;
-// Android has no `/tmp`; Termux and most POSIX environments provide `TMPDIR`.
-// Keep this shell-expanded, and always run the reader through `sh`.
-const WORKLOAD_PATH: &str = "\"${TMPDIR:-/tmp}/switchboard-trace-workload.txt\"";
+fn run_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{:032x}",
+        time ^ ((std::process::id() as u128) << 64)
+            ^ NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u128
+    )
+}
+
+/// Only this directory's files are removed on abort; final paths are never overwritten.
+struct Artifacts {
+    staging: PathBuf,
+    destination: PathBuf,
+}
+
+impl Artifacts {
+    fn new(path: &Path) -> Result<Self> {
+        let destination = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        fs::create_dir_all(&destination)?;
+        ensure!(
+            !path.exists(),
+            "artifact already exists: {}",
+            path.display()
+        );
+        let staging = destination.join(format!(".staging-{}", run_id()));
+        fs::create_dir(&staging)?;
+        Ok(Self {
+            staging,
+            destination,
+        })
+    }
+
+    fn path(&self, final_path: &Path) -> Result<PathBuf> {
+        Ok(self.staging.join(
+            final_path
+                .file_name()
+                .context("artifact needs a filename")?,
+        ))
+    }
+
+    fn publish(self) -> Result<()> {
+        let mut paths = fs::read_dir(&self.staging)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        // Sidecars/probe/report precede the main trace completion marker.
+        paths.sort_by_key(|p| {
+            (
+                p.extension().is_some_and(|e| e == "jsonl")
+                    && !p.to_string_lossy().ends_with(".probe.jsonl"),
+                p.clone(),
+            )
+        });
+        let mut published = Vec::new();
+        for source in paths {
+            let destination = self
+                .destination
+                .join(source.file_name().context("artifact filename")?);
+            // Same-filesystem hard linking provides atomic no-clobber publication.
+            if let Err(error) = fs::hard_link(&source, &destination) {
+                for path in published {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(error).with_context(|| format!("publish {}", destination.display()));
+            }
+            published.push(destination);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Artifacts {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.staging) {
+            eprintln!("remove staging {}: {error}", self.staging.display());
+        }
+    }
+}
 const PROBE_PRE_SLEEP_MS: u64 = 3000;
 const PROBE_POST_SLEEP_MS: u64 = 5000;
-#[cfg(not(test))]
 const REPORT_SCRIPT: &str = include_str!("../../../tools/trace-report.py");
-
-#[cfg(not(test))]
-#[derive(Deserialize)]
-struct Event {
-    t_ns: u64,
-    dir: String,
-    phase: String,
-    #[serde(default)]
-    bytes: usize,
-}
 
 #[cfg(not(test))]
 #[derive(Default)]
 struct Summary {
-    duration_s: f64,
     stdout_bytes: u64,
     stdin_bytes: u64,
-    frames: usize,
-    input_frames: usize,
 }
 
 /// One traced client run. `workload` needs setup and measurement calls.
@@ -96,6 +153,7 @@ pub struct RunSpec {
     pub input_bytes: Option<u64>,
     pub info: Option<String>,
     pub probe: Option<ProbeConfig>,
+    pub metrics: Option<swactor::stats::MetricsLevel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +211,8 @@ struct WorkloadOptions {
     gap_ms: Option<u64>,
     label: Option<String>,
     probe: bool,
+    #[cfg(not(test))]
+    metrics: Option<swactor::stats::MetricsLevel>,
     out: Option<PathBuf>,
 }
 
@@ -166,6 +226,8 @@ impl WorkloadOptions {
             gap_ms: None,
             label: None,
             probe: false,
+            #[cfg(not(test))]
+            metrics: None,
             out: None,
         };
         let mut index = 0;
@@ -284,56 +346,17 @@ struct SweepMeta {
     repeat: u64,
     repeats: u64,
     order: u64,
-    knob: Option<String>,
-    knob_value: Option<u64>,
 }
 
 impl SweepMeta {
     fn json(&self) -> serde_json::Value {
-        let mut value = json!({
+        json!({
             "group": self.group,
             "mib": self.mib,
             "size_bytes": self.mib.saturating_mul(1024 * 1024),
             "repeat": self.repeat,
             "repeats": self.repeats,
             "order": self.order,
-        });
-        if let Some(knob) = &self.knob {
-            value["knob"] = json!(knob);
-        }
-        if let Some(knob_value) = self.knob_value {
-            value["knob_value"] = json!(knob_value);
-        }
-        value
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct KnobSweep {
-    name: String,
-    values: Vec<u64>,
-}
-
-impl KnobSweep {
-    fn parse(value: &str) -> Result<Self> {
-        let (name, values) = value
-            .split_once('=')
-            .with_context(|| format!("expected --knob NAME=V1,V2, got {value}"))?;
-        trace_member::validate_knob(name)?;
-        let mut parsed = Vec::new();
-        for part in values.split(',') {
-            let part = part.trim();
-            ensure!(!part.is_empty(), "--knob needs at least one value");
-            let value: u64 = part.parse().context("--knob expects numbers")?;
-            trace_member::validate_value(name, value)?;
-            if !parsed.contains(&value) {
-                parsed.push(value);
-            }
-        }
-        ensure!(!parsed.is_empty(), "--knob needs at least one value");
-        Ok(Self {
-            name: name.to_owned(),
-            values: parsed,
         })
     }
 }
@@ -344,7 +367,6 @@ struct SweepOptions {
     sizes: Vec<u64>,
     repeat: u64,
     workload: WorkloadOptions,
-    knob: Option<KnobSweep>,
 }
 
 impl SweepOptions {
@@ -355,7 +377,6 @@ impl SweepOptions {
         };
         let mut sizes = None;
         let mut repeat = 3;
-        let mut knob = None;
         let mut workload_args = Vec::new();
         let mut index = 0;
         while index < args.len() {
@@ -373,12 +394,6 @@ impl SweepOptions {
                         .parse()
                         .context("--repeat expects a number")?;
                     ensure!(repeat > 0, "--repeat must be positive");
-                }
-                "--knob" => {
-                    index += 1;
-                    ensure!(knob.is_none(), "only one --knob axis is supported");
-                    let value = args.get(index).context("--knob needs a value")?;
-                    knob = Some(KnobSweep::parse(value)?);
                 }
                 argument => workload_args.push(argument.to_owned()),
             }
@@ -409,7 +424,6 @@ impl SweepOptions {
             sizes,
             repeat,
             workload,
-            knob,
         })
     }
 }
@@ -440,10 +454,39 @@ struct WorkloadPlan {
     expected_in: Option<u64>,
     pre_sleep_ms: u64,
     post_sleep_ms: u64,
+    #[cfg(not(test))]
+    cleanup: Option<String>,
 }
 
 #[cfg(not(test))]
-pub fn run(args: Vec<String>, mut runner: impl FnMut(RunSpec) -> Result<i32>) -> Result<i32> {
+pub fn run(mut args: Vec<String>, mut runner: impl FnMut(RunSpec) -> Result<i32>) -> Result<i32> {
+    let metrics = extract_metrics(&mut args)?;
+    run_inner(args, metrics, |mut spec| {
+        spec.metrics = metrics;
+        runner(spec)
+    })
+}
+
+fn extract_metrics(args: &mut Vec<String>) -> Result<Option<swactor::stats::MetricsLevel>> {
+    let mut result = None;
+    let mut index = 0;
+    while index < args.len() && args[index] != "--" {
+        if args[index] != "--metrics" {
+            index += 1;
+            continue;
+        }
+        ensure!(result.is_none(), "--metrics specified twice");
+        result = Some(match args.get(index + 1).map(String::as_str) {
+            Some("off") => swactor::stats::MetricsLevel::Off,
+            Some("basic") => swactor::stats::MetricsLevel::Basic,
+            Some("detailed") => swactor::stats::MetricsLevel::Detailed,
+            _ => bail!("--metrics expects off, basic, or detailed"),
+        });
+        args.drain(index..index + 2);
+    }
+    Ok(result)
+}
+
 /// Explicit commands stay reserved; any other non-option target starts a sweep.
 fn sweep_args(args: &[String]) -> Option<&[String]> {
     match args.first().map(String::as_str) {
@@ -454,6 +497,12 @@ fn sweep_args(args: &[String]) -> Option<&[String]> {
     }
 }
 
+#[cfg(not(test))]
+fn run_inner(
+    args: Vec<String>,
+    metrics: Option<swactor::stats::MetricsLevel>,
+    mut runner: impl FnMut(RunSpec) -> Result<i32>,
+) -> Result<i32> {
     if let Some(args) = sweep_args(&args) {
         let mut options = SweepOptions::parse(args)?;
         options.workload.metrics = metrics;
@@ -492,10 +541,10 @@ fn sweep_args(args: &[String]) -> Option<&[String]> {
             )
         }
         [command, target, rest @ ..] if command == "workload" => {
-            let options = WorkloadOptions::parse(rest)?;
+            let mut options = WorkloadOptions::parse(rest)?;
+            options.metrics = metrics;
             workload(target.clone(), options, &mut runner)
         }
-            let options = SweepOptions::parse(rest)?;
         _ => bail!("{USAGE}"),
     }
 }
@@ -509,7 +558,13 @@ fn parse_out(args: &[String]) -> Result<Option<PathBuf>> {
 }
 
 fn output_paths(out: Option<PathBuf>) -> Result<(PathBuf, PathBuf)> {
-    let report = out.unwrap_or_else(|| std::env::temp_dir().join("switchboard-trace.html"));
+    let report = out.unwrap_or_else(|| {
+        std::env::var_os("SWITCHBOARD_TRACE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target/trace"))
+            .join(run_id())
+            .join("switchboard-trace.html")
+    });
     let report = match report.extension().and_then(|value| value.to_str()) {
         None => report.with_extension("html"),
         Some("html" | "htm") => report,
@@ -537,20 +592,28 @@ fn traced(
         eprintln!("  trace · starting {target} {mode}");
     }
     let (trace, report) = output_paths(out)?;
+    let artifacts = Artifacts::new(&trace)?;
+    let staged = artifacts.path(&trace)?;
     let info = session_info(&target, mode).to_string();
-    let result = runner(RunSpec {
+    let code = runner(RunSpec {
         target: target.clone(),
         exec,
-        trace_path: Some(trace.clone()),
+        trace_path: Some(staged.clone()),
         discard_stdout: false,
         input_bytes: None,
         info: Some(info),
         probe: None,
-    });
-    if let Err(error) = finish_trace(&trace, &report, &target, mode) {
-        eprintln!("switchboard trace: {error:#}");
+        metrics: None,
+    })?;
+    if code != 0 {
+        return Ok(code);
     }
-    result
+    summarize(&staged)?;
+    let text = generate_report(&[staged], &artifacts.path(&report)?)?;
+    artifacts.publish()?;
+    print!("{text}");
+    println!("report: {}", report.display());
+    Ok(0)
 }
 
 #[cfg(not(test))]
@@ -583,6 +646,7 @@ fn probe_child(
         probe: Some(ProbeConfig {
             trace_path: trace.context("trace probe needs --trace")?,
         }),
+        metrics: None,
     })
 }
 
@@ -613,6 +677,7 @@ fn plan_workload(options: &WorkloadOptions) -> Result<WorkloadPlan> {
     } else {
         format!("sleep {:.3}; ", pre_sleep_ms as f64 / 1000.0)
     };
+    let payload = format!("\"${{TMPDIR:-/tmp}}/switchboard-trace-{}.txt\"", run_id());
     let (setup, run) = match direction {
         Direction::Down => match source {
             Source::File => (
@@ -621,7 +686,7 @@ fn plan_workload(options: &WorkloadOptions) -> Result<WorkloadPlan> {
                     vec![
                         "-c".to_owned(),
                         format!(
-                            "yes 'switchboard deterministic workload line' | head -c {bytes} > {WORKLOAD_PATH}"
+                            "set -C; yes 'switchboard deterministic workload line' | head -c {bytes} > {payload}"
                         ),
                     ],
                 )),
@@ -629,7 +694,9 @@ fn plan_workload(options: &WorkloadOptions) -> Result<WorkloadPlan> {
                     "sh".to_owned(),
                     vec![
                         "-c".to_owned(),
-                        format!("{pre_sleep}cat {WORKLOAD_PATH}{sleep}"),
+                        format!(
+                            "trap 'rm -f {payload}' EXIT HUP INT TERM; {pre_sleep}cat {payload}{sleep}"
+                        ),
                     ],
                 ),
             ),
@@ -709,6 +776,9 @@ fn plan_workload(options: &WorkloadOptions) -> Result<WorkloadPlan> {
         expected_in: direction.sends().then_some(bytes),
         pre_sleep_ms,
         post_sleep_ms,
+        #[cfg(not(test))]
+        cleanup: (direction == Direction::Down && source == Source::File)
+            .then(|| format!("rm -f {payload}")),
     })
 }
 
@@ -727,11 +797,8 @@ fn workload(
             trace: &trace,
             report: Some(&report),
             sweep: None,
-            quiet: false,
-            meter: None,
         },
     )
-    .map(|(code, _)| code)
 }
 
 /// Output paths and reporting options for one workload run.
@@ -740,8 +807,6 @@ struct WorkloadOutput<'a> {
     trace: &'a Path,
     report: Option<&'a Path>,
     sweep: Option<&'a SweepMeta>,
-    quiet: bool,
-    meter: Option<u32>,
 }
 
 #[cfg(not(test))]
@@ -750,123 +815,136 @@ fn run_workload(
     options: WorkloadOptions,
     runner: &mut impl FnMut(RunSpec) -> Result<i32>,
     output: WorkloadOutput<'_>,
-) -> Result<(i32, Option<CellStats>)> {
+) -> Result<i32> {
     let plan = plan_workload(&options)?;
-    if !output.quiet && std::io::stderr().is_terminal() {
-        eprintln!(
-            "  trace · preparing {} MiB · {} · {}",
-            options.mib,
-            plan.direction.as_str(),
-            plan.source.as_str()
+    let artifacts = Artifacts::new(output.trace)?;
+    let trace = artifacts.path(output.trace)?;
+    let result = (|| -> Result<i32> {
+        if let Some((program, args)) = &plan.setup {
+            let code = runner(RunSpec {
+                target: target.clone(),
+                exec: Some((program.clone(), args.clone())),
+                trace_path: None,
+                discard_stdout: true,
+                input_bytes: None,
+                info: None,
+                probe: None,
+                metrics: None,
+            })
+            .context("remote workload setup failed")?;
+            ensure!(code == 0, "remote workload setup exited with status {code}");
+        }
+        let probe_path = options.probe.then(|| trace.with_extension("probe.jsonl"));
+        let probe = probe_path
+            .as_ref()
+            .map(|path| ProbeChild::start(&target, path, options.metrics))
+            .transpose()?;
+        let info = workload_info(
+            &target,
+            &plan,
+            options.label.as_deref(),
+            probe_path.as_deref(),
+            output.sweep,
         );
-    }
-    if let Some((program, args)) = &plan.setup {
-        let setup = runner(RunSpec {
+        let result = runner(RunSpec {
             target: target.clone(),
-            exec: Some((program.clone(), args.clone())),
+            exec: Some(plan.run.clone()),
+            trace_path: Some(trace.clone()),
+            discard_stdout: true,
+            input_bytes: plan.input_bytes,
+            info: Some(info),
+            probe: None,
+            metrics: None,
+        });
+        let stopped = probe.map(ProbeChild::stop).transpose();
+        let code = match result {
+            Err(error) => {
+                if let Err(stop) = stopped {
+                    eprintln!("probe cleanup: {stop:#}");
+                }
+                return Err(error);
+            }
+            Ok(code) => code,
+        };
+        if code != 0 {
+            if let Err(stop) = stopped {
+                eprintln!("probe cleanup: {stop:#}");
+            }
+            return Ok(code);
+        }
+        stopped?;
+        let summary = summarize(&trace)?;
+        if let Some(expected) = plan.expected_out {
+            ensure!(
+                summary.stdout_bytes == expected,
+                "expected {expected} bytes out, received {}",
+                summary.stdout_bytes
+            );
+        }
+        if let Some(expected) = plan.expected_in {
+            ensure!(
+                summary.stdin_bytes == expected,
+                "expected {expected} bytes in, sent {}",
+                summary.stdin_bytes
+            );
+        }
+        Ok(0)
+    })();
+    let cleanup = if let Some(command) = plan.cleanup {
+        runner(RunSpec {
+            target: target.clone(),
+            exec: Some(("sh".into(), vec!["-c".into(), command.clone()])),
             trace_path: None,
             discard_stdout: true,
             input_bytes: None,
             info: None,
             probe: None,
+            metrics: None,
         })
-        .context("remote workload setup failed")?;
-        ensure!(
-            setup == 0,
-            "remote workload setup exited with status {setup}"
-        );
-    }
-
-    let probe_trace = options
-        .probe
-        .then(|| output.trace.with_extension("probe.jsonl"));
-    let probe = if let Some(path) = &probe_trace {
-        Some(ProbeChild::start(&target, path)?)
+        .and_then(|code| {
+            ensure!(code == 0, "remote cleanup exited {code}: {command}");
+            Ok(())
+        })
+        .with_context(|| format!("remote payload cleanup failed; retry: {command}"))
     } else {
-        None
+        Ok(())
     };
-    if options.probe && !output.quiet && std::io::stderr().is_terminal() {
-        eprintln!(
-            "  trace · control ready · pre-roll {} · post-roll {}",
-            human_duration(plan.pre_sleep_ms as f64 / 1000.0),
-            human_duration(plan.post_sleep_ms as f64 / 1000.0)
-        );
-    }
-    let info = workload_info(
-        &target,
-        &plan,
-        options.label.as_deref(),
-        probe_trace.as_deref(),
-        output.sweep,
-    );
-    let before = output.meter.and_then(trace_member::snapshot);
-    let started = Instant::now();
-    let result = runner(RunSpec {
-        target: target.clone(),
-        exec: Some(plan.run.clone()),
-        trace_path: Some(output.trace.to_path_buf()),
-        discard_stdout: true,
-        input_bytes: plan.input_bytes,
-        info: Some(info),
-        probe: None,
-    });
-    let elapsed = started.elapsed();
-    let cell = match (before, output.meter.and_then(trace_member::snapshot)) {
-        (Some(before), Some(after)) => Some(trace_member::cell_stats(before, after, elapsed)),
-        _ => None,
+    let code = match result {
+        Err(error) => {
+            if let Err(cleanup) = cleanup {
+                return Err(error.context(format!("{cleanup:#}")));
+            }
+            return Err(error);
+        }
+        Ok(code) if code != 0 => {
+            if let Err(cleanup) = cleanup {
+                eprintln!("{cleanup:#}");
+            }
+            return Ok(code);
+        }
+        Ok(code) => code,
     };
-    if let Some(probe) = probe
-        && let Err(error) = probe.stop()
-    {
-        eprintln!("switchboard trace: control probe stop failed: {error:#}");
+    cleanup?;
+    let text = output
+        .report
+        .map(|report| generate_report(&[trace], &artifacts.path(report)?))
+        .transpose()?;
+    artifacts.publish()?;
+    if let Some(text) = text {
+        print!("{text}");
+        if let Some(report) = output.report {
+            println!("report: {}", report.display());
+        }
     }
-    if let Some(report) = output.report
-        && let Err(error) = finish_trace(output.trace, report, &target, "workload")
-    {
-        eprintln!("switchboard trace: {error:#}");
-    }
-    let code = result?;
-    let summary = summarize(output.trace).unwrap_or_default();
-    let mut mismatch = false;
-    if let Some(expected) = plan.expected_out
-        && summary.stdout_bytes != expected
-    {
-        eprintln!(
-            "switchboard trace: expected {expected} bytes out, received {}",
-            summary.stdout_bytes
-        );
-        mismatch = true;
-    }
-    if let Some(expected) = plan.expected_in
-        && summary.stdin_bytes != expected
-    {
-        eprintln!(
-            "switchboard trace: expected {expected} bytes in, sent {}",
-            summary.stdin_bytes
-        );
-        mismatch = true;
-    }
-    if mismatch {
-        return Ok((if code == 0 { 1 } else { code }, cell));
-    }
-    Ok((code, cell))
+    Ok(code)
 }
 
-fn sweep_trace_path(
-    report: &Path,
-    mib: u64,
-    repeat: u64,
-    repeats: u64,
-    knob: Option<(&str, u64)>,
-) -> PathBuf {
+fn sweep_trace_path(report: &Path, mib: u64, repeat: u64, repeats: u64) -> PathBuf {
     let stem = report
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or("switchboard-sweep");
-    let tag = knob
-        .map(|(name, value)| format!("-{name}-{value}"))
-        .unwrap_or_default();
-    report.with_file_name(format!("{stem}{tag}-{mib}MiB-r{repeat}of{repeats}.jsonl"))
+    report.with_file_name(format!("{stem}-{mib}MiB-r{repeat}of{repeats}.jsonl"))
 }
 
 fn sweep_runs(
@@ -874,7 +952,6 @@ fn sweep_runs(
     sizes: &[u64],
     repeats: u64,
     group: &str,
-    knob: Option<(&str, u64)>,
 ) -> Vec<(PathBuf, SweepMeta)> {
     let mut runs = Vec::with_capacity(sizes.len().saturating_mul(repeats as usize));
     let mut order = 0;
@@ -882,15 +959,13 @@ fn sweep_runs(
         for size in sizes {
             order += 1;
             runs.push((
-                sweep_trace_path(report, *size, repeat, repeats, knob),
+                sweep_trace_path(report, *size, repeat, repeats),
                 SweepMeta {
                     group: group.to_owned(),
                     mib: *size,
                     repeat,
                     repeats,
                     order,
-                    knob: knob.map(|(name, _)| name.to_owned()),
-                    knob_value: knob.map(|(_, value)| value),
                 },
             ));
         }
@@ -899,170 +974,41 @@ fn sweep_runs(
 }
 
 #[cfg(not(test))]
-fn wait_for_member(target: &str, runner: &mut impl FnMut(RunSpec) -> Result<i32>) -> Result<()> {
-    let deadline = Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let result = runner(RunSpec {
-            target: target.to_owned(),
-            exec: Some((
-                "/bin/sh".to_owned(),
-                vec!["-c".to_owned(), "exit 0".to_owned()],
-            )),
-            trace_path: None,
-            discard_stdout: true,
-            input_bytes: None,
-            info: None,
-            probe: None,
-        });
-        if matches!(&result, Ok(0)) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            let last = match result {
-                Ok(code) => format!("exit {code}"),
-                Err(error) => format!("{error:#}"),
-            };
-            bail!("disposable member {target} did not become reachable: {last}");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-}
-
-#[cfg(not(test))]
-fn write_cell(trace: &Path, cell: &CellStats) -> Result<()> {
-    let path = trace.with_extension("cell.json");
-    fs::write(&path, serde_json::to_vec(cell)?).with_context(|| format!("write {}", path.display()))
-}
-
-#[cfg(not(test))]
 fn sweep(options: SweepOptions, runner: &mut impl FnMut(RunSpec) -> Result<i32>) -> Result<i32> {
-    let report = options
-        .workload
-        .out
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("switchboard-sweep.html"));
-    let (_, report) = output_paths(Some(report))?;
-    let target = match (&options.knob, options.target.clone()) {
-        (Some(_), Some(_)) => {
-            bail!("--knob starts a disposable local member; omit <computer>")
-        }
-        (Some(_), None) => None,
-        (None, Some(target)) => Some(target),
-        (None, None) => bail!("sweep needs <computer> or --knob NAME=V1,V2"),
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let group = format!("sweep-{now}-{}", std::process::id());
+    let (_, report) = output_paths(options.workload.out.clone())?;
+    ensure!(
+        !report.exists(),
+        "report already exists: {}",
+        report.display()
+    );
+    let target = options.target.context("sweep needs <computer>")?;
+    let group = run_id();
     let mut traces = Vec::new();
-    let mut index = 0usize;
-    if let Some(knob) = &options.knob {
-        let root = report.with_extension("members");
-        if root.exists() {
-            fs::remove_dir_all(&root)
-                .with_context(|| format!("clear old member fixtures {}", root.display()))?;
+    for (trace, meta) in sweep_runs(&report, &options.sizes, options.repeat, &group) {
+        let mut run = options.workload.clone();
+        run.mib = meta.mib;
+        run.label = Some(match &options.workload.label {
+            Some(label) => format!("{label} · {} MiB r{}", meta.mib, meta.repeat),
+            None => format!("{} MiB r{}", meta.mib, meta.repeat),
+        });
+        let code = run_workload(
+            target.clone(),
+            run,
+            runner,
+            WorkloadOutput {
+                trace: &trace,
+                report: None,
+                sweep: Some(&meta),
+            },
+        )?;
+        if code != 0 {
+            return Ok(code);
         }
-        fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
-        let total = knob
-            .values
-            .len()
-            .saturating_mul(options.sizes.len())
-            .saturating_mul(options.repeat as usize);
-        for value in &knob.values {
-            let dir = root.join(format!("{}-{value}", knob.name));
-            let member = trace_member::Member::start(&knob.name, *value, &dir)?;
-            wait_for_member(member.key(), runner)?;
-            let runs = sweep_runs(
-                &report,
-                &options.sizes,
-                options.repeat,
-                &group,
-                Some((&knob.name, *value)),
-            );
-            for (trace, meta) in runs {
-                index += 1;
-                let size = meta.mib;
-                let repeat = meta.repeat;
-                let mut run = options.workload.clone();
-                run.mib = size;
-                run.label = Some(format!("{}={value} · {size} MiB r{repeat}", knob.name));
-                if std::io::stderr().is_terminal() {
-                    eprintln!(
-                        "  trace · sweep {index}/{total} · {}={value} · {size} MiB · repeat {repeat}/{}",
-                        knob.name, options.repeat
-                    );
-                }
-                let (code, cell) = run_workload(
-                    member.key().to_owned(),
-                    run,
-                    runner,
-                    WorkloadOutput {
-                        trace: &trace,
-                        report: None,
-                        sweep: Some(&meta),
-                        quiet: true,
-                        meter: Some(member.pid()),
-                    },
-                )?;
-                ensure!(
-                    code == 0,
-                    "sweep run {}={value} {size} MiB repeat {repeat} exited with {code}",
-                    knob.name
-                );
-                if let Some(cell) = cell {
-                    write_cell(&trace, &cell)?;
-                }
-                traces.push(trace);
-            }
-            member.finish()?;
-        }
-        if let Err(error) = fs::remove_dir_all(&root) {
-            eprintln!(
-                "switchboard trace: could not remove {}: {error}",
-                root.display()
-            );
-        }
-    } else {
-        let target = target.expect("target checked above");
-        let runs = sweep_runs(&report, &options.sizes, options.repeat, &group, None);
-        let total = runs.len();
-        for (trace, meta) in runs {
-            index += 1;
-            let size = meta.mib;
-            let repeat = meta.repeat;
-            let mut run = options.workload.clone();
-            run.mib = size;
-            run.label = Some(match &options.workload.label {
-                Some(label) => format!("{label} · {size} MiB r{repeat}"),
-                None => format!("{size} MiB r{repeat}"),
-            });
-            if std::io::stderr().is_terminal() {
-                eprintln!(
-                    "  trace · sweep {index}/{total} · {size} MiB · repeat {repeat}/{}",
-                    options.repeat
-                );
-            }
-            let (code, _) = run_workload(
-                target.clone(),
-                run,
-                runner,
-                WorkloadOutput {
-                    trace: &trace,
-                    report: None,
-                    sweep: Some(&meta),
-                    quiet: true,
-                    meter: None,
-                },
-            )?;
-            ensure!(
-                code == 0,
-                "sweep run {size} MiB repeat {repeat} exited with {code}"
-            );
-            traces.push(trace);
-        }
+        traces.push(trace);
     }
-    let text = generate_report(&traces, &report)?;
+    let artifacts = Artifacts::new(&report)?;
+    let text = generate_report(&traces, &artifacts.path(&report)?)?;
+    artifacts.publish()?;
     print!("{text}");
     println!("report: {}", report.display());
     Ok(0)
@@ -1098,7 +1044,7 @@ fn workload_info(
         "expected_out": plan.expected_out,
         "expected_in": plan.expected_in,
         "label": label,
-        "control_trace": control_trace.map(|path| path.to_string_lossy().into_owned()),
+        "control_trace": control_trace.and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()),
         "pre_sleep_ms": plan.pre_sleep_ms,
         "post_sleep_ms": plan.post_sleep_ms,
         "sweep": sweep.map(SweepMeta::json),
@@ -1118,96 +1064,35 @@ fn session_info(target: &str, mode: &str) -> serde_json::Value {
 }
 
 #[cfg(not(test))]
-fn finish_trace(trace: &Path, report: &Path, target: &str, mode: &str) -> Result<()> {
-    let nonempty = fs::metadata(trace)
-        .map(|meta| meta.len() > 0)
-        .unwrap_or(false);
-    if !nonempty {
-        bail!("no trace was written to {}", trace.display());
-    }
-    let traces = [trace.to_path_buf()];
-    match generate_report(&traces, report) {
-        Ok(text) => {
-            print!("{text}");
-            println!("report: {}", report.display());
-        }
-        Err(error) => {
-            let summary = summarize(trace).unwrap_or_default();
-            println!(
-                "{target} {mode} · {} · {} out · {} in · {} frames",
-                human_duration(summary.duration_s),
-                human_bytes(summary.stdout_bytes),
-                human_bytes(summary.stdin_bytes),
-                summary.frames + summary.input_frames
-            );
-            println!("trace:  {}", trace.display());
-            eprintln!("switchboard trace: {error:#}");
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(test))]
 fn summarize(path: &Path) -> Result<Summary> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let mut first = None;
-    let mut last = None;
-    let mut summary = Summary::default();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let event: Event =
-            serde_json::from_str(line).with_context(|| format!("parse {}", path.display()))?;
-        first.get_or_insert(event.t_ns);
-        last = Some(event.t_ns);
-        if event.dir == "in" && event.phase == "sent" && event.bytes > 0 {
-            summary.stdin_bytes += event.bytes as u64;
-            summary.input_frames += 1;
-        } else if event.dir == "out" && event.phase == "recv" && event.bytes > 0 {
-            summary.frames += 1;
-            summary.stdout_bytes += event.bytes as u64;
-        }
-    }
-    summary.duration_s = first
-        .zip(last)
-        .map_or(0.0, |(first, last)| (last - first) as f64 / 1e9);
-    Ok(summary)
+    let footer: serde_json::Value =
+        serde_json::from_str(text.lines().last().context("empty trace")?)?;
+    ensure!(
+        footer["dir"] == "meta" && footer["phase"] == "finish",
+        "trace has no completion footer"
+    );
+    Ok(Summary {
+        stdout_bytes: footer["stdout_bytes"]
+            .as_u64()
+            .context("missing stdout total")?,
+        stdin_bytes: footer["stdin_bytes"]
+            .as_u64()
+            .context("missing stdin total")?,
+    })
 }
 
-#[cfg(not(test))]
-fn human_duration(seconds: f64) -> String {
-    if seconds < 1.0 {
-        format!("{:.0}ms", seconds * 1000.0)
-    } else if seconds < 60.0 {
-        format!("{seconds:.1}s")
-    } else {
-        format!("{}m{:.0}s", (seconds / 60.0).floor(), seconds % 60.0)
-    }
-}
-
-#[cfg(not(test))]
-fn human_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    let value = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if value < KIB * KIB {
-        format!("{:.1} KiB", value / KIB)
-    } else if value < KIB * KIB * KIB {
-        format!("{:.1} MiB", value / (KIB * KIB))
-    } else {
-        format!("{:.2} GiB", value / (KIB * KIB * KIB))
-    }
-}
-
-#[cfg(not(test))]
 fn generate_report(traces: &[PathBuf], report: &Path) -> Result<String> {
+    // The embedded report exceeds Linux's per-argument limit. Execute a file
+    // owned by an abort-only staging directory, also cleaned up on errors.
+    let script_name = report.with_file_name(format!("report-worker-{}.py", run_id()));
+    let script_artifacts = Artifacts::new(&script_name)?;
+    let script = script_artifacts.path(&script_name)?;
+    fs::write(&script, REPORT_SCRIPT).context("stage report generator")?;
     let mut last_error = String::new();
     for program in ["python3", "python"] {
         let mut command = Command::new(program);
-        command
-            .arg("-c")
-            .arg(REPORT_SCRIPT)
-            .arg("--out")
-            .arg(report);
+        command.arg(&script).arg("--out").arg(report);
         for trace in traces {
             command.arg(trace);
         }
@@ -1233,7 +1118,11 @@ struct ProbeChild {
 
 #[cfg(not(test))]
 impl ProbeChild {
-    fn start(target: &str, trace: &Path) -> Result<Self> {
+    fn start(
+        target: &str,
+        trace: &Path,
+        metrics: Option<swactor::stats::MetricsLevel>,
+    ) -> Result<Self> {
         let executable = std::env::current_exe().context("resolve switchboard executable")?;
         let mut command = Command::new(executable);
         command
@@ -1245,6 +1134,13 @@ impl ProbeChild {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        if let Some(level) = metrics {
+            command.arg("--metrics").arg(match level {
+                swactor::stats::MetricsLevel::Off => "off",
+                swactor::stats::MetricsLevel::Basic => "basic",
+                swactor::stats::MetricsLevel::Detailed => "detailed",
+            });
+        }
         let mut child =
             swactor_process::command_spawn(&mut command).context("start control probe")?;
         let stdin = child.stdin.take();
@@ -1302,6 +1198,70 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn abort_and_collision_leave_no_partial_run() {
+        let root = std::env::temp_dir().join(format!("trace-artifacts-{}", run_id()));
+        let trace = root.join("run.jsonl");
+        let report = root.join("run.html");
+        {
+            let artifacts = Artifacts::new(&trace).unwrap();
+            fs::write(artifacts.path(&trace).unwrap(), "partial").unwrap();
+        }
+        assert!(!trace.exists());
+        let artifacts = Artifacts::new(&trace).unwrap();
+        fs::write(artifacts.path(&trace).unwrap(), "complete").unwrap();
+        fs::write(artifacts.path(&report).unwrap(), "report").unwrap();
+        // A competing publisher wins after staging: roll back only our files.
+        fs::write(&trace, "other run").unwrap();
+        assert!(artifacts.publish().is_err());
+        assert!(!report.exists());
+        assert_eq!(fs::read_to_string(&trace).unwrap(), "other run");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_report_runs_and_cleans_up_its_script() {
+        let root = std::env::temp_dir().join(format!("trace-report-{}", run_id()));
+        fs::create_dir(&root).unwrap();
+        let trace = root.join("captured-transfer.jsonl");
+        let report = root.join("report.html");
+        fs::write(&trace, concat!(
+            "{\"t_ns\":0,\"wall_ns\":1000000000,\"dir\":\"meta\",\"phase\":\"start\",\"bytes\":0,\"kind\":\"control\",\"info\":\"{\\\"target\\\":\\\"report-launch-regression\\\",\\\"mode\\\":\\\"workload\\\"}\"}\n",
+            "{\"t_ns\":1000000,\"dir\":\"out\",\"phase\":\"recv\",\"bytes\":4096,\"kind\":\"stdout\"}\n",
+            "{\"t_ns\":2000000,\"dir\":\"out\",\"phase\":\"recv\",\"bytes\":4096,\"kind\":\"stdout\"}\n",
+            "{\"t_ns\":3000000,\"dir\":\"out\",\"phase\":\"exit\",\"bytes\":0,\"kind\":\"control\",\"status\":0}\n",
+        )).unwrap();
+        generate_report(&[trace], &report).unwrap();
+        let html = fs::read_to_string(&report).unwrap();
+        assert!(html.contains("report-launch-regression"));
+        assert!(html.contains("</html>"));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metrics_option_does_not_consume_remote_arguments() {
+        let mut values = args(&[
+            "exec",
+            "host",
+            "--metrics",
+            "off",
+            "--",
+            "echo",
+            "--metrics",
+            "basic",
+        ]);
+        assert_eq!(
+            extract_metrics(&mut values).unwrap(),
+            Some(swactor::stats::MetricsLevel::Off)
+        );
+        assert_eq!(
+            values,
+            args(&["exec", "host", "--", "echo", "--metrics", "basic"])
+        );
+        assert!(extract_metrics(&mut args(&["--metrics", "unknown"])).is_err());
     }
 
     #[test]
@@ -1381,10 +1341,23 @@ mod tests {
     #[test]
     fn shorthand_and_explicit_sweep_use_the_same_options() {
         let shorthand = args(&[
-            "host", "--mib", "64,16", "--repeat", "2", "--direction", "up",
+            "host",
+            "--mib",
+            "64,16",
+            "--repeat",
+            "2",
+            "--direction",
+            "up",
         ]);
         let explicit = args(&[
-            "sweep", "host", "--mib", "64,16", "--repeat", "2", "--direction", "up",
+            "sweep",
+            "host",
+            "--mib",
+            "64,16",
+            "--repeat",
+            "2",
+            "--direction",
+            "up",
         ]);
         assert_eq!(sweep_args(&shorthand), sweep_args(&explicit));
         let options = SweepOptions::parse(sweep_args(&shorthand).unwrap()).unwrap();
@@ -1412,9 +1385,15 @@ mod tests {
         assert_eq!(
             sizes,
             vec![
-                (16, 1), (64, 1), (256, 1),
-                (16, 2), (64, 2), (256, 2),
-                (16, 3), (64, 3), (256, 3),
+                (16, 1),
+                (64, 1),
+                (256, 1),
+                (16, 2),
+                (64, 2),
+                (256, 2),
+                (16, 3),
+                (64, 3),
+                (256, 3),
             ]
         );
         assert_eq!(WorkloadOptions::parse(&[]).unwrap().mib, 16);
@@ -1446,7 +1425,7 @@ mod tests {
 
     #[test]
     fn sweep_runs_are_repeat_major_and_order_numbered() {
-        let runs = sweep_runs(Path::new("/tmp/bench.html"), &[1, 4], 2, "group", None);
+        let runs = sweep_runs(Path::new("/tmp/bench.html"), &[1, 4], 2, "group");
         assert_eq!(runs.len(), 4);
         assert_eq!(runs[0].0, PathBuf::from("/tmp/bench-1MiB-r1of2.jsonl"));
         assert_eq!(runs[1].0, PathBuf::from("/tmp/bench-4MiB-r1of2.jsonl"));
@@ -1459,8 +1438,6 @@ mod tests {
                 repeat: 1,
                 repeats: 2,
                 order: 2,
-                knob: None,
-                knob_value: None,
             }
         );
         assert_eq!(runs[3].1.order, 4);
@@ -1474,8 +1451,6 @@ mod tests {
             repeat: 2,
             repeats: 3,
             order: 5,
-            knob: None,
-            knob_value: None,
         };
         let value = meta.json();
         assert_eq!(value["group"], "g");
@@ -1484,42 +1459,6 @@ mod tests {
         assert_eq!(value["repeat"], 2);
         assert_eq!(value["repeats"], 3);
         assert_eq!(value["order"], 5);
-    }
-
-    #[test]
-    fn knob_sweep_parses_values_and_rejects_bad_names() {
-        let options = SweepOptions::parse(&args(&["--knob", "threads=1,2,2,4"])).unwrap();
-        assert_eq!(
-            options.knob,
-            Some(KnobSweep {
-                name: "threads".to_owned(),
-                values: vec![1, 2, 4],
-            })
-        );
-        assert!(SweepOptions::parse(&args(&["--knob", "nope=1"])).is_err());
-        assert!(SweepOptions::parse(&args(&["--knob", "threads=0"])).is_err());
-        assert!(SweepOptions::parse(&args(&["--knob", "threads="])).is_err());
-        assert!(
-            SweepOptions::parse(&args(&["--knob", "threads=1", "--knob", "workers=2"])).is_err()
-        );
-    }
-
-    #[test]
-    fn knob_runs_tag_trace_files_and_metadata() {
-        let runs = sweep_runs(
-            Path::new("/tmp/bench.html"),
-            &[4],
-            1,
-            "group",
-            Some(("threads", 2)),
-        );
-        assert_eq!(
-            runs[0].0,
-            PathBuf::from("/tmp/bench-threads-2-4MiB-r1of1.jsonl")
-        );
-        let value = runs[0].1.json();
-        assert_eq!(value["knob"], "threads");
-        assert_eq!(value["knob_value"], 2);
     }
 
     #[test]
@@ -1554,20 +1493,6 @@ mod tests {
         assert_eq!(both.expected_out, Some(2 * 1024 * 1024));
         assert_eq!(both.expected_in, Some(2 * 1024 * 1024));
         assert_eq!(both.run.0, "cat");
-    }
-
-    #[test]
-    fn workload_plan_uses_a_generated_file_for_the_file_source() {
-        let plan = plan_workload(
-            &WorkloadOptions::parse(&args(&["--mib", "2", "--source", "file"])).unwrap(),
-        )
-        .unwrap();
-        let (program, args) = plan.setup.unwrap();
-        assert_eq!(program, "sh");
-        assert!(args[1].contains("head -c 2097152"));
-        assert!(args[1].contains("${TMPDIR:-/tmp}/switchboard-trace-workload.txt"));
-        assert_eq!(plan.run.0, "sh");
-        assert!(plan.run.1[1].contains("cat \"${TMPDIR:-/tmp}/switchboard-trace-workload.txt\""));
     }
 
     #[test]

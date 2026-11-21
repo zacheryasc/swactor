@@ -104,6 +104,20 @@
     .dossier { position: sticky; top: 12px; align-self: start; max-height: calc(100vh - 24px); overflow: auto; }
     .kv { display: grid; grid-template-columns: 120px 1fr; gap: 4px 10px; font-size: 13px; }
     .kv .k { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+    .dossier .kv { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .dossier .kv dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
+    .dossier h3 { margin: 16px 0 8px; font-size: 12px; color: var(--muted); }
+    .dossier details { margin-top: 14px; border-top: 1px solid var(--divider); padding-top: 10px; }
+    .dossier summary { cursor: pointer; color: var(--cyan); font-size: 12px; }
+    .task-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 12px 0; }
+    .task-metric { background: var(--inset); border: 1px solid var(--divider); padding: 9px; min-width: 0; }
+    .task-metric span { display: block; color: var(--muted); font-size: 10px; }
+    .task-metric strong { display: block; margin-top: 5px; font: 600 17px var(--mono); }
+    .task-trend { width: 100%; height: 48px; display: block; background: var(--inset); color: var(--cyan); }
+    .task-trend polyline { fill: none; stroke: currentColor; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+    .task-buckets { display: flex; align-items: end; gap: 3px; height: 40px; margin: 6px 0; }
+    .task-buckets span { flex: 1; min-width: 2px; background: var(--amber); }
+    .node-title { text-transform: none; letter-spacing: normal; overflow-wrap: anywhere; }
     .diet .bar-row .name { width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .receipts td { font-size: 11px; }
     .empty { padding: 24px; border: 1px dashed var(--border); border-radius: var(--r); color: var(--muted); font-family: var(--mono); font-size: 12px; }
@@ -169,19 +183,20 @@ const ROSTER_RENDER_CAP = 200;
 const params = new URLSearchParams(window.location.search);
 let selectedStream = params.get('stream') || null;
 let selectedActor = params.get('actor') || null;
+let selectedTask = params.get('task') || null;
 let rosterFilter = '';
 let rosterSort = { key: 'address', direction: 'asc' };
 let hardwareSource = 'node';
 let lastSnapshot = null;
 let detailTimer = null;
 let refreshInFlight = false;
-// A1: last-rendered HTML per region. A poll that yields identical markup
-// must not swap innerHTML — the swap destroyed hover/selection/presses and
-// restarted animations every second even in a fully converged steady state.
+// Cache markup to avoid unnecessary work; changed samples patch owned regions
+// in place rather than replacing the reader's panel or its ancestors.
 let lastPageHtml = null;
 let lastRosterHtml = null;
 let lastMachineHtml = null;
 let lastDossierHtml = null;
+let dossierIdentity = null;
 
 window.addEventListener('dashboard-hardware-source', event => {
   const next = event.detail?.source === 'orchestrator' ? 'orchestrator' : 'node';
@@ -253,10 +268,80 @@ function bar(percent, max = 100) {
   return `<div class="bar-track"><div class="bar-fill ${cls}" style="width:${clamped}%"></div></div>`;
 }
 
+function nodeName(stream) {
+  return stream.label?.trim() || shortAddr(stream.node);
+}
+
+// Only call on dashboard-owned regions, never the application-decorated node
+// view. Stable keyed rows and text nodes keep focus, selection and disclosures.
+function patchRegion(region, html) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const selection = window.getSelection();
+  const selected = selection?.rangeCount && region.contains(selection.anchorNode)
+    && region.contains(selection.focusNode)
+    ? { anchor: selection.anchorNode, start: selection.anchorOffset,
+        focus: selection.focusNode, end: selection.focusOffset } : null;
+  const focused = region.contains(document.activeElement) ? document.activeElement : null;
+  const scrollTop = region.scrollTop, scrollLeft = region.scrollLeft;
+  const scrolls = Array.from(region.querySelectorAll('.dossier, details'))
+    .map(element => [element, element.scrollTop, element.scrollLeft]);
+  const key = node => node.nodeType === Node.ELEMENT_NODE
+    ? node.id || node.getAttribute('data-key') || node.getAttribute('data-addr') : null;
+  const compatible = (left, right) => left.nodeType === right.nodeType
+    && left.nodeName === right.nodeName && key(left) === key(right);
+  function patch(parent, next) {
+    let cursor = parent.firstChild;
+    const keyed = new Map(Array.from(parent.childNodes).filter(key).map(node => [key(node), node]));
+    for (const incoming of Array.from(next.childNodes)) {
+      let current = key(incoming) ? keyed.get(key(incoming)) : cursor;
+      if (!current || !compatible(current, incoming)) {
+        current = incoming.cloneNode(true);
+        parent.insertBefore(current, cursor);
+      } else {
+        if (current !== cursor) parent.insertBefore(current, cursor);
+        if (current.nodeType === Node.TEXT_NODE) {
+          if (current.data !== incoming.data) current.data = incoming.data;
+        } else if (current.nodeType === Node.ELEMENT_NODE) {
+          for (const attribute of Array.from(current.attributes)) {
+            if (current.tagName === 'DETAILS' && attribute.name === 'open') continue;
+            if (!incoming.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
+          }
+          for (const attribute of incoming.attributes) {
+            if (current.getAttribute(attribute.name) !== attribute.value) {
+              current.setAttribute(attribute.name, attribute.value);
+            }
+          }
+          patch(current, incoming);
+        }
+      }
+      cursor = current.nextSibling;
+    }
+    while (cursor) {
+      const next = cursor.nextSibling;
+      cursor.remove();
+      cursor = next;
+    }
+  }
+  patch(region, template.content);
+  if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
+  region.scrollTop = scrollTop;
+  region.scrollLeft = scrollLeft;
+  for (const [element, top, left] of scrolls) {
+    if (element.isConnected) { element.scrollTop = top; element.scrollLeft = left; }
+  }
+  if (selected?.anchor.isConnected && selected.focus.isConnected) {
+    const length = node => node.nodeType === Node.TEXT_NODE ? node.length : node.childNodes.length;
+    selection.setBaseAndExtent(selected.anchor, Math.min(selected.start, length(selected.anchor)),
+      selected.focus, Math.min(selected.end, length(selected.focus)));
+  }
+}
+
 function pushUrl() {
   const next = new URL(window.location);
   if (selectedStream) next.searchParams.set('stream', selectedStream); else next.searchParams.delete('stream');
   if (selectedActor) next.searchParams.set('actor', selectedActor); else next.searchParams.delete('actor');
+  if (selectedTask) next.searchParams.set('task', selectedTask); else next.searchParams.delete('task');
   window.history.replaceState(null, '', next);
 }
 
@@ -292,10 +377,13 @@ function render() {
     renderFleet(page, provisioning, live, stale, totals);
   }
   updateAgo();
+  window.dispatchEvent(new CustomEvent('dashboard-fleet-render', {detail: {snapshot:data, stream:selectedStream}}));
 }
 
 function renderFleet(page, provisioning, live, stale, totals) {
   stopDetailPolling();
+  page.dataset.view = 'fleet';
+  dossierIdentity = null;
   const orchestrators = live.filter(n => (n.stream.origin || '') === 'orchestrator');
   const workers = live.filter(n => (n.stream.origin || '') !== 'orchestrator');
   const parts = [];
@@ -333,15 +421,16 @@ function nodeCard(node) {
     : node.process ? `<span class="pill">${esc(node.process.state)}</span> ` : '';
   const isOrchestrator = origin === 'orchestrator';
   const role = isOrchestrator ? '<span class="role">orchestrator</span>' : '';
-  const label = node.stream.label ? ` · ${esc(node.stream.label)}` : '';
+  const label = nodeName(node.stream);
   // The stats line (actors · msg/s · uptime) jitters every frame on busy
   // supervisors; it renders as a pass-filled span so the card markup — and
   // with it the whole grid — stays byte-identical between polls.
   return `<a class="node-card${isOrchestrator ? ' orchestrator' : ''}" data-stream="${esc(node.stream.key)}" data-node="${esc(node.stream.node)}" data-origin="${esc(origin)}" data-live="${node.live ? 'true' : 'false'}" href="?stream=${encodeURIComponent(node.stream.key)}">
     ${role}
-    <h3>${esc(node.stream.node)} <span class="muted" style="font-size:12px">life ${fmt(node.stream.life)}</span></h3>
-    <div class="meta">${proc}updated <span data-seen></span> ago · <span data-stats></span>${label}</div>
+    <h3 data-node-title title="${esc(node.stream.node)}">${esc(label)} <span class="muted" style="font-size:12px">life ${fmt(node.stream.life)}</span></h3>
+    <div class="meta">${proc}updated <span data-seen></span> ago · <span data-stats></span></div>
     <div data-hardware></div>
+    <div data-pressure class="meta"></div>
     ${summary.poisoned ? `<div class="notice err">${fmt(summary.poisoned)} poisoned actor(s)</div>` : ''}
   </a>`;
 }
@@ -383,6 +472,8 @@ function updateCardTexts(nodes) {
     if (seen) seen.textContent = node ? ago(node.last_seen_ms_ago) : '—';
     const stats = card.querySelector('[data-stats]');
     if (stats) stats.textContent = node ? cardStats(node) : 'no runtime stats';
+    const pressure = card.querySelector('[data-pressure]');
+    if (pressure && node) pressure.textContent = pressureSummary(node.runtime_pressure);
     const hardware = card.querySelector('[data-hardware]');
     if (hardware && node) {
       const source = hardwareNodeFor(node, nodes, []);
@@ -405,41 +496,50 @@ function hardwareNodeFor(node, live, stale) {
 
 function renderNode(page, node, live, stale) {
   const summary = node.actor_summary || {};
-  const active = document.activeElement;
-  const refocus = active && active.id === 'roster-filter' && page.contains(active)
-    ? { start: active.selectionStart, end: active.selectionEnd, dir: active.selectionDirection }
-    : null;
   const html = `
     <a class="focus-back" href="/">← Fleet (<span data-live-count></span> live, <span data-stale-count></span> stale)</a>
-    <div class="layout ${selectedActor ? 'with-dossier' : ''}">
+    <div class="layout ${selectedActor || selectedTask ? 'with-dossier' : ''}">
       <div class="node-view" data-node="${esc(node.stream.node)}" data-origin="${esc(node.stream.origin || '')}">
         <section class="panel">
-          <h2 style="margin:0 0 8px">${esc(node.stream.node)}${node.stream.label ? ` <span class="muted" style="font-size:13px">${esc(node.stream.label)}</span>` : ''} <span class="muted" style="font-size:13px">life ${fmt(node.stream.life)} · <span data-seen></span></span></h2>
+          <h2 class="node-title" style="margin:0 0 8px"><span data-node-title></span> <span class="muted" style="font-size:13px">life <span data-life></span> · <span data-seen></span></span></h2>
           <div id="machine-detail"></div>
         </section>
         <section class="panel">
           <div class="output-head"><h2 style="margin:0">Node output</h2><span class="muted mono" id="output-meta"></span></div>
           <pre class="output-tail" id="node-output" aria-label="Latest node stdout and stderr"></pre>
         </section>
+        <section class="panel"><h2>Runtime task pressure</h2><div id="pressure-roster"></div></section>
         <section class="panel">
           <h2 style="margin:0 0 8px">Actors (<span data-actor-count></span>)</h2>
-          <input type="search" id="roster-filter" aria-label="Filter actors" placeholder="filter by type, address, worker…" value="${esc(rosterFilter)}">
+          <input type="search" id="roster-filter" aria-label="Filter actors" placeholder="filter by type, address, worker…">
           <div id="roster-wrap" style="margin-top:10px"></div>
         </section>
       </div>
       <div id="dossier-slot"></div>
     </div>`;
-  if (html !== lastPageHtml) {
+  if (page.dataset.view !== node.stream.key) {
     page.innerHTML = html;
-    lastPageHtml = html;
+    page.dataset.view = node.stream.key;
+    lastPageHtml = null;
     lastMachineHtml = null;
     lastRosterHtml = null;
+    lastDossierHtml = null;
+    dossierIdentity = null;
     const filter = document.getElementById('roster-filter');
-    filter.addEventListener('input', e => { rosterFilter = e.target.value; renderRoster(node); });
-    if (refocus) {
-      filter.focus();
-      try { filter.setSelectionRange(refocus.start, refocus.end, refocus.dir); } catch { /* caret shape changed */ }
-    }
+    filter.value = rosterFilter;
+    filter.addEventListener('input', e => { rosterFilter = e.target.value; render(); });
+  }
+  page.querySelector('.layout').classList.toggle('with-dossier', Boolean(selectedActor || selectedTask));
+  const title = page.querySelector('[data-node-title]');
+  if (title.textContent !== nodeName(node.stream)) title.textContent = nodeName(node.stream);
+  title.title = node.stream.node;
+  page.querySelector('[data-life]').textContent = fmt(node.stream.life);
+  const nextDossier = selectedTask ? `task:${selectedTask}` : selectedActor ? `actor:${selectedActor}` : null;
+  if (nextDossier !== dossierIdentity) {
+    stopDetailPolling();
+    document.getElementById('dossier-slot').replaceChildren();
+    dossierIdentity = nextDossier;
+    lastDossierHtml = null;
   }
   const liveCount = page.querySelector('[data-live-count]');
   if (liveCount) liveCount.textContent = fmt(live.length);
@@ -453,18 +553,116 @@ function renderNode(page, node, live, stale) {
   const machine = machineDetail(machineSource.node, machineSource.mirrored);
   const machineSlot = document.getElementById('machine-detail');
   if (machineSlot && machine !== lastMachineHtml) {
-    machineSlot.innerHTML = machine;
+    patchRegion(machineSlot, machine);
     lastMachineHtml = machine;
   }
   renderNodeOutput(node);
   renderRoster(node);
-  if (selectedActor) {
+  renderPressure(node);
+  if (selectedActor || selectedTask) {
     if (!detailTimer) startDetailPolling();
   } else {
     stopDetailPolling();
   }
 }
 
+function pressureSummary(p) {
+  if (!p || p.sample_seq == null) return 'Runtime pressure unavailable';
+  const active = p.groups.reduce((sum, g) => sum + (g.counts.active || 0), 0);
+  return `${p.available ? active + ' active tasks' : 'Runtime unavailable'} · blocking ${p.blocking_active == null ? 'unavailable' : fmt(p.blocking_active)} · ${p.metrics_level} · ${p.stale ? 'STALE' : 'sample ' + ago(p.sample_age_ms) + ' ago'}${p.incomplete ? ' · incomplete publication' : ''}${p.error ? ' · ' + p.error : ''}`;
+}
+function renderPressure(node) {
+  const slot = document.getElementById('pressure-roster');
+  const p = node.runtime_pressure;
+  if (!slot || !p) return;
+  const html = `<p>${esc(pressureSummary(p))} · ${fmt(p.publication_drops)} dropped publications</p>
+    <p class="muted">${p.timing_available ? 'Detailed timings available' : 'Timing requires Detailed (dashboard is read-only)'}</p>
+    <table><thead><tr><th>Kind</th><th>Active</th><th>Started / completed / cancelled</th><th>Sampled group age</th><th>Sampled activity ago</th></tr></thead><tbody>${p.groups.map(g => `<tr data-key="${esc(g.kind)}">
+      <td><button data-task="${esc(g.kind)}">${esc(g.kind)}</button></td><td>${g.counts.active == null ? 'unavailable' : fmt(g.counts.active)}</td>
+      <td>${['started','completed','cancelled'].map(k => g.counts[k] == null ? '—' : fmt(g.counts[k])).join(' / ')}</td>
+      <td>${g.sampled_active_age_ms == null ? 'unknown' : ago(g.sampled_active_age_ms)}</td><td>${g.sampled_last_activity_ms_ago == null ? 'unknown' : ago(g.sampled_last_activity_ms_ago)}</td></tr>`).join('')}</tbody></table>`;
+  if (slot.dataset.rendered !== html) { patchRegion(slot, html); slot.dataset.rendered = html; }
+}
+function metricTiles(entries) {
+  return `<div class="task-metrics">${entries.map(([key, label, value]) =>
+    `<div class="task-metric" data-key="${esc(key)}"><span>${esc(label)}</span><strong data-metric="${esc(key)}">${esc(value)}</strong></div>`).join('')}</div>`;
+}
+function durationNs(value) {
+  if (value == null) return '—';
+  if (value < 1000) return fmt(value) + ' ns';
+  if (value < 1e6) return fmt(value / 1000, 1) + ' µs';
+  if (value < 1e9) return fmt(value / 1e6, 1) + ' ms';
+  return fmt(value / 1e9, 1) + ' s';
+}
+function pressureFields(value) {
+  return Object.entries(value || {}).filter(([key]) => key !== 'kind').map(([key, item]) => {
+    let content;
+    if (Array.isArray(item) && item.every(v => typeof v === 'number')) {
+      const max = Math.max(1, ...item);
+      content = `<div class="task-buckets" role="img" aria-label="${esc(key.replaceAll('_', ' '))}: ${esc(item.map(count => fmt(count)).join(', '))}">${item.map((count, index) =>
+        `<span style="height:${Math.max(2, count / max * 100)}%" title="Bucket ${index}: ${fmt(count)}"></span>`).join('')}</div>
+        <span class="muted">${item.map(count => fmt(count)).join(' · ')}</span>`;
+    } else if (Array.isArray(item)) {
+      content = item.map((entry, index) => `<details data-key="${esc(key)}-${index}"><summary>Worker ${esc(entry.worker ?? index)}</summary><dl class="kv">${pressureFields(entry)}</dl></details>`).join('');
+    } else if (item && typeof item === 'object') {
+      content = `<dl class="kv">${pressureFields(item)}</dl>`;
+    } else {
+      content = item == null ? '—' : key.endsWith('_ns') ? durationNs(item) : typeof item === 'number' ? fmt(item) : esc(item);
+    }
+    return `<dt class="k" data-key="${esc(key)}-label">${esc(key.replaceAll('_', ' '))}</dt><dd data-key="${esc(key)}">${content}</dd>`;
+  }).join('');
+}
+function taskTrend(trend, label, readValue) {
+  const values = trend.slice(-60).map(readValue);
+  const samples = values.filter(value => value != null && Number.isFinite(value));
+  const max = Math.max(1, ...samples);
+  // Missing samples break the line, rather than inventing zero activity.
+  const segments = [];
+  let points = [];
+  values.forEach((value, index) => {
+    if (value == null || !Number.isFinite(value)) {
+      if (points.length) segments.push(points.join(' '));
+      points = [];
+    } else {
+      points.push(`${(index / Math.max(1, values.length - 1) * 296 + 2).toFixed(1)},${(44 - value / max * 40).toFixed(1)}`);
+    }
+  });
+  if (points.length) segments.push(points.join(' '));
+  return `<div data-key="${esc(label)}"><h3>${esc(label)} <span class="muted">· ${samples.length} samples</span></h3>
+    <svg class="task-trend" viewBox="0 0 300 48" preserveAspectRatio="none" role="img" aria-label="${esc(label)} history; latest ${samples.length ? fmtRate(samples[samples.length - 1]) : 'unavailable'}">${segments.map(points => `<polyline points="${points}"/>`).join('')}</svg></div>`;
+}
+function renderTaskDetail(d) {
+  const slot = document.getElementById('dossier-slot');
+  if (!slot) return;
+  const g = d.group, counts = g.counts || {}, aggregates = d.aggregates || {};
+  const churn = g.churn_per_sec || [];
+  const html = `<section class="panel dossier" data-task-detail="${esc(g.kind)}">
+    <div class="output-head"><h2 style="margin:0">${esc(g.kind)} tasks</h2><button id="dossier-close" aria-label="Close dossier">Close</button></div>
+    <p class="notice" data-sample-seq="${esc(d.sample_seq)}">${esc(d.metrics_level)} · ${d.stale ? 'STALE' : 'sample ' + ago(d.sample_age_ms) + ' ago'}${d.incomplete ? ' · incomplete' : ''}${d.error ? ' · ' + esc(d.error) : ''}</p>
+    ${metricTiles([['active', 'Active', fmt(counts.active)], ['peak_active', 'Peak active', fmt(counts.peak_active)], ['polls', 'Polls / s', fmtRate(churn[3])]])}
+    <h3>Task flow / second</h3>
+    ${metricTiles(['started', 'completed', 'cancelled'].map((key, index) => [key + '-rate', key, fmtRate(churn[index])]))}
+    ${taskTrend(g.trend || [], 'Active tasks', point => point.active)}
+    ${taskTrend(g.trend || [], 'Completions / second', point => point.churn_per_sec?.[1])}
+    <h3>Runtime pressure</h3>
+    ${metricTiles([['blocking', 'Blocking active', fmt(aggregates.blocking?.active)], ['armed', 'Timers armed', fmt(aggregates.timer?.armed)], ['late', 'Max timer lateness', durationNs(aggregates.timer?.max_late_ns)]])}
+    <details data-key="task-counters"><summary>Lifetime counters and timing</summary>
+      <p class="notice">${d.timing_available ? 'Cumulative timing sums · Detailed' : 'Timing unavailable · requires stable Detailed'}</p>
+      <dl class="kv">${pressureFields(Object.fromEntries(Object.entries(counts).filter(([key]) => !key.endsWith('_histogram'))))}</dl>
+    </details>
+    <details data-key="task-histograms"><summary>Timing histogram buckets</summary>
+      <p class="notice">Cumulative fixed buckets, not percentiles.</p>
+      <dl class="kv">${pressureFields(Object.fromEntries(Object.entries(counts).filter(([key]) => key.endsWith('_histogram'))))}</dl>
+    </details>
+    <details data-key="task-aggregates"><summary>Blocking, timer and core counters</summary><dl class="kv">${pressureFields(aggregates)}</dl></details>
+    <details data-key="task-semantics"><summary>Sampling and coverage</summary><p class="notice">${esc(d.semantics)}</p>
+      <dl class="kv"><dt class="k">Timing epoch</dt><dd>${fmt(d.timing_epoch)}</dd><dt class="k">Dropped publications</dt><dd>${fmt(d.publication_drops)}</dd>
+        <dt class="k">Sampled group age</dt><dd>${g.sampled_active_age_ms == null ? 'unknown' : ago(g.sampled_active_age_ms)}</dd>
+        <dt class="k">Sampled activity ago</dt><dd>${g.sampled_last_activity_ms_ago == null ? 'unknown' : ago(g.sampled_last_activity_ms_ago)}</dd></dl>
+    </details>
+  </section>`;
+  if (html !== lastDossierHtml) { patchRegion(slot, html); lastDossierHtml = html; }
+}
 function renderNodeOutput(node) {
   const tail = document.getElementById('node-output');
   const meta = document.getElementById('output-meta');
@@ -695,7 +893,7 @@ function renderRoster(node) {
   </table>`;
   }
   if (html !== lastRosterHtml) {
-    wrap.innerHTML = html;
+    patchRegion(wrap, html);
     lastRosterHtml = html;
   }
   updateRosterTexts(wrap, capped);
@@ -734,13 +932,16 @@ function startDetailPolling() {
   stopDetailPolling();
   let pollInFlight = false;
   const poll = async () => {
-    if (!selectedStream || !selectedActor || pollInFlight) return;
+    if (!selectedStream || (!selectedActor && !selectedTask) || pollInFlight) return;
     pollInFlight = true;
     try {
-      const response = await fetch(`/api/view/fleet/detail?stream=${encodeURIComponent(selectedStream)}&actor=${encodeURIComponent(selectedActor)}`);
+      const streamAtRequest = selectedStream, taskAtRequest = selectedTask, actorAtRequest = selectedActor;
+      const selector = selectedTask ? `task=${encodeURIComponent(selectedTask)}` : `actor=${encodeURIComponent(selectedActor)}`;
+      const response = await fetch(`/api/view/fleet/detail?stream=${encodeURIComponent(selectedStream)}&${selector}`);
       if (!response.ok) { stopDetailPolling(); return; }
       const detail = await response.json();
-      renderDossier(detail);
+      if (streamAtRequest !== selectedStream || taskAtRequest !== selectedTask || actorAtRequest !== selectedActor) return;
+      if (selectedTask) renderTaskDetail(detail); else renderDossier(detail);
     } catch {
       // Keep the current dossier while the next scheduled refresh retries.
     } finally {
@@ -780,7 +981,7 @@ function renderDossier(d) {
       <button id="dossier-close" aria-label="Close dossier" style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:16px">×</button>
     </div>
     <div class="kv" style="margin-top:10px">
-      <span class="k">node</span><span>${esc(d.stream.node)}</span>
+      <span class="k">node</span><span title="${esc(d.stream.node)}">${esc(nodeName(d.stream))}</span>
       <span class="k">address</span><span class="mono">${esc(d.address)}</span>
       ${d.name ? `<span class="k">name</span><span>${esc(d.name)}</span>` : ''}
       <span class="k">actor type</span><span class="mono" title="${esc(d.actor_type || '')}">${esc(d.actor_type || '—')}</span>
@@ -801,7 +1002,7 @@ function renderDossier(d) {
     ${receiptsHtml}
   </section>`;
   if (html !== lastDossierHtml) {
-    slot.innerHTML = html;
+    patchRegion(slot, html);
     lastDossierHtml = html;
   }
   const history = d.history || [];
@@ -814,16 +1015,20 @@ function renderDossier(d) {
 }
 
 
-// A2: delegation on the persistent #page container. Cards, roster rows and
-// the dossier close button are rebuilt by render passes; listeners bound at
-// startup mean a press straddling a rebuild still lands on the right target.
+// Delegate events from the persistent page; live updates retain their targets.
 const pageEl = document.getElementById('page');
 pageEl.addEventListener('click', e => {
   if (e.target.closest('#dossier-close')) {
     selectedActor = null;
+    selectedTask = null;
     pushUrl();
     render();
     return;
+  }
+  const task = e.target.closest('[data-task]');
+  if (task) {
+    selectedTask = task.dataset.task; selectedActor = null;
+    stopDetailPolling(); pushUrl(); render(); return;
   }
   const sortButton = e.target.closest('.roster-sort-button');
   if (sortButton) {
@@ -834,6 +1039,7 @@ pageEl.addEventListener('click', e => {
   const rosterRow = e.target.closest('tr[data-addr]');
   if (rosterRow) {
     selectedActor = rosterRow.getAttribute('data-addr');
+    selectedTask = null;
     pushUrl();
     render();
     return;
@@ -843,6 +1049,7 @@ pageEl.addEventListener('click', e => {
     e.preventDefault();
     selectedStream = card.getAttribute('data-stream');
     selectedActor = null;
+    selectedTask = null;
     pushUrl();
     render();
   }
@@ -852,6 +1059,7 @@ pageEl.addEventListener('keydown', e => {
   const rosterRow = e.target.closest('tr[data-addr]');
   if (rosterRow) {
     selectedActor = rosterRow.getAttribute('data-addr');
+    selectedTask = null;
     pushUrl();
     render();
   }

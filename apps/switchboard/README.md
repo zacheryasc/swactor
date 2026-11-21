@@ -119,10 +119,6 @@ both operator and member before using `exec`; older nodes reject it.
 
 ### Latency and transfer tracing
 
-the report; the trace is the same path with a `.jsonl` extension. The default is
-`$TMPDIR/switchboard-trace.html`, so runs overwrite each other unless you choose
-a path; there is no trace archive, index, or retention pass. A control probe
-writes `<stem>.probe.jsonl` beside the trace.
 `switchboard trace <computer>` is the default performance workflow: a fixed
 16, 64, 256 MiB size sweep, interleaved over three repeats (nine transfers).
 It runs the normal client and builds one HTML report, printing a compact summary
@@ -140,6 +136,10 @@ overwritten. Versioned client/operator snapshots live in each trace's
 `<stem>.client.metrics.json` and `<stem>.operator.metrics.json` sidecars;
 a control probe writes `<stem>.probe.jsonl`. Complete raw data stays in these
 artifacts, not a giant visible cost-field dump.
+
+Report generation requires `python3` or `python`. The CLI runs its embedded
+generator from a temporary staging file, avoiding command-line size limits;
+the temporary script is removed on success or failure.
 
 ```sh
 switchboard trace linux-demo                           # default performance sweep
@@ -199,16 +199,14 @@ This applies to single sessions too and is independent of event loss, configured
 payload size, and total wire traffic. Median run totals and pooled event percentiles
 answer different questions; diagnostics expand in place.
 
-One process-level knob can be swept the same way:
+`--metrics off|basic|detailed` selects recording for both client and operator.
+The default during tracing is Detailed; prior levels are restored afterward,
+including when the client disconnects. Only one trace can hold the operator's
 measurement lease at a time. Basic records counters without timing distributions;
 Off has no engine/runtime interval metrics. Compact run metadata distinguishes
 recording level, capability availability, “no Detailed samples,” and “Detailed
 unavailable.” Unsupported recording configurations return an error, not a silent fallback.
 
-```sh
-switchboard trace sweep --knob threads=1,2,4 --mib 1,4,16 --repeat 3 \
-  --out /tmp/threads.html
-```
 Frame events use a bounded nonblocking queue and dedicated writer. Event loss is
 a separate measurement: dropped count and percentage of attempted events, tied
 to the affected run/repeat rather than hidden inside a sweep median. Queue
@@ -217,16 +215,10 @@ independently of event admission, but missing events invalidate pause,
 throughput-shape, and residual conclusions that require a complete timeline.
 Safe matched samples may remain; observed-event charts are labeled incomplete.
 Zero loss does not mean zero tracing overhead: clocks, queues, and writer CPU cost time.
+Failed sessions, byte validation or report generation publish no trace/report.
+The remote file source is unique per run and cleaned up; unreachable-device
+cleanup failures identify the path requiring removal.
 
-With `--knob`, the sweep starts a disposable local member for each value, joins
-the operator the CLI already uses, runs the same cells, and removes the member.
-Omit `<computer>`; the member is always local. The report groups the table by
-knob value and adds member CPU and runqueue per cell (measured over the whole
-client session, setup included). Supported knobs are `workers`, `threads`,
-`idle_poll_us`, `actor_budget`, `ingress_budget`, `channel_buffer`,
-`max_blocking_threads`, `event_interval`, and `global_queue_interval`. Values
-run in blocks, not interleaved across restarts, so compare repeat spread before
-treating a difference as real.
 Resource costs bracket the connection/session, not only the payload. Client and
 operator have different measurement intervals and independent clocks. Process CPU
 includes diagnostic OS threads; engine aggregates exclude diagnostic workers.
@@ -264,8 +256,9 @@ not a pure network RTT. It does not generate conclusions.
 For a code/transport baseline, run the same workload against a member on the
 same host and label it with `--label loopback`; compare the traces directly.
 `SWITCHBOARD_TRACE=/path` still enables a raw trace on normal `connect`/`exec`.
-Tracing stays client-side; it adds no wire-protocol frames. Report math is
-covered by `python3 -m unittest discover -s tools -p 'test_trace_report.py'`.
+Raw tracing does not acquire an operator measurement lease. Trace commands use
+the existing private local-control socket for snapshots, not a new remote protocol.
+Report math is covered by `python3 -m unittest discover -s tools -p 'test_trace_report.py'`.
 
 Both modes use the same authorization and name pins. Disconnect cancels the owned
 process tree, not either node; commands are never automatically replayed. Slow
@@ -325,6 +318,46 @@ Linux host interfaces; GPU uses NVIDIA `nvidia-smi` when present, and hosts
 without an NVIDIA GPU publish an empty GPU sample instead of a probe error.
 Other missing probes report diagnostics, not fabricated zeroes. Upgrade members
 to publish newer channels.
+
+### Live observability
+
+Fleet cards include runtime task pressure and Switchboard Wire Vitals/session
+summaries. Task rows are groups (the seven engine task kinds), not individual
+tasks. Group age and last activity are sampled observations. Engine metrics
+default to Basic counters; timing distributions require Detailed instrumentation.
+The dashboard does not enable Detailed or read perf-recorder/trace files.
+
+On the fleet homepage, expand the **Wire vitals** triangle to see measurements
+and connection/session links. Cards start collapsed; live updates preserve the
+open disclosure. The node detail page keeps its full metrics view.
+
+Wire Vitals separates transport RTT from daemon echo RTT. The gap is not an
+exact daemon CPU measurement. Rates use cumulative counter deltas on a single
+producer clock; connection replacement starts a fresh baseline. Missing,
+unsupported, or stale measurements are shown explicitly, never as measured zero.
+Session input/output counts are payload bytes, not an additive breakdown of QUIC
+wire bytes. Interactive response latency is unavailable without correlation.
+
+`/view/switchboard/topology` shows compact, name-first nodes and thin directed
+arrows. Reverse observations use separate straight/right-angle lanes; arrows
+identify the observing source and peer, not one-way latency. Labels show
+end-to-end RTT. Relays are actual nodes; advertised relay addresses alone are
+not evidence of active relay traffic.
+Detail trends are bounded live state, not a history or archive product.
+
+On the operator's loopback dashboard, click **Authorize samples**. This explicitly
+trusts access to the local browser/machine; it does not prove the OS user or use
+the private local-control socket. Other local processes/users with dashboard
+access can authorize too. The browser session expires after 15 minutes or operator
+restart. Member dashboards and non-loopback HTTP listeners cannot authorize.
+Requests require JSON, `X-Switchboard-Authorize: 1`, and an exact matching Origin
+and Host: the bound loopback address or `localhost`, at the listener's actual
+port. No cross-origin access is enabled. Sample actions also require session CSRF.
+
+An authorized wire sample performs bounded daemon echo/upload/download without
+creating a shell or trace report. Maximum: 5 seconds, 1 MiB total payload,
+one sample per peer and two globally, with cancellation and no pending queue.
+Results expire after 60 seconds. Anonymous observation remains read-only.
 
 Members serve network telemetry only to their pinned operator; the operator does
 not serve network pulls. Enrollment grants no telemetry access. Authenticated

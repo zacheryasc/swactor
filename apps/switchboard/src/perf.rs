@@ -129,12 +129,47 @@ impl Config {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn configuration_defaults_to_recording_and_preserves_explicit_options() {
+        let default: Config = serde_json::from_str("{}").unwrap();
+        assert!(default.recording);
+        assert!(default.output.is_none());
+        assert!(default.interval_ms.is_none());
+
+        let configured: Config = serde_json::from_str(
+            r#"{"recording":false,"output":"profiles/operator.jsonl","interval_ms":250,"workers":2,"threads":3}"#,
+        )
+        .unwrap();
+        assert!(!configured.recording);
+        assert_eq!(
+            configured.output.as_deref(),
+            Some(std::path::Path::new("profiles/operator.jsonl"))
+        );
+        assert_eq!(configured.interval_ms, Some(250));
+        assert_eq!(configured.workers, Some(2));
+        assert_eq!(configured.threads, Some(3));
+
+        let restored: Config =
+            serde_json::from_value(serde_json::to_value(&configured).unwrap()).unwrap();
+        assert!(!restored.recording);
+        assert_eq!(restored.output, configured.output);
+        assert_eq!(restored.interval_ms, configured.interval_ms);
+    }
+}
+
 /// Load the recorder configuration when explicitly requested.
 #[cfg(not(test))]
 pub(crate) fn load() -> Result<Option<(Config, PathBuf)>> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = CONFIG_ENV;
+        anyhow::ensure!(
+            std::env::var_os(CONFIG_ENV).is_none(),
+            "{CONFIG_ENV} profiling is unsupported on this platform"
+        );
         return Ok(None);
     }
     #[cfg(target_os = "linux")]
@@ -147,10 +182,12 @@ pub(crate) fn load() -> Result<Option<(Config, PathBuf)>> {
             std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         let config: Config =
             serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-        let output = config
-            .output
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("switchboard-perf.jsonl"));
+        let output = match config.output.clone() {
+            Some(output) => output,
+            None => crate::default_state()?
+                .join("performance")
+                .join("switchboard-perf.jsonl"),
+        };
         Ok(Some((config, output)))
     }
 }
@@ -176,10 +213,14 @@ impl Recorder {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (config, output, runtime, engine, metrics);
-            return Ok(Self {});
+            anyhow::bail!("performance recording is unsupported on this platform");
         }
         #[cfg(target_os = "linux")]
         {
+            if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create profiler directory {}", parent.display()))?;
+            }
             let file =
                 File::create(output).with_context(|| format!("create {}", output.display()))?;
             let stop = Arc::new(LinuxAtomicBool::new(false));
@@ -187,7 +228,7 @@ impl Recorder {
             let config = config.clone();
             let worker = engine
                 .blocking_work_sender()
-                .without_metrics()
+                .diagnostic()
                 .spawn_owned_thread("switchboard-perf", move || {
                     recorder_loop(config, file, runtime, engine, metrics, thread_stop);
                 })
@@ -264,44 +305,38 @@ fn recorder_loop(
         let host = cpu.sample(seq);
         let thread_samples = threads.sample();
 
-        let engine_json = serde_json::json!({
-            "tasks": engine_snapshot.tasks.iter().map(|task| serde_json::json!({
-                "kind": task.kind.label(),
-                "spawned": task.spawned,
-                "completed": task.completed,
-                "cancelled": task.cancelled,
-                "active": task.active,
-                "wait_ns": task.wait_ns,
-                "run_ns": task.run_ns,
-                "pending_ns": task.pending_ns,
-            })).collect::<Vec<_>>(),
-            "blocking": {
-                "submitted": engine_snapshot.blocking.submitted,
-                "started": engine_snapshot.blocking.started,
-                "completed": engine_snapshot.blocking.completed,
-                "panicked": engine_snapshot.blocking.panicked,
-                "discarded": engine_snapshot.blocking.discarded,
-                "active": engine_snapshot.blocking.active,
-                "queue_ns": engine_snapshot.blocking.queue_ns,
-                "run_ns": engine_snapshot.blocking.run_ns,
-            },
-            "timer": {
-                "armed": engine_snapshot.timer.armed,
-                "fired": engine_snapshot.timer.fired,
-                "cancelled": engine_snapshot.timer.cancelled,
-                "late_ns": engine_snapshot.timer.late_ns,
-                "max_late_ns": engine_snapshot.timer.max_late_ns,
-            },
-            "core": engine_snapshot.core.iter().map(|core| serde_json::json!({
-                "worker": core.worker,
-                "polls": core.polls,
-                "busy_polls": core.busy_polls,
-                "idle_polls": core.idle_polls,
-                "parks": core.parks,
-                "park_ns": core.park_ns,
-            })).collect::<Vec<_>>(),
-        });
+        let mut engine_json = crate::measurement::engine_json(&engine_snapshot);
+        engine_json
+            .as_object_mut()
+            .expect("engine metrics object")
+            .extend([
+                (
+                    "metrics_level".into(),
+                    serde_json::json!(crate::measurement::level_name(engine_snapshot.level)),
+                ),
+                (
+                    "timing_available".into(),
+                    serde_json::json!(engine_snapshot.timing_available),
+                ),
+                (
+                    "timing_epoch".into(),
+                    serde_json::json!(engine_snapshot.generation),
+                ),
+                (
+                    "snapshot_consistent".into(),
+                    serde_json::json!(engine_snapshot.generation == engine_snapshot.generation_end),
+                ),
+            ]);
+        let process = match crate::measurement::sample_process() {
+            Ok(sample) => sample,
+            Err(error) => {
+                eprintln!("Performance process sampling failed: {error:#}");
+                return;
+            }
+        };
         let backend_json = serde_json::json!({
+            "available": backend.available,
+            "instrumentation": backend.instrumentation,
             "kind": backend.kind,
             "alive_tasks": backend.alive_tasks,
             "global_queue_depth": backend.global_queue_depth,
@@ -319,6 +354,7 @@ fn recorder_loop(
             "engine": engine_json,
             "backend": backend_json,
             "runtime": runtime_snapshot,
+            "process": process,
             "host_cpu": host,
             "threads": thread_samples,
         });

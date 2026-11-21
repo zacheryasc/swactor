@@ -221,3 +221,43 @@ including disposable identities and binary copies. Keep useful passing/failing
 runs; remove only explicitly selected old diagnostic directories. Check names
 and mounts before removing obsolete stopped fixtures. **Never use a global Docker
 prune to clean up these fixtures.**
+
+## Live observability
+
+Focused contracts (no live operator or remote devices required):
+
+```sh
+cargo test -p swactor --test core_metrics
+cargo test -p swactor-engine --test metrics --test engine_contract --test engine_unit
+cargo test -p iroh-driver --test transport_observation --test iroh_driver
+cargo test -p iroh-driver --lib transport_observation
+cargo test -p switchboard --bin switchboard
+cargo test -p dashboard --lib runtime_pressure
+cargo test -p dashboard --lib record_assembly
+cargo test -p dashboard --lib control_plane
+node --test apps/switchboard/src/observability_page.test.cjs
+```
+
+The transport suite includes actual relay-only endpoints with IP transports
+disabled; an advertised relay is not accepted as evidence of an active path.
+Fold tests cover numeric session identities, producer generations, counter
+resets, stale/incomplete data, timing epochs, and bounded retention.
+
+Rendered qualification uses disposable operator/member identities and a private
+relay. Open the operator dashboard; check the member's operator-perspective
+path/echo pair, task-group detail, and target-filtered shell/exec roster while
+real sessions move bytes. Verify exact payload totals and terminal outcomes;
+expired sessions are not a history product. Inspect topology and keyboard path
+detail. Click **Enable samples** from the local dashboard, then complete
+echo/upload/download through the page; no terminal capability is required.
+
+Local Linux verification used perf recording disabled, a real exec with 11
+input and 30 output bytes, and a shell returning exit code 7. This is not
+native Windows or fleet-scale performance qualification.
+
+For UI refresh qualification, open a task-group panel, scroll its contents, and
+expand technical details while telemetry continues arriving. Verify the same
+panel element, scroll offset, focus, and disclosure state survive updates.
+Device names must lead cards and headings; identities remain available as
+secondary technical details. Repeat authorization through both the numeric
+loopback URL and `localhost`; reject foreign origins and non-loopback actions.

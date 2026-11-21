@@ -244,7 +244,12 @@ mod platform {
                     continue;
                 }
                 match self.0.read(&mut bytes) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "terminal input closed before explicit detach",
+                        ));
+                    }
                     Ok(count) => send_event(send, Event::Input(bytes[..count].to_vec()))?,
                     Err(error)
                         if matches!(

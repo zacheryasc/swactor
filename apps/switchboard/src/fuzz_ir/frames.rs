@@ -53,7 +53,32 @@ pub enum Value {
     ForgetName {
         name: String,
     },
+    Echo(u64),
+    EchoReply(u64),
+    Sample {
+        kind: u8,
+        bytes: u32,
+        duration_ms: u32,
+    },
+    SampleDone(u32),
+    SessionId(u64),
     Version(String),
+    MeasureBegin {
+        run_id: [u8; 16],
+        level: u8,
+    },
+    MeasureSnapshotChunk {
+        phase: u8,
+        index: u32,
+        final_chunk: bool,
+        bytes: Vec<u8>,
+    },
+    MeasureEnd {
+        run_id: [u8; 16],
+    },
+    MeasureReleased {
+        run_id: [u8; 16],
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,12 +244,33 @@ fn validate_value(value: &Value, allow_invalid: bool) -> Result<(), String> {
             }
             check_text(text, 256, "version")
         }
+        Value::Sample { .. } => {
+            if !allow_invalid && encode_model(value).is_err() {
+                return Err("invalid sample".into());
+            }
+            Ok(())
+        }
+        Value::Echo(_) | Value::EchoReply(_) | Value::SampleDone(_) | Value::SessionId(_) => Ok(()),
         Value::Stdin(bytes) | Value::Stdout(bytes) | Value::Stderr(bytes) => {
             if bytes.len() > MODEL_MAX_DATA + 1 {
                 Err("data payload exceeds modelled boundary".into())
             } else {
                 Ok(())
             }
+        }
+        Value::MeasureBegin { .. }
+        | Value::MeasureSnapshotChunk { .. }
+        | Value::MeasureEnd { .. }
+        | Value::MeasureReleased { .. } => {
+            if let Value::MeasureSnapshotChunk { bytes, .. } = value
+                && bytes.len() > MODEL_MAX_DATA + 1
+            {
+                return Err("measurement exceeds modelled boundary".into());
+            }
+            if !allow_invalid && encode_model(value).is_err() {
+                return Err("invalid measurement frame".into());
+            }
+            Ok(())
         }
         Value::Resize { .. } => Ok(()),
         Value::Describe | Value::Ready | Value::Exit(_) | Value::StdinClosed | Value::Ping => {
@@ -313,12 +359,40 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
             }
             (13u8, name.len())
         }
+        Value::Echo(_) => (16, 8),
+        Value::EchoReply(_) => (17, 8),
+        Value::Sample {
+            kind,
+            bytes,
+            duration_ms,
+        } => {
+            if *kind > 2 || *bytes > 1024 * 1024 || !(1..=5000).contains(duration_ms) {
+                return Err(());
+            }
+            (18, 9)
+        }
+        Value::SampleDone(_) => (19, 4),
+        Value::SessionId(_) => (22, 8),
         Value::Version(text) => {
             if text.is_empty() || text.len() > 256 {
                 return Err(());
             }
             (15u8, text.len())
         }
+        Value::MeasureBegin { level, .. } => {
+            if *level > 2 {
+                return Err(());
+            }
+            (23, 17)
+        }
+        Value::MeasureSnapshotChunk { phase, bytes, .. } => {
+            if *phase > 1 || bytes.is_empty() || bytes.len() > 8192 {
+                return Err(());
+            }
+            (24, bytes.len() + 6)
+        }
+        Value::MeasureEnd { .. } => (25, 16),
+        Value::MeasureReleased { .. } => (26, 16),
     };
     if len > MODEL_MAX_DATA {
         return Err(());
@@ -354,6 +428,19 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
             bytes.extend_from_slice(&rows.to_be_bytes());
             bytes.extend_from_slice(&cols.to_be_bytes());
         }
+        Value::Echo(token) | Value::EchoReply(token) | Value::SessionId(token) => {
+            bytes.extend_from_slice(&token.to_be_bytes())
+        }
+        Value::Sample {
+            kind,
+            bytes: size,
+            duration_ms,
+        } => {
+            bytes.push(*kind);
+            bytes.extend_from_slice(&size.to_be_bytes());
+            bytes.extend_from_slice(&duration_ms.to_be_bytes());
+        }
+        Value::SampleDone(size) => bytes.extend_from_slice(&size.to_be_bytes()),
         Value::Name(text) | Value::Error(text) | Value::Version(text) => {
             bytes.extend_from_slice(text.as_bytes())
         }
@@ -361,6 +448,24 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
             bytes.extend_from_slice(data)
         }
         Value::Exit(code) => bytes.extend_from_slice(&code.to_be_bytes()),
+        Value::MeasureBegin { run_id, level } => {
+            bytes.extend_from_slice(run_id);
+            bytes.push(*level);
+        }
+        Value::MeasureSnapshotChunk {
+            phase,
+            index,
+            final_chunk,
+            bytes: data,
+        } => {
+            bytes.push(*phase);
+            bytes.extend_from_slice(&index.to_be_bytes());
+            bytes.push(u8::from(*final_chunk));
+            bytes.extend_from_slice(data);
+        }
+        Value::MeasureEnd { run_id } | Value::MeasureReleased { run_id } => {
+            bytes.extend_from_slice(run_id)
+        }
         Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping => {}
     }
     Ok(bytes)
@@ -512,11 +617,85 @@ pub fn decode_model(bytes: &[u8]) -> Result<(Option<Value>, usize), ()> {
                 args,
             }
         }
+        16 | 17 | 22 => {
+            if declared != 8 {
+                return Err(());
+            }
+            let token = u64::from_be_bytes(take(8)?.try_into().map_err(|_| ())?);
+            match tag {
+                16 => Value::Echo(token),
+                17 => Value::EchoReply(token),
+                _ => Value::SessionId(token),
+            }
+        }
+        18 => {
+            if declared != 9 {
+                return Err(());
+            }
+            let data = take(9)?;
+            let kind = data[0];
+            let bytes = u32::from_be_bytes(data[1..5].try_into().map_err(|_| ())?);
+            let duration_ms = u32::from_be_bytes(data[5..9].try_into().map_err(|_| ())?);
+            if kind > 2 || bytes > 1024 * 1024 || !(1..=5000).contains(&duration_ms) {
+                return Err(());
+            }
+            Value::Sample {
+                kind,
+                bytes,
+                duration_ms,
+            }
+        }
+        19 => {
+            if declared != 4 {
+                return Err(());
+            }
+            Value::SampleDone(u32::from_be_bytes(take(4)?.try_into().map_err(|_| ())?))
+        }
+        20 | 21 => return Err(()),
         15 => {
             if !(1..=256).contains(&declared) {
                 return Err(());
             }
             Value::Version(text(declared)?)
+        }
+        23 => {
+            if declared != 17 {
+                return Err(());
+            }
+            let data = take(17)?;
+            if data[16] > 2 {
+                return Err(());
+            }
+            Value::MeasureBegin {
+                run_id: data[..16].try_into().map_err(|_| ())?,
+                level: data[16],
+            }
+        }
+        24 => {
+            if !(7..=8198).contains(&declared) {
+                return Err(());
+            }
+            let data = take(declared)?;
+            if data[0] > 1 || data[5] > 1 {
+                return Err(());
+            }
+            Value::MeasureSnapshotChunk {
+                phase: data[0],
+                index: u32::from_be_bytes(data[1..5].try_into().map_err(|_| ())?),
+                final_chunk: data[5] != 0,
+                bytes: data[6..].to_vec(),
+            }
+        }
+        25 | 26 => {
+            if declared != 16 {
+                return Err(());
+            }
+            let run_id = take(16)?.try_into().map_err(|_| ())?;
+            if tag == 25 {
+                Value::MeasureEnd { run_id }
+            } else {
+                Value::MeasureReleased { run_id }
+            }
         }
         _ => return Err(()),
     };
@@ -556,7 +735,7 @@ fn decode_all_model(bytes: &[u8], frames: &mut Vec<Value>) -> Result<bool, ()> {
     }
 }
 
-fn from_protocol(frame: Frame) -> Value {
+pub(super) fn from_protocol(frame: Frame) -> Value {
     match frame {
         Frame::Exec {
             target,
@@ -588,7 +767,34 @@ fn from_protocol(frame: Frame) -> Value {
         Frame::StdinClosed => Value::StdinClosed,
         Frame::Ping => Value::Ping,
         Frame::ForgetName { name } => Value::ForgetName { name },
+        Frame::Echo(token) => Value::Echo(token),
+        Frame::EchoReply(token) => Value::EchoReply(token),
+        Frame::Sample {
+            kind,
+            bytes,
+            duration_ms,
+        } => Value::Sample {
+            kind,
+            bytes,
+            duration_ms,
+        },
+        Frame::SampleDone(bytes) => Value::SampleDone(bytes),
+        Frame::SessionId(id) => Value::SessionId(id),
         Frame::Version(version) => Value::Version(version),
+        Frame::MeasureBegin { run_id, level } => Value::MeasureBegin { run_id, level },
+        Frame::MeasureSnapshotChunk {
+            phase,
+            index,
+            final_chunk,
+            bytes,
+        } => Value::MeasureSnapshotChunk {
+            phase,
+            index,
+            final_chunk,
+            bytes,
+        },
+        Frame::MeasureEnd { run_id } => Value::MeasureEnd { run_id },
+        Frame::MeasureReleased { run_id } => Value::MeasureReleased { run_id },
     }
 }
 
@@ -755,7 +961,37 @@ fn to_protocol(value: &Value) -> Frame {
         Value::StdinClosed => Frame::StdinClosed,
         Value::Ping => Frame::Ping,
         Value::ForgetName { name } => Frame::ForgetName { name: name.clone() },
+        Value::Echo(token) => Frame::Echo(*token),
+        Value::EchoReply(token) => Frame::EchoReply(*token),
+        Value::Sample {
+            kind,
+            bytes,
+            duration_ms,
+        } => Frame::Sample {
+            kind: *kind,
+            bytes: *bytes,
+            duration_ms: *duration_ms,
+        },
+        Value::SampleDone(bytes) => Frame::SampleDone(*bytes),
+        Value::SessionId(id) => Frame::SessionId(*id),
         Value::Version(version) => Frame::Version(version.clone()),
+        Value::MeasureBegin { run_id, level } => Frame::MeasureBegin {
+            run_id: *run_id,
+            level: *level,
+        },
+        Value::MeasureSnapshotChunk {
+            phase,
+            index,
+            final_chunk,
+            bytes,
+        } => Frame::MeasureSnapshotChunk {
+            phase: *phase,
+            index: *index,
+            final_chunk: *final_chunk,
+            bytes: bytes.clone(),
+        },
+        Value::MeasureEnd { run_id } => Frame::MeasureEnd { run_id: *run_id },
+        Value::MeasureReleased { run_id } => Frame::MeasureReleased { run_id: *run_id },
     }
 }
 
@@ -1113,11 +1349,53 @@ fn reduce_value(value: &Value) -> Vec<Value> {
                 reduced.push(Value::Stderr(data));
             }
         }
+        Value::Echo(token) if *token != 0 => reduced.push(Value::Echo(0)),
+        Value::EchoReply(token) if *token != 0 => reduced.push(Value::EchoReply(0)),
+        Value::SessionId(token) if *token != 0 => reduced.push(Value::SessionId(0)),
+        Value::SampleDone(bytes) if *bytes != 0 => reduced.push(Value::SampleDone(0)),
+        Value::Sample {
+            kind,
+            bytes,
+            duration_ms,
+        } if *bytes != 0 || *duration_ms != 1 => reduced.push(Value::Sample {
+            kind: *kind,
+            bytes: 0,
+            duration_ms: 1,
+        }),
+        Value::Echo(_)
+        | Value::EchoReply(_)
+        | Value::SessionId(_)
+        | Value::SampleDone(_)
+        | Value::Sample { .. } => {}
         Value::Exit(code) => {
             if *code != 0 {
                 reduced.push(Value::Exit(0));
             }
         }
+        Value::MeasureSnapshotChunk {
+            phase,
+            index,
+            final_chunk,
+            bytes,
+        } => {
+            for bytes in shrink_data(bytes) {
+                reduced.push(Value::MeasureSnapshotChunk {
+                    phase: *phase,
+                    index: *index,
+                    final_chunk: *final_chunk,
+                    bytes,
+                });
+            }
+        }
+        Value::MeasureBegin { run_id, level } => {
+            if *level != 0 {
+                reduced.push(Value::MeasureBegin {
+                    run_id: *run_id,
+                    level: 0,
+                });
+            }
+        }
+        Value::MeasureEnd { .. } | Value::MeasureReleased { .. } => {}
         Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping => {}
     }
     reduced
@@ -1136,6 +1414,11 @@ pub fn seeds() -> Vec<Case> {
         vec![12, 0, 0, 0, 4, 0, 24, 0, 0],
         vec![0, 0, 0, 0, 1, 0xff],
         vec![5, 0, 0, 0, 8, 1, 2],
+        vec![23, 0, 0, 0, 16],
+        vec![24, 0, 0, 0, 6],
+        vec![24, 0, 0, 0, 7, 0, 0, 0, 0, 0, 2, 0],
+        vec![25, 0, 0, 0, 15],
+        vec![26, 0, 0, 0, 17],
         vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
         vec![5, 0, 0, 0x40, 1],
         vec![0],
@@ -1421,7 +1704,7 @@ fn random_value(random: &mut Random) -> Value {
             .map(|_| (b'a' + random.below(26) as u8) as char)
             .collect::<String>()
     };
-    match random.below(17) {
+    match random.below(26) {
         0 => Value::Open {
             target: text(random, 12),
         },
@@ -1457,7 +1740,32 @@ fn random_value(random: &mut Random) -> Value {
         11 => Value::StdinClosed,
         12 => Value::Ping,
         13 | 14 => exec_value(random.below(12)),
+        17 => Value::Echo(random.next()),
+        18 => Value::EchoReply(random.next()),
+        19 => Value::Sample {
+            kind: random.below(3) as u8,
+            bytes: random.below(1024 * 1024 + 1) as u32,
+            duration_ms: 1 + random.below(5000) as u32,
+        },
+        20 => Value::SampleDone(random.below(1024 * 1024 + 1) as u32),
+        21 => Value::SessionId(random.next()),
         15 => Value::Version(text(random, 16)),
+        22 => Value::MeasureBegin {
+            run_id: [random.below(256) as u8; 16],
+            level: random.below(3) as u8,
+        },
+        23 => Value::MeasureSnapshotChunk {
+            phase: random.below(2) as u8,
+            index: random.next() as u32,
+            final_chunk: random.below(2) != 0,
+            bytes: vec![random.below(256) as u8; 1 + random.below(24)],
+        },
+        24 => Value::MeasureEnd {
+            run_id: [random.below(256) as u8; 16],
+        },
+        25 => Value::MeasureReleased {
+            run_id: [random.below(256) as u8; 16],
+        },
         _ => {
             let len = 1 + random.below(12);
             Value::ForgetName {

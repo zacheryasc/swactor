@@ -1,0 +1,13 @@
+[package]
+name = "switchboard"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+neighbor = []
+second-park = []
+closure = []
+timed = []
+
+[workspace]

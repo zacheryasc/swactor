@@ -400,7 +400,7 @@ fn test_service(
 ) -> Result<Arc<Service>, Failure> {
     let driver = Arc::new(
         IrohDriver::with_engine(
-            tasks,
+            tasks.clone(),
             engine.handle(),
             IrohDriverConfig {
                 secret_key: None,
@@ -413,11 +413,21 @@ fn test_service(
         )
         .map_err(|error| Failure::new("switchboard.startup", error.to_string()))?,
     );
+    let operator =
+        iroh::PublicKey::from_bytes(&driver.node_id().0).expect("fixture driver identity");
+    let observability = crate::observability::Observability::new(
+        driver.clone(),
+        engine.handle(),
+        tasks,
+        operator,
+        true,
+    );
     Ok(Arc::new(Service {
         clock: engine.handle(),
         driver,
         name: "switchboard-fuzz-ir".to_owned(),
         shell: "/bin/sh".to_owned(),
+        observability,
     }))
 }
 
@@ -515,7 +525,7 @@ async fn observe_output(service: Option<&Service>, parts: &[Vec<u8>]) -> Result<
     let pump = async move {
         let mut local_writer = local_writer;
         let result = service
-            .forward_output(&mut remote_reader, &mut local_writer)
+            .forward_output(&mut remote_reader, &mut local_writer, None)
             .await;
         drop(local_writer);
         result
@@ -584,7 +594,7 @@ async fn observe_duplicate_ready(
     let (startup, peer) = tokio::join!(handshake, peer);
     peer.map_err(|detail| Failure::new("switchboard.startup", detail))?;
     let duplicate_rejected = service
-        .forward_output(&mut remote_reader, &mut local_writer)
+        .forward_output(&mut remote_reader, &mut local_writer, None)
         .await
         .is_err();
     Ok(StepObs::DuplicateReady {
@@ -611,7 +621,7 @@ async fn observe_client_eof(script: &[u8]) -> Result<StepObs, Failure> {
         }
         (stdin, closed)
     };
-    let send = forward_input(&mut input, &mut writer, true);
+    let send = forward_input(&mut input, &mut writer, true, None);
     let (completed, (stdin, closed)) = tokio::select! {
         result = send => (true, { let _ = result; (Vec::new(), false) }),
         output = receive => (false, output),
@@ -637,11 +647,11 @@ async fn observe_client_output(frames: &[Value], chunk: usize) -> Result<StepObs
     let mut ready = false;
     let mut error = false;
     let mut status = None;
-    if await_ready(&mut reader).await.is_err() {
+    if await_ready(&mut reader, None).await.is_err() {
         error = true;
     } else {
         ready = true;
-        match forward_output(&mut reader, &mut stdout, &mut stderr).await {
+        match forward_output(&mut reader, &mut stdout, &mut stderr, None).await {
             Ok(code) => status = Some(code),
             Err(_) => error = true,
         }
@@ -1039,7 +1049,7 @@ async fn observe_exec(
             .write_all(&opening)
             .await
             .map_err(|error| Failure::new("switchboard.exec", error.to_string()))?;
-        let ready = await_ready(&mut response_reader).await.is_ok();
+        let ready = await_ready(&mut response_reader, None).await.is_ok();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exit = None;
@@ -1047,10 +1057,10 @@ async fn observe_exec(
         if ready {
             let mut input = input;
             tokio::select! {
-                result = forward_input(&mut input, &mut request_writer, false) => {
+                result = forward_input(&mut input, &mut request_writer, false, None) => {
                     return Err(Failure::new("switchboard.exec-eof", format!("stdin pump preempted remote exit: {result:?}")));
                 }
-                result = forward_output(&mut response_reader, &mut stdout, &mut stderr) => {
+                result = forward_output(&mut response_reader, &mut stdout, &mut stderr, None) => {
                     match result {
                         Ok(code) => exit = Some(code),
                         Err(_) => output_failed = true,
@@ -1113,7 +1123,7 @@ async fn observe_exec_cancel(service: Option<&Service>) -> Result<StepObs, Failu
             .write_all(&opening)
             .await
             .map_err(|error| Failure::new("switchboard.exec-cancel", error.to_string()))?;
-        let ready = await_ready(&mut response_reader).await.is_ok();
+        let ready = await_ready(&mut response_reader, None).await.is_ok();
         let mut identities = Vec::new();
         if ready {
             let mut bytes = Vec::new();
@@ -1260,39 +1270,7 @@ fn decode_output(bytes: &[u8]) -> Result<Vec<Value>, Failure> {
 }
 
 fn frame_value(frame: Frame) -> Value {
-    match frame {
-        Frame::Open { target } => Value::Open { target },
-        Frame::OpenTerminal { target, size } => Value::OpenTerminal {
-            target,
-            rows: size.rows,
-            cols: size.cols,
-        },
-        Frame::Exec {
-            target,
-            program,
-            args,
-        } => Value::Exec {
-            target,
-            program,
-            args,
-        },
-        Frame::Resize(size) => Value::Resize {
-            rows: size.rows,
-            cols: size.cols,
-        },
-        Frame::Describe => Value::Describe,
-        Frame::Name(name) => Value::Name(name),
-        Frame::Ready => Value::Ready,
-        Frame::Stdin(bytes) => Value::Stdin(bytes),
-        Frame::Stdout(bytes) => Value::Stdout(bytes),
-        Frame::Stderr(bytes) => Value::Stderr(bytes),
-        Frame::Exit(code) => Value::Exit(code),
-        Frame::Error(text) => Value::Error(text),
-        Frame::StdinClosed => Value::StdinClosed,
-        Frame::Ping => Value::Ping,
-        Frame::ForgetName { name } => Value::ForgetName { name },
-        Frame::Version(version) => Value::Version(version),
-    }
+    super::frames::from_protocol(frame)
 }
 
 fn reduce_step(step: &Step) -> Vec<Step> {
