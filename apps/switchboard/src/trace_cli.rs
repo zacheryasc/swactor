@@ -53,7 +53,9 @@ workload options:
 workload uses POSIX sh, yes, head, wc, sleep, and cat on the remote host.";
 
 const WORKLOAD_MIB: u64 = 16;
-const WORKLOAD_PATH: &str = "/tmp/switchboard-trace-workload.txt";
+// Android has no `/tmp`; Termux and most POSIX environments provide `TMPDIR`.
+// Keep this shell-expanded, and always run the reader through `sh`.
+const WORKLOAD_PATH: &str = "\"${TMPDIR:-/tmp}/switchboard-trace-workload.txt\"";
 const PROBE_PRE_SLEEP_MS: u64 = 3000;
 const PROBE_POST_SLEEP_MS: u64 = 5000;
 #[cfg(not(test))]
@@ -602,17 +604,13 @@ fn plan_workload(options: &WorkloadOptions) -> Result<WorkloadPlan> {
                         ),
                     ],
                 )),
-                if post_sleep_ms == 0 {
-                    ("cat".to_owned(), vec![WORKLOAD_PATH.to_owned()])
-                } else {
-                    (
-                        "sh".to_owned(),
-                        vec![
-                            "-c".to_owned(),
-                            format!("{pre_sleep}cat {WORKLOAD_PATH}{sleep}"),
-                        ],
-                    )
-                },
+                (
+                    "sh".to_owned(),
+                    vec![
+                        "-c".to_owned(),
+                        format!("{pre_sleep}cat {WORKLOAD_PATH}{sleep}"),
+                    ],
+                ),
             ),
             Source::Zero => (
                 None,
@@ -1490,8 +1488,9 @@ mod tests {
         let (program, args) = plan.setup.unwrap();
         assert_eq!(program, "sh");
         assert!(args[1].contains("head -c 2097152"));
-        assert_eq!(plan.run.0, "cat");
-        assert_eq!(plan.run.1, vec!["/tmp/switchboard-trace-workload.txt"]);
+        assert!(args[1].contains("${TMPDIR:-/tmp}/switchboard-trace-workload.txt"));
+        assert_eq!(plan.run.0, "sh");
+        assert!(plan.run.1[1].contains("cat \"${TMPDIR:-/tmp}/switchboard-trace-workload.txt\""));
     }
 
     #[test]
