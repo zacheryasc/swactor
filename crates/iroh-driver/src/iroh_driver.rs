@@ -893,6 +893,19 @@ impl IrohDriver {
                 _ => Endpoint::builder(iroh::endpoint::presets::Minimal),
             }
             .hooks(liveness);
+            // Android exposes system DNS only through JNI, which a Termux or
+            // standalone executable does not have. iroh's default resolver
+            // catches the missing-context panic and falls back, but the panic
+            // hook still prints a fatal-looking message. Skip the system
+            // lookup and use the resolver's public fallback servers directly.
+            #[cfg(target_os = "android")]
+            {
+                builder = builder.dns_resolver(
+                    iroh::dns::DnsResolver::builder()
+                        .with_fallback_mode(iroh::dns::FallbackMode::Eager)
+                        .build(),
+                );
+            }
             if let Some(port) = config.bind_port {
                 builder = match builder.bind_addr((Ipv4Addr::UNSPECIFIED, port)) {
                     Ok(builder) => builder,

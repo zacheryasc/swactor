@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::ffi::CString;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,9 +37,24 @@ pub struct FilesystemSample {
     pub used_percent: Option<f64>,
 }
 
+/// Filesystem whose capacity represents this host.
+///
+/// Android's `/` is the read-only system image; `/data` is the writable
+/// partition that actually fills up.
+pub(crate) fn system_mount() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "/data"
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "/"
+    }
+}
+
 pub fn sample(seq: u64) -> HostStorageSample {
     let started = Instant::now();
-    match read_filesystem("/") {
+    match read_filesystem(system_mount()) {
         Ok(filesystem) => HostStorageSample {
             schema: SCHEMA.to_owned(),
             seq,
@@ -61,7 +76,7 @@ pub fn sample(seq: u64) -> HostStorageSample {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn read_filesystem(mount: &str) -> Result<FilesystemSample, String> {
     let path = CString::new(mount).map_err(|error| format!("filesystem path: {error}"))?;
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -90,7 +105,7 @@ fn read_filesystem(mount: &str) -> Result<FilesystemSample, String> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn read_filesystem(mount: &str) -> Result<FilesystemSample, String> {
     Err(format!("filesystem sampling unsupported for {mount}"))
 }
@@ -117,7 +132,7 @@ mod tests {
         let sample = sample(9);
         assert_eq!(sample.seq, 9);
         let root = sample.filesystems.first().expect("root filesystem");
-        assert_eq!(root.mount, "/");
+        assert_eq!(root.mount, super::system_mount());
         assert!(root.total_bytes > 0);
         assert!(root.used_bytes <= root.total_bytes);
         assert!(sample.error.is_none());
