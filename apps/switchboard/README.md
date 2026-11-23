@@ -293,7 +293,56 @@ normal scheduling; keepalive replies preserve quiet commands, so this is not an
 output-idle timeout. Linux arbitrary-descendant containment after daemon death
 requires installation-level cgroups; Windows uses kill-on-close Jobs. Neither is
 a sandbox. Uploads may overwrite destinations and leave partial files on failure;
-there is no resume, metadata preservation, directory protocol, or port forwarding.
+there is no resume, metadata preservation, directory protocol, or shell port forwarding.
+
+## Matrix-only guest access
+
+`switchboard-matrix` is a separate binary using the same Iroh NAT traversal
+and relay transport. It does not load Switchboard state, enroll in the fleet,
+or speak operator, shell, exec, or orchestration protocols. Its server
+forwards one byte stream to a locally configured private IPv4 address on
+TCP 443; the guest cannot supply a destination.
+
+```sh
+cargo build --release -p switchboard --bin switchboard-matrix --locked
+```
+
+On each guest device, run `switchboard-matrix identity guest.key` in a
+private directory. Send only the printed public ID to the administrator,
+never `guest.key`. On the Matrix host, create a separate private state directory,
+put one guest public ID per line in `guests`, and run:
+
+```sh
+switchboard-matrix serve server.key guests 192.168.8.216
+```
+
+Share the printed server ID and relay URL with guests over a trusted channel.
+To pin the relay across server restarts, pass the printed URL as the last
+argument to `serve`. Supervise the server under an unprivileged account.
+Edit `guests` atomically (write a new file, then rename over it); removing a
+key closes its active streams at the next reload, normally within two seconds.
+Unreadable or invalid allowlists deny all guests. Blank lines and `#` comment
+lines are allowed.
+
+On each guest device:
+
+```sh
+switchboard-matrix connect guest.key SERVER_ID RELAY_URL 192.168.8.216
+```
+
+The connector listens only on `127.0.0.1:8443` and only accepts HTTPS
+`CONNECT` for the specified Matrix authority. In a dedicated Firefox profile,
+set **Settings → Network Settings → Manual proxy configuration → HTTPS Proxy**
+to `127.0.0.1`, port `8443`; leave the HTTP proxy unset and make sure the
+Matrix host is not in **No proxy for**. Then open the original Matrix HTTPS
+URL. To use other HTTPS sites in the same profile, use a PAC file that selects
+this proxy only for the Matrix authority. Native clients must support an HTTPS
+CONNECT proxy to use the connector.
+
+The tunnel preserves the original TLS connection. If the Matrix site uses a
+private CA, install that CA on the guest or in its browser profile. Tunnel
+access does not sign users into Matrix: give each guest a separate Matrix
+registration token and room invite.
 
 ## Persistent Linux services
 

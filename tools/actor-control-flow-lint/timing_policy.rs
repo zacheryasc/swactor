@@ -303,6 +303,13 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         1,
         "watchdog of each pinned external output read for local IPC liveness",
     ),
+    timing(
+        "switchboard",
+        "io_deadline",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "Matrix connector external TCP and QUIC handshake/finish deadlines",
+    ),
     // Switchboard's application-owned measurements perform bounded I/O against
     // an authenticated remote daemon. These are cancellation/resource leases,
     // not scheduling policy: passive admission comes from Lifecycle's typed tick.
