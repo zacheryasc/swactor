@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
+default-run = "switchboard"
 
 [dependencies]
 anyhow = "1"
@@ -22,7 +23,7 @@ swactor-engine = { path = "../../crates/engine" }
 swactor-process = { path = "../../crates/process" }
 telemetry = { path = "../../crates/telemetry" }
 swactor-transport = { path = "../../crates/transport" }
-tokio = { workspace = true, features = ["io-std"] }
+tokio = { workspace = true, features = ["fs", "io-std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
