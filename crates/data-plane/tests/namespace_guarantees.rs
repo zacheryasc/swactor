@@ -794,7 +794,6 @@ fn replacing_waiting_stream_displaces_old_open() {
 
 #[test]
 fn active_stream_replacement_retires_a_terminated_endpoint_without_skipping_a_live_one() {
-    use data_plane::namespace::StreamIncarnation;
     use data_plane::protocol::HostStreamIn;
 
     let state = TempState::new("stream-displacement-terminated-endpoint");
@@ -803,15 +802,8 @@ fn active_stream_replacement_retires_a_terminated_endpoint_without_skipping_a_li
         ..RuntimeConfig::default()
     });
     let runtime = parts.runtime().clone();
-    let engine = Engine::new(
-        parts,
-        TokioBackend::new(TokioConfig {
-            worker_threads: 1,
-            ..TokioConfig::default()
-        })
-        .expect("tokio backend"),
-    )
-    .expect("directory engine");
+    let backend = SteppingBackend::new();
+    let engine = Engine::new(parts, backend.clone()).expect("directory engine");
     let routes = Arc::new(Routes::default());
     let actor = DataDirectoryActor::recover(
         state.store(),
@@ -836,94 +828,84 @@ fn active_stream_replacement_retires_a_terminated_endpoint_without_skipping_a_li
         .lock()
         .replace(HashSet::from([*live_sink.addr()]));
 
-    future::block_on(async {
-        let mut old_source_open = Box::pin(client.open_stream(
+    let mut old_source_open = Box::pin(client.open_stream(
+        logical.clone(),
+        StreamRole::Source,
+        terminated_source,
+        OperationId::from_u128(40),
+    ));
+    assert!(future::block_on(future::poll_once(old_source_open.as_mut())).is_none());
+    settle(&backend);
+    let old_match = directory_result(
+        &backend,
+        client.open_stream(
             logical.clone(),
-            StreamRole::Source,
-            terminated_source,
-            OperationId::from_u128(40),
-        ));
-        assert!(future::poll_once(old_source_open.as_mut()).await.is_none());
-        let old_match = client
-            .open_stream(
-                logical.clone(),
-                StreamRole::Sink,
-                *live_sink.addr(),
-                OperationId::from_u128(41),
-            )
-            .await
-            .expect("match old stream");
-        assert_eq!(
-            old_source_open.await.expect("old source matched"),
-            old_match
-        );
-
-        let replacement_source = source(42);
-        let replacement_sink = source(43);
-        let mut replacement_source_open = Box::pin(client.replace_with_stream(
-            logical.clone(),
-            StreamRole::Source,
-            replacement_source,
-            OperationId::from_u128(42),
-        ));
-        assert!(
-            future::poll_once(replacement_source_open.as_mut())
-                .await
-                .is_none()
-        );
-        let HostStreamIn::Displaced {
-            incarnation,
-            reply_to: Some(reply_to),
-        } = live_sink.recv().await
-        else {
-            panic!("live old endpoint did not receive displacement");
-        };
-        assert_eq!(incarnation, old_match.incarnation);
-
-        let mut replacement_sink_open = Box::pin(client.open_stream(
-            logical,
             StreamRole::Sink,
-            replacement_sink,
-            OperationId::from_u128(43),
-        ));
-        assert!(
-            future::poll_once(replacement_sink_open.as_mut())
-                .await
-                .is_none(),
-            "replacement bypassed a live endpoint that had not acknowledged displacement"
-        );
+            *live_sink.addr(),
+            OperationId::from_u128(41),
+        ),
+    )
+    .expect("match old stream");
+    assert_eq!(
+        directory_result(&backend, old_source_open).expect("old source matched"),
+        old_match
+    );
 
-        runtime
-            .send_to(
-                reply_to,
-                DataDirectoryIn::StreamDisplaced {
-                    endpoint: *live_sink.addr(),
-                    incarnation: StreamIncarnation {
-                        authority_epoch: incarnation.authority_epoch,
-                        revision: incarnation.revision,
-                    },
-                },
-            )
-            .expect("acknowledge live endpoint displacement");
+    let replacement_source = source(42);
+    let replacement_sink = source(43);
+    let mut replacement_source_open = Box::pin(client.replace_with_stream(
+        logical.clone(),
+        StreamRole::Source,
+        replacement_source,
+        OperationId::from_u128(42),
+    ));
+    assert!(future::block_on(future::poll_once(replacement_source_open.as_mut())).is_none());
+    settle(&backend);
+    let Some(HostStreamIn::Displaced {
+        incarnation,
+        reply_to: Some(reply_to),
+    }) = live_sink.try_recv()
+    else {
+        panic!("live old endpoint did not receive displacement");
+    };
+    assert_eq!(incarnation, old_match.incarnation);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let replacement_source_match = loop {
-            if let Some(result) = future::poll_once(replacement_source_open.as_mut()).await {
-                break result.expect("replacement source matched");
-            }
-            assert!(
-                Instant::now() < deadline,
-                "terminated old endpoint stranded the replacement fence"
-            );
-            std::thread::yield_now();
-        };
-        let replacement_sink_match = replacement_sink_open
-            .await
-            .expect("replacement sink matched");
-        assert_eq!(replacement_source_match, replacement_sink_match);
-        assert_eq!(replacement_source_match.source, replacement_source);
-        assert_eq!(replacement_source_match.sink, replacement_sink);
-    });
+    let mut replacement_sink_open = Box::pin(client.open_stream(
+        logical,
+        StreamRole::Sink,
+        replacement_sink,
+        OperationId::from_u128(43),
+    ));
+    assert!(future::block_on(future::poll_once(replacement_sink_open.as_mut())).is_none());
+    // Drive both requests through the directory before checking the fence.
+    settle(&backend);
+    assert!(
+        future::block_on(future::poll_once(replacement_source_open.as_mut())).is_none(),
+        "replacement source bypassed the live endpoint's acknowledgement"
+    );
+    assert!(
+        future::block_on(future::poll_once(replacement_sink_open.as_mut())).is_none(),
+        "replacement sink bypassed the live endpoint's acknowledgement"
+    );
+
+    runtime
+        .send_to(
+            reply_to,
+            DataDirectoryIn::StreamDisplaced {
+                endpoint: *live_sink.addr(),
+                incarnation,
+            },
+        )
+        .expect("acknowledge live endpoint displacement");
+
+    let replacement_source_match =
+        directory_result(&backend, replacement_source_open).expect("replacement source matched");
+    let replacement_sink_match =
+        directory_result(&backend, replacement_sink_open).expect("replacement sink matched");
+    assert_eq!(replacement_source_match, replacement_sink_match);
+    assert_ne!(replacement_source_match.incarnation, old_match.incarnation);
+    assert_eq!(replacement_source_match.source, replacement_source);
+    assert_eq!(replacement_source_match.sink, replacement_sink);
 
     drop(engine);
 }

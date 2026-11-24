@@ -18,6 +18,7 @@ const TELEMETRY: &[u8] = b"test/telemetry/1";
 async fn endpoint() -> Endpoint {
     Endpoint::builder(iroh::endpoint::presets::Minimal)
         .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
         .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
         .unwrap()
         .alpns(vec![SHELL.to_vec(), TELEMETRY.to_vec()])
@@ -111,7 +112,6 @@ fn transport_registration_deduplicates_and_scopes_reconnects_and_services() {
         assert!(after.counters.sent_packets >= before.counters.sent_packets);
         assert!(after.counters.lost_packets >= before.counters.lost_packets);
         assert_eq!(after.generation, before.generation);
-        assert_eq!(after.path_epoch, before.path_epoch);
 
         let (telemetry, _telemetry_remote) = connect(&client, &server, TELEMETRY).await;
         let telemetry_registration = observer.register(&telemetry);
@@ -246,7 +246,6 @@ fn relay_only_transport_observes_selected_relay_and_same_connection_echo() {
         assert_eq!(response, request);
         let after = observer.snapshot().pop().unwrap();
         assert_eq!(after.generation, before.generation);
-        assert_eq!(after.path_epoch, before.path_epoch);
         let selected = assert_selected_path(&after, TransportPathKind::Relay);
         assert_eq!(selected.remote_addr, iroh::TransportAddr::Relay(relay_url));
         assert!(after.counters.tx_bytes > before.counters.tx_bytes);

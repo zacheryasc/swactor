@@ -302,8 +302,12 @@ mod tests {
             epoch.observe(Some((PathId::ZERO, &changed_remote, &local))),
             3
         );
-        assert_eq!(epoch.observe(None), 4);
-        assert_eq!(epoch.observe(selected), 5);
+        let changed_local = LocalTransportAddr::Ip(Some("127.0.0.2".parse().unwrap()));
+        let migrated = Some((PathId::ZERO, &changed_remote, &changed_local));
+        assert_eq!(epoch.observe(migrated), 4);
+        assert_eq!(epoch.observe(migrated), 4);
+        assert_eq!(epoch.observe(None), 5);
+        assert_eq!(epoch.observe(selected), 6);
     }
 
     #[test]
