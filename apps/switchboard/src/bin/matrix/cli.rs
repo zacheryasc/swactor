@@ -23,13 +23,6 @@ serve forwards to a private or loopback Matrix IPv4 address on port 443.
 connect opens a local HTTP CONNECT proxy for the given Matrix host (default local port 8443).
 Use independent keys for switchboard-matrix and Switchboard; do not share their key files.";
 
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "service arguments are consumed by the binary entrypoint"
-    )
-)]
 pub(super) enum Command {
     Identity {
         key: PathBuf,
@@ -256,10 +249,20 @@ mod tests {
     #[test]
     fn serve_accepts_only_private_and_loopback_addresses() {
         for ip in ["10.0.0.1", "172.31.255.254", "192.168.0.1", "127.0.0.1"] {
-            assert!(matches!(
-                parse_serve(ip).unwrap(),
-                Some(Command::Serve { .. })
-            ));
+            match parse_serve(ip).unwrap() {
+                Some(Command::Serve {
+                    key,
+                    allow,
+                    matrix_ip,
+                    relay,
+                }) => {
+                    assert_eq!(key, Path::new("key"));
+                    assert_eq!(allow, Path::new("allow"));
+                    assert_eq!(matrix_ip, ip.parse::<Ipv4Addr>().unwrap());
+                    assert_eq!(relay, None);
+                }
+                _ => panic!("expected a serve command for {ip}"),
+            }
         }
         for ip in [
             "0.0.0.0",
@@ -291,10 +294,30 @@ mod tests {
             "https://relay.test",
             "MATRIX.TEST",
         ];
-        assert!(matches!(
-            parse_args(args.into_iter().map(OsString::from)).unwrap(),
-            Some(Command::Connect { authority, port: 8443, .. }) if authority == "matrix.test:443"
-        ));
+        match parse_args(args.into_iter().map(OsString::from)).unwrap() {
+            Some(Command::Connect {
+                key,
+                server: parsed_server,
+                relay,
+                authority,
+                port,
+            }) => {
+                assert_eq!(key, Path::new("key"));
+                assert_eq!(parsed_server, server.parse::<PublicKey>().unwrap());
+                assert_eq!(relay, "https://relay.test".parse::<RelayUrl>().unwrap());
+                assert_eq!(authority, "matrix.test:443");
+                assert_eq!(port, 8443);
+            }
+            _ => panic!("expected a connect command"),
+        }
+    }
+
+    #[test]
+    fn identity_takes_the_key_path() {
+        match parse_args(["identity", "key"].into_iter().map(OsString::from)).unwrap() {
+            Some(Command::Identity { key }) => assert_eq!(key, Path::new("key")),
+            _ => panic!("expected an identity command"),
+        }
     }
 
     #[test]
