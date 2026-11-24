@@ -169,4 +169,3 @@ async fn respond(socket: &mut BufStream<TcpStream>, response: &[u8]) -> io::Resu
     socket.write_all(response).await?;
     socket.flush().await
 }
-

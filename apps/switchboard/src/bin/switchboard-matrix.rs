@@ -143,8 +143,12 @@ async fn run(
             authority,
             port,
         } => {
-            let endpoint =
-                bind(cli::load_key(&key)?, RelayMode::custom([relay.clone()]), false).await?;
+            let endpoint = bind(
+                cli::load_key(&key)?,
+                RelayMode::custom([relay.clone()]),
+                false,
+            )
+            .await?;
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
             println!(
                 "Matrix HTTPS proxy {} for {authority}",
@@ -217,15 +221,21 @@ async fn read_guests(path: &Path) -> Result<Guests> {
         );
         let file = tokio::fs::File::open(path).await?;
         let mut text = String::new();
-        file.take((MAX_ALLOWLIST + 1) as u64).read_to_string(&mut text).await?;
-        ensure!(text.len() <= MAX_ALLOWLIST, "allowlist exceeds {MAX_ALLOWLIST} bytes");
+        file.take((MAX_ALLOWLIST + 1) as u64)
+            .read_to_string(&mut text)
+            .await?;
+        ensure!(
+            text.len() <= MAX_ALLOWLIST,
+            "allowlist exceeds {MAX_ALLOWLIST} bytes"
+        );
         text.lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| line.parse().context("invalid guest endpoint ID"))
             .collect()
     };
-    read.await.with_context(|| format!("read guest allowlist {}", path.display()))
+    read.await
+        .with_context(|| format!("read guest allowlist {}", path.display()))
 }
 
 async fn serve(
@@ -358,7 +368,10 @@ async fn connect_stream(
         let connection = endpoint.connect(server, ALPN).await?;
         let (mut send, mut recv) = connection.open_bi().await?;
         send.write_all(&[OPEN]).await?;
-        ensure!(recv.read_u8().await? == READY, "invalid Matrix ready message");
+        ensure!(
+            recv.read_u8().await? == READY,
+            "invalid Matrix ready message"
+        );
         Ok::<_, anyhow::Error>((connection, recv, send))
     })
     .await

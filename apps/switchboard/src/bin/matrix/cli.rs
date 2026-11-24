@@ -23,7 +23,13 @@ serve forwards to a private or loopback Matrix IPv4 address on port 443.
 connect opens a local HTTP CONNECT proxy for the given Matrix host (default local port 8443).
 Use independent keys for switchboard-matrix and Switchboard; do not share their key files.";
 
-#[cfg_attr(test, allow(dead_code, reason = "service arguments are consumed by the binary entrypoint"))]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "service arguments are consumed by the binary entrypoint"
+    )
+)]
 pub(super) enum Command {
     Identity {
         key: PathBuf,
@@ -59,7 +65,9 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Option<Command>> {
     };
     let command = text(command, "command")?;
     if matches!(command.as_str(), "-h" | "--help")
-        || args.peek().is_some_and(|arg| arg == "-h" || arg == "--help")
+        || args
+            .peek()
+            .is_some_and(|arg| arg == "-h" || arg == "--help")
     {
         return Ok(None);
     }
@@ -147,7 +155,9 @@ fn canonical_authority(input: &str) -> Result<String> {
 
 fn is_dns_host(host: &str) -> bool {
     host.len() <= 253
-        && !host.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && !host
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
         && host.split('.').all(|label| {
             let bytes = label.as_bytes();
             bytes.len() <= 63
@@ -264,13 +274,23 @@ mod tests {
     }
 
     fn parse_serve(ip: &str) -> Result<Option<Command>> {
-        parse_args(["serve", "key", "allow", ip].into_iter().map(OsString::from))
+        parse_args(
+            ["serve", "key", "allow", ip]
+                .into_iter()
+                .map(OsString::from),
+        )
     }
 
     #[test]
     fn connect_defaults_to_port_8443() {
         let server = SecretKey::generate().public().to_string();
-        let args = ["connect", "key", &server, "https://relay.test", "MATRIX.TEST"];
+        let args = [
+            "connect",
+            "key",
+            &server,
+            "https://relay.test",
+            "MATRIX.TEST",
+        ];
         assert!(matches!(
             parse_args(args.into_iter().map(OsString::from)).unwrap(),
             Some(Command::Connect { authority, port: 8443, .. }) if authority == "matrix.test:443"
@@ -286,7 +306,8 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!("switchboard-matrix-{:x}", rand::random::<u64>()));
+        let dir =
+            std::env::temp_dir().join(format!("switchboard-matrix-{:x}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
         let dir = TestDir(dir);
         let path = dir.0.join("key");
