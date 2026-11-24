@@ -58,8 +58,17 @@ async fn scenario(runtime: &Runtime, clock: &EngineHandle, tasks: TaskSpawner) -
         iroh::endpoint::ConnectionError::ApplicationClosed(close)
             if close.reason.as_ref() == b"Matrix access denied"
     ));
-    assert!(guest.connect(address.clone(), b"swactor/shell/1").await.is_err());
-    assert!(io_deadline(clock, Duration::from_millis(100), matrix.accept()).await.is_err());
+    assert!(
+        guest
+            .connect(address.clone(), b"swactor/shell/1")
+            .await
+            .is_err()
+    );
+    assert!(
+        io_deadline(clock, Duration::from_millis(100), matrix.accept())
+            .await
+            .is_err()
+    );
 
     let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let proxy_address = proxy.local_addr()?;
