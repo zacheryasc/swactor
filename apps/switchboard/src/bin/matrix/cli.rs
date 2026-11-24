@@ -25,7 +25,7 @@ Use independent keys for switchboard-matrix and Switchboard; do not share their 
 
 #[cfg_attr(
     test,
-    allow(
+    expect(
         dead_code,
         reason = "service arguments are consumed by the binary entrypoint"
     )
