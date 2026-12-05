@@ -1,0 +1,21 @@
+[Unit]
+Description=Switchboard Linux machine member
+After=network-online.target switchboard-machine-workspace.service
+Wants=network-online.target switchboard-machine-workspace.service
+
+[Service]
+Type=exec
+User=switchboard
+StateDirectory=switchboard
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+ExecStart=/usr/local/bin/switchboard --state /var/lib/switchboard --machine-config /etc/switchboard/machine.json
+Delegate=cpuset memory pids
+DelegateSubgroup=manager
+KillMode=control-group
+# Both units use the system manager mount namespace. Do not add mount isolation.
+PrivateMounts=no
+
+[Install]
+WantedBy=multi-user.target

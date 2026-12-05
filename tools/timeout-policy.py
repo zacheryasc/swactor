@@ -79,6 +79,30 @@ ALLOWANCES = (
         "provider.wait", 2, "owned fixture terminate/kill/reap",
     ),
     Allowance(
+        "tools/swactor-machine/browser-control.py", "main",
+        "peer.settimeout", 1, "disposable fixture control socket deadline",
+    ),
+    Allowance(
+        "tools/swactor-machine/d09-power-cut.py", "Disks.reset",
+        "subprocess.run", 1, "bounded filesystem formatting between VM trials",
+    ),
+    Allowance(
+        "tools/swactor-machine/d09-power-cut.py", "observe_boot",
+        "time.sleep", 1, "deadline-bound QEMU exit observation after pipe closure",
+    ),
+    Allowance(
+        "tools/swactor-machine/d09-power-cut.py", "emergency_reap",
+        "proc.wait", 1, "bounded reap of the owned VM on error",
+    ),
+    Allowance(
+        "tools/swactor-machine/d09-power-cut.py", "boot",
+        "monitor_sock.settimeout", 1, "bounded QEMU monitor socket operations",
+    ),
+    Allowance(
+        "tools/swactor-machine/d09-power-cut.py", "boot",
+        "proc.wait", 1, "bounded reap and exit-status check after the intended VM cut",
+    ),
+    Allowance(
         "tools/omp_guard.py", "wait_exit", "time.sleep", 1,
         "external terminal child exit observation",
     ),

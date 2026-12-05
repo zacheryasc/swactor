@@ -4,6 +4,7 @@ members = [
     "crates/engine",
     "crates/bindings/python",
     "crates/bindings/wasm-runtime",
+    "crates/machine",
     "crates/process",
     "crates/process-context",
     "crates/provisioning",

@@ -1,0 +1,45 @@
+[package]
+name = "swactor-machine"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+# These binaries are composition roots with no test targets of their own.
+# Compiling them under a test harness erases the compiler-identified entrypoint,
+# so the actor lint cannot recognize Engine::task_spawner() there.
+[[bin]]
+name = "swactor-machine-init"
+path = "src/bin/swactor-machine-init.rs"
+test = false
+
+[[bin]]
+name = "swactor-machine-launch"
+path = "src/bin/swactor-machine-launch.rs"
+test = false
+
+[[bin]]
+name = "swactor-machine-workspace"
+path = "src/bin/swactor-machine-workspace.rs"
+test = false
+
+[features]
+fixture = []
+fixture-output = ["swactor-process/fixture"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+getrandom = { version = "0.4", features = ["std"] }
+libc = "0.2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
+swactor = { path = "../..", default-features = false, features = ["no_random"] }
+swactor-engine = { path = "../engine" }
+swactor-process = { path = "../process" }
+thiserror = "2"
+tokio = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

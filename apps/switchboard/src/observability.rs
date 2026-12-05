@@ -22,6 +22,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swactor_engine::{EngineHandle, TaskSpawner};
+use switchboard::browser_auth::BrowserAuth;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, watch};
 
@@ -45,21 +46,11 @@ struct Inner {
     sessions: Mutex<VecDeque<Arc<Session>>>,
     totals: [AtomicU64; 3],
     active: AtomicU64,
-    auth: Mutex<Auth>,
+    auth: BrowserAuth,
     samples: Mutex<VecDeque<Sample>>,
     responder_slots: Semaphore,
     echoes: Mutex<HashMap<u64, Echo>>,
     passive: Mutex<Passive>,
-}
-#[derive(Default)]
-struct Auth {
-    // Present only on a local operator dashboard.
-    authorities: Option<[String; 2]>,
-    sessions: HashMap<String, BrowserSession>,
-}
-struct BrowserSession {
-    csrf: String,
-    expires: Instant,
 }
 struct Echo {
     measured: Instant,
@@ -139,7 +130,7 @@ impl Drop for SessionGuard {
 fn ns(duration: Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
 }
-fn secret() -> String {
+fn sample_id() -> String {
     use std::fmt::Write;
     let mut text = String::with_capacity(64);
     for byte in rand::random::<[u8; 32]>() {
@@ -172,7 +163,7 @@ impl Observability {
             sessions: Mutex::new(VecDeque::new()),
             totals: std::array::from_fn(|_| AtomicU64::new(0)),
             active: AtomicU64::new(0),
-            auth: Mutex::new(Auth::default()),
+            auth: BrowserAuth::new(is_operator),
             samples: Mutex::new(VecDeque::new()),
             responder_slots: Semaphore::new(1),
             echoes: Mutex::new(HashMap::new()),
@@ -205,25 +196,23 @@ impl Observability {
         }
     }
     pub fn set_dashboard_address(&self, bind: SocketAddr) {
-        let local = self.0.operator && bind.ip().is_loopback() && bind.port() != 0;
-        self.0.auth.lock().authorities =
-            local.then(|| [bind.to_string(), format!("localhost:{}", bind.port())]);
+        self.0.auth.set_dashboard_address(bind);
+    }
+    pub fn browser_auth(&self) -> BrowserAuth {
+        self.0.auth.clone()
     }
     pub fn plugin(&self, bind: SocketAddr) -> dashboard::DashboardPlugin {
         self.set_dashboard_address(bind);
         dashboard::DashboardPlugin::new(
             Router::new()
-                .route(
-                    "/api/switchboard/authorization",
-                    get(authorization).post(authorize),
-                )
                 .route("/api/switchboard/wire-samples", post(start_sample))
                 .route(
                     "/api/switchboard/wire-samples/{id}",
                     get(sample_by_id).delete(sample_by_id),
                 )
                 .layer(axum::extract::DefaultBodyLimit::max(4096))
-                .with_state(self.clone()),
+                .with_state(self.clone())
+                .merge(self.browser_auth().routes()),
         )
     }
     pub fn snapshots(&self, seq: u64, mono_ns: u64) -> [(&'static str, Value); 3] {
@@ -307,139 +296,6 @@ struct SampleResult {
 type HttpError = (StatusCode, &'static str);
 type HttpResult = std::result::Result<Response, HttpError>;
 
-fn single_header(headers: &HeaderMap, name: impl header::AsHeaderName) -> Option<&str> {
-    let all = headers.get_all(name);
-    let mut values = all.iter();
-    let value = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(value)
-}
-
-impl Auth {
-    fn allowed_host<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
-        let host = single_header(headers, header::HOST)?;
-        self.authorities
-            .as_ref()?
-            .iter()
-            .any(|allowed| allowed == host)
-            .then_some(host)
-    }
-
-    fn session(&self, token: &str) -> Option<&BrowserSession> {
-        self.sessions
-            .get(token)
-            .filter(|s| s.expires > Instant::now())
-    }
-}
-
-fn same_origin(headers: &HeaderMap, host: &str) -> bool {
-    single_header(headers, header::ORIGIN).and_then(|origin| origin.strip_prefix("http://"))
-        == Some(host)
-}
-fn session_cookie(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .find_map(|part| part.trim().strip_prefix("switchboard_session="))
-}
-fn authorized<'a>(
-    obs: &Observability,
-    headers: &'a HeaderMap,
-    action: bool,
-) -> std::result::Result<&'a str, HttpError> {
-    let auth = obs.0.auth.lock();
-    let host = auth
-        .allowed_host(headers)
-        .ok_or((StatusCode::FORBIDDEN, "local operator dashboard required"))?;
-    if action && !same_origin(headers, host) {
-        return Err((StatusCode::FORBIDDEN, "same-origin request required"));
-    }
-    let token = session_cookie(headers).ok_or((
-        StatusCode::UNAUTHORIZED,
-        "authorize samples in the local dashboard",
-    ))?;
-    let session = auth
-        .session(token)
-        .ok_or((StatusCode::UNAUTHORIZED, "dashboard session expired"))?;
-    if action
-        && headers
-            .get("x-switchboard-csrf")
-            .and_then(|v| v.to_str().ok())
-            != Some(session.csrf.as_str())
-    {
-        return Err((StatusCode::FORBIDDEN, "CSRF token required"));
-    }
-    Ok(token)
-}
-async fn authorization(State(obs): State<Observability>, headers: HeaderMap) -> HttpResult {
-    let auth = obs.0.auth.lock();
-    let available = auth.authorities.is_some();
-    if available && auth.allowed_host(&headers).is_none() {
-        return Err((StatusCode::FORBIDDEN, "local dashboard Host required"));
-    }
-    let session = session_cookie(&headers)
-        .and_then(|id| auth.session(id))
-        .filter(|_| available);
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "available": available,
-            "authorized": session.is_some(),
-            "csrf_token": session.map(|s| &s.csrf)
-        })),
-    )
-        .into_response())
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthorizationRequest {}
-async fn authorize(
-    State(obs): State<Observability>,
-    headers: HeaderMap,
-    Json(_request): Json<AuthorizationRequest>,
-) -> HttpResult {
-    let mut auth = obs.0.auth.lock();
-    if !auth
-        .allowed_host(&headers)
-        .is_some_and(|host| same_origin(&headers, host))
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "local same-origin operator request required",
-        ));
-    }
-    if single_header(&headers, "x-switchboard-authorize") != Some("1") {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "explicit dashboard authorization required",
-        ));
-    }
-    let now = Instant::now();
-    auth.sessions.retain(|_, session| session.expires > now);
-    if auth.sessions.len() >= 32 {
-        return Err((StatusCode::TOO_MANY_REQUESTS, "dashboard session limit"));
-    }
-    let token = secret();
-    let csrf = secret();
-    let payload = json!({"authorized": true, "csrf_token": csrf});
-    let cookie = format!(
-        "switchboard_session={token}; HttpOnly; SameSite=Strict; Path=/api/switchboard; Max-Age=900"
-    );
-    auth.sessions.insert(
-        token,
-        BrowserSession {
-            csrf,
-            expires: now + Duration::from_secs(900),
-        },
-    );
-    Ok((
-        [(header::SET_COOKIE, cookie)],
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(payload),
-    )
-        .into_response())
-}
 fn prune_samples(samples: &mut VecDeque<Sample>) {
     samples.retain(|sample| {
         sample
@@ -461,7 +317,7 @@ async fn start_sample(
     headers: HeaderMap,
     Json(request): Json<SampleRequest>,
 ) -> HttpResult {
-    let owner = authorized(&obs, &headers, true)?;
+    let owner = obs.0.auth.authorize_request(&headers, true)?;
     let valid_budget = valid_sample_budget(request.bytes, request.duration_ms);
     let kind = match (request.kind.as_str(), valid_budget) {
         ("echo", true) => 0,
@@ -488,7 +344,7 @@ async fn start_sample(
                 "sample already active; no pending queue",
             ));
         }
-        let id = secret();
+        let id = sample_id();
         let (cancel, cancelled) = watch::channel(false);
         samples.push_back(Sample {
             owner: owner.to_owned(),
@@ -535,7 +391,7 @@ async fn sample_by_id(
     method: Method,
 ) -> HttpResult {
     let cancel = method == Method::DELETE;
-    let owner = authorized(&obs, &headers, cancel)?;
+    let owner = obs.0.auth.authorize_request(&headers, cancel)?;
     let mut samples = obs.0.samples.lock();
     prune_samples(&mut samples);
     let sample = samples

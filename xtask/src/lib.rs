@@ -17,6 +17,7 @@ const SANITY_TEST_ENV: &[(&str, &str)] = &[
     ("IROH_DRIVER_FUZZ_CASES", "1"),
     ("SWITCHBOARD_COMPONENT_FUZZ_CASES", "1"),
     ("PROCESS_FUZZ_CASES", "1"),
+    ("SWACTOR_MACHINE_HISTORY_CASES", "8"),
     ("SWITCHBOARD_FLEET_STEPS", "2"),
     ("SWITCHBOARD_FLEET_SECONDS", "300"),
 ];
@@ -142,7 +143,9 @@ fn run_step(step: &TestStep, sanity: bool) -> bool {
     command.args(&args);
     if sanity && step.args.first() == Some(&"nextest") {
         command.envs(SANITY_TEST_ENV.iter().copied());
-        println!("    sanity budget: one fuzz case per language, fleet <= 300s");
+        println!(
+            "    sanity budget: one fuzz case per language, eight Machine histories per campaign, fleet <= 300s"
+        );
     }
     match swactor_process::command_status(&mut command) {
         Ok(status) => status.success(),

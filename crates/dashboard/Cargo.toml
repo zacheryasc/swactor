@@ -6,6 +6,9 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 axum = "0.8"
+futures-util = "0.3"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 telemetry = { path = "../telemetry" }
 iroh.workspace = true
 iroh-driver = { path = "../iroh-driver", default-features = false }
@@ -24,7 +27,6 @@ demo-control = []
 
 [dev-dependencies]
 proptest = "1"
-futures-util = "0.3"
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

@@ -1,0 +1,14 @@
+[Unit]
+Description=Switchboard Linux machine workspace owner
+
+[Service]
+Type=exec
+User=root
+EnvironmentFile=/etc/switchboard/workspace.env
+ExecStart=/usr/local/bin/swactor-machine-workspace serve ${STATE_DIR} ${POOL_DIR} ${MOUNT_DIR} ${SOCKET} ${MEMBER_UID} ${STORE_HEX} ${HOST_FLOOR_BYTES} ${ADMINISTRATIVE_LIMIT_BYTES}
+KillMode=control-group
+# Both units use the system manager mount namespace. Do not add mount isolation.
+PrivateMounts=no
+
+[Install]
+WantedBy=multi-user.target

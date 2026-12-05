@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
@@ -8,6 +9,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use futures_util::stream::FuturesUnordered;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
@@ -15,6 +20,10 @@ use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use crate::store::DashboardStore;
 use crate::view::ViewRegistry;
 use crate::{FrameEvent, PluginPage};
+
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+// Count a socket before it starts parsing headers and until HTTP finishes.
+const HTTP_CONNECTION_LIMIT: usize = 128;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -37,13 +46,22 @@ pub(crate) async fn run_server(state: AppState, address: SocketAddr) {
 }
 
 pub(crate) async fn run_server_with_routes(state: AppState, address: SocketAddr, extra: Router) {
+    run_with_connection_limit(state, address, extra, HTTP_CONNECTION_LIMIT).await;
+}
+
+async fn run_with_connection_limit(
+    state: AppState,
+    address: SocketAddr,
+    extra: Router,
+    connection_limit: usize,
+) {
     let startup = async {
         let listener = bind_listener(address).await?;
         let address = listener.local_addr()?;
         Ok::<_, std::io::Error>((listener, address))
     }
     .await;
-    let (listener, address) = match startup {
+    let (mut listener, address) = match startup {
         Ok(bound) => bound,
         Err(error) => {
             let error = Arc::new(error);
@@ -52,13 +70,44 @@ pub(crate) async fn run_server_with_routes(state: AppState, address: SocketAddr,
         }
     };
     state.ready.send_replace(Some(Ok(address)));
-    let mut shutdown = state.shutdown_requested.subscribe();
-    axum::serve(listener, router(state).merge(extra))
-        .with_graceful_shutdown(async move {
-            let _ = shutdown.wait_for(|requested| *requested).await;
-        })
-        .await
-        .expect("HTTP server error");
+    let shutdown_requested = state.shutdown_requested.clone();
+    let mut shutdown = shutdown_requested.subscribe();
+    let service = TowerToHyperService::new(router(state).merge(extra));
+    let mut http = http1::Builder::new();
+    // Hyper disarms this timer after parsing headers. Body reads, handlers
+    // and accepted response streams are outside this deadline.
+    http.timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+
+    let mut connections = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|requested| *requested) => break,
+            Some(_) = connections.next() => {},
+            (stream, _) = axum::serve::Listener::accept(&mut listener) => {
+                if connections.len() >= connection_limit {
+                    // Refuse the socket without parsing it or allocating a connection future.
+                    continue;
+                }
+                let connection = http.serve_connection(TokioIo::new(stream), service.clone()).with_upgrades();
+                let mut shutdown = shutdown_requested.subscribe();
+                connections.push(async move {
+                    tokio::pin!(connection);
+                    tokio::select! {
+                        biased;
+                        _ = async { let _ = shutdown.wait_for(|requested| *requested).await; } => {
+                            connection.as_mut().graceful_shutdown();
+                            let _ = connection.await;
+                        }
+                        _ = &mut connection => {}
+                    }
+                });
+            }
+        }
+    }
+    drop(listener);
+    while connections.next().await.is_some() {}
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -316,8 +365,6 @@ async fn frame_stream(
 mod tests {
     #[cfg(feature = "demo-control")]
     use std::sync::{LazyLock, Mutex};
-    #[cfg(feature = "demo-control")]
-    use std::time::Duration;
 
     use super::*;
     #[cfg(feature = "demo-control")]
@@ -341,6 +388,177 @@ mod tests {
         let address = dashboard.wait_until_ready().await.unwrap();
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         drop(listener);
+    }
+
+    #[test]
+    fn header_deadline_closes_incomplete_request_and_shutdown_drains_accepted_response() {
+        use swactor::runtime::RuntimeParts;
+        use swactor_engine::{ActorCompletion, Engine, TokioBackend, TokioConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::sync::Notify;
+
+        let engine = Engine::new(
+            RuntimeParts::new(Default::default()),
+            TokioBackend::new(TokioConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let done = ActorCompletion::new();
+        let finish = done.clone();
+        engine.task_spawner().spawn(async move {
+            let dashboard = crate::DashboardHandle::new(crate::DashboardConfig {
+                port: 0,
+                ..Default::default()
+            });
+            let accepted = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let routes = Router::new().route(
+                "/accepted",
+                get({
+                    let accepted = accepted.clone();
+                    let release = release.clone();
+                    move || async move {
+                        accepted.notify_one();
+                        release.notified().await;
+                        "accepted response"
+                    }
+                }),
+            );
+            tokio::join!(dashboard.http_server_with_routes(routes), async {
+                let address = dashboard.wait_until_ready().await.unwrap();
+                let mut active = TcpStream::connect(address).await.unwrap();
+                active
+                    .write_all(b"GET /accepted HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                accepted.notified().await;
+
+                let mut incomplete = TcpStream::connect(address).await.unwrap();
+                incomplete
+                    .write_all(b"GET /accepted HTTP/1.1\r\nHost: localhost\r\n")
+                    .await
+                    .unwrap();
+                let mut reply = Vec::new();
+                incomplete.read_to_end(&mut reply).await.unwrap();
+                assert!(
+                    reply.is_empty(),
+                    "an incomplete request reached routing: {reply:?}"
+                );
+
+                dashboard.shutdown();
+                loop {
+                    match TcpStream::connect(address).await {
+                        Ok(_) => tokio::task::yield_now().await,
+                        Err(error) => {
+                            // Closing a listener can reset a socket already in its accept backlog.
+                            assert!(matches!(
+                                error.kind(),
+                                std::io::ErrorKind::ConnectionRefused
+                                    | std::io::ErrorKind::ConnectionReset
+                            ));
+                            break;
+                        }
+                    }
+                }
+                release.notify_one();
+                active.read_to_end(&mut reply).await.unwrap();
+                assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
+                assert!(reply.ends_with(b"\r\n\r\naccepted response"), "{reply:?}");
+            });
+            let _ = finish.complete(());
+        });
+        done.wait_deadline(HEADER_READ_TIMEOUT + Duration::from_secs(5))
+            .expect("dashboard did not expire incomplete headers and drain its accepted response");
+    }
+
+    #[test]
+    fn full_listener_refuses_new_http_connections_and_reclaims_a_slot() {
+        use std::io::ErrorKind;
+        use swactor::runtime::RuntimeParts;
+        use swactor_engine::{ActorCompletion, Engine, TokioBackend, TokioConfig};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpStream;
+
+        const REQUEST: &[u8] =
+            b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        const NO_CONTENT: &str = "HTTP/1.1 204 No Content\r\n";
+        let engine = Engine::new(
+            RuntimeParts::new(Default::default()),
+            TokioBackend::new(TokioConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let done = ActorCompletion::new();
+        let finish = done.clone();
+        engine.task_spawner().spawn(async move {
+            let state =
+                state_with_plugin(PluginPage::new("limit-test", "Limit test", "/limit", ""));
+            let mut ready = state.ready.subscribe();
+            let shutdown = state.shutdown_requested.clone();
+            let routes = Router::new().route("/ready", get(|| async { StatusCode::NO_CONTENT }));
+            tokio::join!(
+                run_with_connection_limit(state, ([127, 0, 0, 1], 0).into(), routes, 1),
+                async {
+                    let address = ready
+                        .wait_for(Option::is_some)
+                        .await
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .as_ref()
+                        .copied()
+                        .unwrap();
+                    let mut active = BufReader::new(TcpStream::connect(address).await.unwrap());
+                    active
+                        .get_mut()
+                        .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let mut line = String::new();
+                    active.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, NO_CONTENT);
+                    loop {
+                        line.clear();
+                        assert_ne!(active.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    // A known admitted socket now waits for the end of its next header.
+                    active
+                        .get_mut()
+                        .write_all(&REQUEST[..REQUEST.len() - 2])
+                        .await
+                        .unwrap();
+                    let mut excess = TcpStream::connect(address).await.unwrap();
+                    let refusal = match excess.write_all(REQUEST).await {
+                        Ok(()) => excess.read(&mut [0]).await,
+                        Err(error) => Err(error),
+                    };
+                    match refusal {
+                        Ok(0) => (),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                            ) => {}
+                        other => panic!("excess socket reached HTTP: {other:?}"),
+                    }
+                    active.get_mut().write_all(b"\r\n").await.unwrap();
+                    let mut response = Vec::new();
+                    active.read_to_end(&mut response).await.unwrap();
+                    assert!(response.starts_with(NO_CONTENT.as_bytes()));
+                    let mut fresh = TcpStream::connect(address).await.unwrap();
+                    fresh.write_all(REQUEST).await.unwrap();
+                    response.clear();
+                    fresh.read_to_end(&mut response).await.unwrap();
+                    assert!(response.starts_with(NO_CONTENT.as_bytes()));
+                    shutdown.send_replace(true);
+                }
+            );
+            let _ = finish.complete(());
+        });
+        done.wait_deadline(HEADER_READ_TIMEOUT)
+            .expect("dashboard did not refuse and reclaim an HTTP connection slot");
     }
 
     fn state_with_plugin(page: PluginPage) -> AppState {

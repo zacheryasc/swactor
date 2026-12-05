@@ -20,6 +20,10 @@ const OUTPUT_CHUNKS: usize = 64;
 #[derive(Default)]
 struct State {
     chunks: VecDeque<ProcessOutput>,
+    #[cfg(feature = "fixture")]
+    queued_bytes: usize,
+    #[cfg(feature = "fixture")]
+    queue_peak: (usize, usize),
     started: Option<ProcessOutput>,
     terminal: Option<ProcessOutput>,
     finished: bool,
@@ -55,6 +59,12 @@ impl OutputBuffer {
         }
         if state.cancelled {
             return false;
+        }
+        #[cfg(feature = "fixture")]
+        {
+            state.queued_bytes += bytes.len();
+            state.queue_peak.0 = state.queue_peak.0.max(state.chunks.len() + 1);
+            state.queue_peak.1 = state.queue_peak.1.max(state.queued_bytes);
         }
         state.chunks.push_back(if stderr {
             ProcessOutput::Stderr(bytes)
@@ -113,6 +123,14 @@ impl OutputBuffer {
                     return Some(started);
                 }
                 if let Some(chunk) = state.chunks.pop_front() {
+                    #[cfg(feature = "fixture")]
+                    {
+                        let (ProcessOutput::Stdout(bytes) | ProcessOutput::Stderr(bytes)) = &chunk
+                        else {
+                            unreachable!("only data is admitted to the output ring")
+                        };
+                        state.queued_bytes -= bytes.len();
+                    }
                     self.space.notify_one();
                     return Some(chunk);
                 }
@@ -145,6 +163,29 @@ impl ProcessOutputStream {
     /// Cancellation-safe ordered receive. `None` follows the terminal event.
     pub async fn recv(&mut self) -> Option<ProcessOutput> {
         self.buffer.recv().await
+    }
+
+    /// Reset the ring high-water marks and observe it without borrowing the receiver.
+    /// Returns ((resident chunks, bytes), (peak chunks, bytes)) since this call.
+    #[cfg(feature = "fixture")]
+    pub fn measure_queue(&self) -> impl Fn() -> ((usize, usize), (usize, usize)) + use<> {
+        {
+            let mut state = self
+                .buffer
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.queue_peak = (state.chunks.len(), state.queued_bytes);
+        }
+        let buffer = Arc::downgrade(&self.buffer);
+        move || {
+            let buffer = buffer.upgrade().expect("measure a live process stream");
+            let state = buffer
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            ((state.chunks.len(), state.queued_bytes), state.queue_peak)
+        }
     }
 
     /// Immediately release blocked output producers and cancel the process tree.
