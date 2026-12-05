@@ -1,0 +1,61 @@
+# Swactor Machine qualification
+
+Run from the repository root. The [Machine contract](SPEC.md) defines the gates and [coverage-v1.json](coverage-v1.json) records their qualification status. A successful fixture run is evidence only for its selected checks. `gates.sh report` exits nonzero while any family or sensitivity check is incomplete. Do not treat a skipped, zero-test, timed-out, or contaminated run as a pass.
+
+## Entry points
+
+| Gate | Command | Scope |
+| --- | --- | --- |
+| Portable deterministic | `bash tools/swactor-machine/gates.sh portable` | Cargo nextest model, init/workspace/member codecs; non-root SQLite/process and seeded production conformance in a disposable Linux guest |
+| Privileged Linux | `bash tools/swactor-machine/gates.sh linux` | Workspace and native launch, systemd member lifecycle, M04 contention, M08/W05 terminate-during-Prepare, pre-spawn, pre-real-launcher-exec, init pre-Ready, post-Ready/pre-settlement and pre-dispatch, M09 busy-remove, denied-cgroup-kill, empty-leaf removal and failed-setup-plus-cleanup diagnoses and workspace remove-seal failure, D02 trusted-Ready, pre/post-Create-COMMIT and create-before-dispatch and D03 teardown crash matrix (both intent sides, cgroup-empty, unmount, loop-settled, unlink, retained busy loop, both release sides), D05 WAL faults, D06 ledger refusal, and D10 compound race/crash matrix |
+| Application/browser | `bash tools/swactor-machine/gates.sh transport` then `bash tools/swactor-machine/gates.sh browser` | Real member/Iroh/Dashboard HTTP plus browser decoder; separate two-member browser fixture (drive the page as below) |
+| P06 native Service ceiling | `bash tools/swactor-machine/gates.sh p06-service` | Sixteen real Execs and one idle contender on seventeen guest-visible singleton core groups; run alongside, not instead of, the authenticated transport gate |
+| Durability/host | `bash tools/swactor-machine/gates.sh durability` | D09 same-disk whole-guest power cuts; U06/A1–A7 is a separate explicitly authorized manual run, never started by this script |
+
+Retrieving just the portable model/codec results does not require QEMU:
+
+```bash
+cargo nextest run --locked -p swactor-machine --test model_contract --test protocol_contract --no-tests fail
+```
+
+Use the pinned Rust toolchain (including `rustc-dev` for the workspace lint), Cargo with an offline-ready dependency cache for the VM builds, cargo-nextest, GNU `timeout`, `jq`, and Node for the browser codec tests. Linux VM lanes require an unprivileged Linux x86-64 host, QEMU, a readable installed kernel and matching modules, cgroup v2, virtio block, ext4, loop and user namespaces in the guest kernel, BusyBox, e2fsprogs, util-linux (`losetup`, `setpriv`), Bubblewrap, a static-capable C compiler, `cpio`, `modprobe`, `readelf`, `ldd`, and `fallocate`. Prefer `/dev/kvm` access for bounded timings; a qemu TCG run is not automatically timing evidence. Systemd fixtures extract only three checksum-pinned Debian packages (or read them from `SYSTEMD_VM_DEB_DIR`); no host installation. Browser needs QEMU with Unix-socket `hostfwd` support, `socat`, and `curl`. The browser control client and D09 need Python 3. Use `WORKSPACE_VM_KERNEL_RELEASE` or `SYSTEMD_VM_KERNEL_RELEASE` for the matching kernel/modules. Mark missing prerequisites **BLOCKED**.
+
+Allow space for the initramfs, binaries, and 64 MiB state plus 384 MiB pool for workspace runs, 768 MiB pool for systemd, and a second 768 MiB pool for browser. Allow RAM for QEMU and the host independently (512 MiB guest for workspace, 768 MiB for systemd, 1280 MiB for browser). `TMPDIR` selects fixture staging; the systemd launcher needs executable mappings there for dependency extraction. `WORKSPACE_VM_DISK_DIR` and `SYSTEMD_VM_DISK_DIR` can select separate raw-image volumes. Workspace `all` and `launch` default their raw disks to `/dev/shm`; without room for both disks the default timing configuration is **BLOCKED**. Guest ext4 and flush settings are unchanged. D09 requires a supported persistent local block-backed filesystem, not tmpfs or overlay. Record actual mount/queue/cache settings; no physical host power-loss or alternate-stack inference.
+
+The VM launchers build static guest helpers in temporary, private Cargo target directories. Allow space for this build. The workspace launcher places its target next to the Cargo-built launcher so `TMPDIR=/dev/shm` works even when tmpfs is mounted `noexec`.
+
+For SQLite conformance, `TMPDIR=/dev/shm bash tools/swactor-machine/gates.sh portable` avoids persistent-media latency while retaining guest ext4, real SQL and real process death. Allow sufficient tmpfs space and memory; do not use that result as D09 evidence.
+
+Default `cargo xtask ci` runs eight seeded histories per campaign as a smoke check. It keeps the same assertions and all three scripted prefixes. `cargo xtask ci --heavy` and the portable VM lane run the full 1,000 histories per campaign; a smoke pass is not qualification evidence.
+
+The P06 Service lane requires readable and writable `/dev/kvm`, 1.5 GiB guest RAM and a 1.5 GiB pool image plus 64 MiB of state. It defaults staging to `/dev/shm` unless `TMPDIR` is set. A host with fewer than seventeen physical cores may run this virtual-topology functional check; it does not measure physical-core isolation or deployment throughput. The fixture uses a fresh disposable guest and never opens a live operator connection.
+
+## Browser fixture
+
+Start `gates.sh browser` with an unused loopback port via `SYSTEMD_VM_BROWSER_PORT`. Wait for `RESOURCES_BROWSER_READY` in the printed run directory's `serial.log`. Open the printed loopback Resources URL in OMP browser with `app: "auto"`; authorize through the actual page. Use the two printed full pins. No live operator tab, names file, network endpoint, or key is needed. The fixture's private Unix control socket is independent of the browser; it creates fault schedules and reads SQL/native evidence. Use one connection per command:
+
+```bash
+python3 tools/swactor-machine/browser-control.py "$run/control.sock" inspect
+```
+
+The client prints only a complete JSON reply and exits nonzero on a missing or rejected reply. A missing reply does not mean the command had no effect; inspect the fixture before repeating a command that changes state.
+
+- **U01:** first pin starts without its fixture `/proc` prerequisite. Load, observe the empty offer and diagnosis, issue `repair`, refresh readiness, and save an offer on one eligible core. Compare `inspect` before and after, including unchanged PIDs.
+- **U02:** `pause-workspace first` before Create; observe Pending with held capacity and Exec disabled. `resume-workspace first`; wait for Running. Run the two [operator-flow commands](SPEC.md#1-operator-flow), verify separate streams, exit status, and persisted `/work/check`. Withdraw the held core, then confirm Terminate. Use `instance first <id>` to compare phase and physical resources before release and after Terminated. A new Create cannot use the withdrawn core.
+- **U03:** load the same offer revision in two tabs, save different edits, verify the stale change conflicts and requires reload. With a Running instance selected, pause its member using `pause`, start Resources and Instance reads, select the other verified pin and load, then `resume`; verify the selected member's snapshot/phase did not regress. Also refresh the same member in a second tab while the first has ordered termination and is blocked on the workspace pin: a newer Resources view must disable stale Exec until authoritative Instance status arrives, even when the held row disappears.
+- **U04:** on the second pin, retain the seeded revision above `2^53` and save exact decimal byte values above that boundary. Compare the page, HTTP and `inspect` SQL/readiness, including separate configured/effective/held values. After second-pin instances are cleaned up, `offline` exercises unavailable (not empty); the first pin must remain usable.
+- **U05:** `launcher-off second` after readiness, Create and retain the startup diagnostic; `launcher-on second`. Arm `drop-create second`, Create once, reload, and resolve the original token only on the original member. `token second <token>` and `instance second <id>` witness one setup. Hold Exec with `["/exec-probe","hold"]`, use a second tab to observe Busy without executing its command, cancel and wait for settlement. Run `["/exec-probe","inherited"]` for Incomplete output. `pin second <id>` makes Terminate stay held with its cleanup error. `release second <id>` drops only the external pin; repeat Terminate in the browser, then wait for verified removal. `pause-workspace second` / `resume-workspace second` can expose the unsettled retry.
+
+Resume any paused unit and drop pins; use page Terminate for every browser-created instance. Run `finish` only when the page and `inspect` agree on cleanup. Require `{"finished":true}` from the control client and a successful launcher exit. The fixture independently checks the terminal/held ledger and native inventory before answering, and the host waits for clean teardown. Preserve browser observations with the original run's logs and build hashes. A page-only screenshot or starting the fixture is not a completed application gate.
+
+## Cleanup and evidence
+
+Each launcher creates a private uniquely named run directory and prints its path. It owns the VM process, raw files and (for browser) loopback port/Unix socket. Stop the launcher with TERM/INT if interrupted; wait for its independent supervisor to exit before removing only that run's fixture-owned files. Never use a global QEMU, loop, mount, key or cgroup cleanup command. Successful runs remove the raw disks; failed non-browser runs may retain them for diagnosis (including a separately printed `SYSTEMD_VM_DISK_DIR` path). Keep `serial.log` or D09's paired logs and `host.jsonl`, `sha256sums`, and package/build logs before removing the private evidence directory. There is no host loop device or mount to detach. Do not reuse a failed fixture for a passing result.
+
+`gates.sh` retains VM evidence under `${XDG_STATE_HOME:-$HOME/.local/state}/swactor-machine/evidence` by default. Set `SWACTOR_MACHINE_EVIDENCE_DIR` to select another persistent directory or to enable this copy for direct VM launcher calls. `TMPDIR` and `SYSTEMD_VM_DISK_DIR` still select scratch storage. The printed retained directory contains the invocation mode and result, build metadata, hashes, serial observations and D09 cut/reopen receipts; it does not contain raw disks, binaries, sockets or keys. Verify with `sha256sum -c SHA256SUMS` from that directory. Move selected evidence into the qualification archive before reporting it.
+
+A successful VM receipt is published atomically only after the retained copy has its build hashes and serial observations. D09 additionally requires the host trace and both boot logs (serial and QEMU stderr) for every cut and recovery. Empty QEMU stderr files are valid. A failed or interrupted fixture can publish partial diagnostics with its nonzero status; a publication failure does not leave a completed receipt.
+
+`gates.sh report` uses one validated manifest snapshot for family rows on stdout, §9.9 sensitivity statuses on stderr, and the exit status. `PASS` requires a nonblank observation, named checks and evidence references, and no gap; other statuses require a nonblank gap. Invariant references must use the §9.1 IDs `I1`–`I10`. Fixture references must resolve to definitions with a nonblank gate entry and supported combination. The report checks structure, not the claims or artifacts it lists. Count calibration as passed only with the exact fault, build hash and intended failing observation retained; a stock-build pass is not calibration.
+
+To report a run, retain invocation/filter, result for each selected check, fixture and boot IDs, binary hashes, artifacts, and any unexercised cuts. Model/seeded runs print their search/configuration and semantic replay bounds; application overload logs report declared bounds, successful completions, age and recovery. Only update the versioned manifest after relating the new observations to all schedules in the family. Do not change its status on a compile-only result or because an older scope passed.

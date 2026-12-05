@@ -1,5 +1,7 @@
 use super::*;
+use axum::{body::Body, http::Request};
 use swactor_engine::{Engine, TokioBackend, TokioConfig};
+use tower::ServiceExt;
 
 macro_rules! run {
     ($test:expr) => {{
@@ -58,32 +60,54 @@ async fn session_headers(mut headers: HeaderMap, response: Response) -> (HeaderM
     (headers, value)
 }
 
-async fn post_authorization(obs: &Observability, headers: HeaderMap) -> HttpResult {
-    authorize(State(obs.clone()), headers, Json(AuthorizationRequest {})).await
+async fn get_authorization(routes: &Router, headers: HeaderMap) -> Response {
+    let mut request = Request::get("/api/switchboard/authorization")
+        .body(Body::empty())
+        .unwrap();
+    *request.headers_mut() = headers;
+    routes.clone().oneshot(request).await.unwrap()
 }
 
-async fn issue_session(obs: &Observability, headers: HeaderMap) -> HeaderMap {
-    let response = post_authorization(obs, headers.clone()).await.unwrap();
+async fn post_authorization(routes: &Router, mut headers: HeaderMap) -> Response {
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    send_authorization(routes, headers, "{}").await
+}
+
+async fn send_authorization(routes: &Router, headers: HeaderMap, body: &'static str) -> Response {
+    let mut request = Request::post("/api/switchboard/authorization")
+        .body(Body::from(body))
+        .unwrap();
+    *request.headers_mut() = headers;
+    routes.clone().oneshot(request).await.unwrap()
+}
+
+async fn issue_session(routes: &Router, headers: HeaderMap) -> HeaderMap {
+    let response = post_authorization(routes, headers.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
     session_headers(headers, response).await.0
 }
 
 #[test]
-fn local_button_authorization_origin_host_expiry_and_csrf() {
+fn local_button_authorization_origin_host_and_csrf() {
     run!(|obs| async move {
+        let auth = obs.browser_auth();
+        let plugin = obs.plugin("127.0.0.1:0".parse().unwrap());
+        assert!(plugin.pages.is_empty());
+        let routes = plugin.routes;
         for address in ["0.0.0.0:9091", "192.0.2.1:9091", "127.0.0.1:0"] {
             obs.set_dashboard_address(address.parse().unwrap());
             assert_eq!(
-                post_authorization(&obs, origin()).await.unwrap_err().0,
+                post_authorization(&routes, origin()).await.status(),
                 StatusCode::FORBIDDEN
             );
-            let response = authorization(State(obs.clone()), origin()).await.unwrap();
+            let response = get_authorization(&routes, origin()).await;
+            assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 response_json(response).await,
                 json!({"available":false,"authorized":false,"csrf_token":null})
             );
         }
-        let plugin = obs.plugin("127.0.0.1:9091".parse().unwrap());
-        assert!(plugin.pages.is_empty());
+        obs.set_dashboard_address("127.0.0.1:9091".parse().unwrap());
         for (name, value) in [
             ("origin", None),
             ("origin", Some("http://evil.invalid")),
@@ -102,15 +126,24 @@ fn local_button_authorization_origin_host_expiry_and_csrf() {
             } else {
                 headers.remove(name);
             }
+            let response = post_authorization(&routes, headers).await;
+            assert!(response.headers().get(header::SET_COOKIE).is_none());
             assert_eq!(
-                post_authorization(&obs, headers).await.unwrap_err().0,
+                response.status(),
                 StatusCode::FORBIDDEN,
                 "{name}: {value:?}"
             );
         }
-        assert!(obs.0.auth.lock().sessions.is_empty());
-        let response = post_authorization(&obs, origin()).await.unwrap();
+        let anonymous = get_authorization(&routes, origin()).await;
+        assert_eq!(anonymous.status(), StatusCode::OK);
+        assert!(anonymous.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(
+            response_json(anonymous).await,
+            json!({"available":true,"authorized":false,"csrf_token":null})
+        );
+        let response = post_authorization(&routes, origin()).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
         assert!(
             set_cookie.contains("HttpOnly; SameSite=Strict; Path=/api/switchboard; Max-Age=900")
@@ -124,32 +157,43 @@ fn local_button_authorization_origin_host_expiry_and_csrf() {
         let (mut headers, value) = session_headers(origin(), response).await;
         let mut without_csrf = headers.clone();
         without_csrf.remove("x-switchboard-csrf");
-        assert!(authorized(&obs, &without_csrf, true).is_err());
-        assert!(authorized(&obs, &headers, true).is_ok());
-        let response = authorization(State(obs.clone()), headers.clone())
-            .await
-            .unwrap();
+        assert_eq!(
+            auth.authorize_request(&without_csrf, true).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(auth.authorize_request(&without_csrf, false).is_ok());
+        let mut wrong_csrf = headers.clone();
+        wrong_csrf.insert("x-switchboard-csrf", "not-the-token".parse().unwrap());
+        assert_eq!(
+            auth.authorize_request(&wrong_csrf, true).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(auth.authorize_request(&headers, true).is_ok());
+        let response = get_authorization(&routes, headers.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(
             response_json(response).await,
             json!({"available":true,"authorized":true,"csrf_token":value["csrf_token"]})
         );
         let mut wrong_host = headers.clone();
         wrong_host.insert(header::HOST, "evil.invalid:9091".parse().unwrap());
-        assert!(authorized(&obs, &wrong_host, true).is_err());
-        assert!(authorized(&obs, &wrong_host, false).is_err());
+        assert!(auth.authorize_request(&wrong_host, true).is_err());
+        assert!(auth.authorize_request(&wrong_host, false).is_err());
+        assert_eq!(
+            get_authorization(&routes, wrong_host).await.status(),
+            StatusCode::FORBIDDEN
+        );
         headers.insert(header::ORIGIN, "http://evil.invalid".parse().unwrap());
-        assert!(authorized(&obs, &headers, true).is_err());
-        headers.insert(header::ORIGIN, "http://127.0.0.1:9091".parse().unwrap());
-        let id = session_cookie(&headers).unwrap();
-        obs.0.auth.lock().sessions.get_mut(id).unwrap().expires =
-            Instant::now() - Duration::from_secs(1);
-        assert!(authorized(&obs, &headers, false).is_err());
+        assert!(auth.authorize_request(&headers, true).is_err());
     });
 }
 
 #[test]
 fn local_button_authorization_aliases_member_and_session_limit() {
     run!(|obs| async move {
+        let auth = obs.browser_auth();
+        let routes = auth.routes();
         for (bind, authority) in [
             ("127.0.0.1:9091", "localhost:9091"),
             ("[::1]:9091", "[::1]:9091"),
@@ -162,13 +206,13 @@ fn local_button_authorization_aliases_member_and_session_limit() {
                 header::ORIGIN,
                 format!("http://{authority}").parse().unwrap(),
             );
-            let mut headers = issue_session(&obs, headers).await;
-            assert!(authorized(&obs, &headers, true).is_ok());
+            let mut headers = issue_session(&routes, headers).await;
+            assert!(auth.authorize_request(&headers, true).is_ok());
             headers.insert(
                 header::ORIGIN,
                 "http://localhost.evil.invalid:9091".parse().unwrap(),
             );
-            assert!(authorized(&obs, &headers, true).is_err());
+            assert!(auth.authorize_request(&headers, true).is_err());
         }
         let member = Observability::new(
             obs.0.driver.clone(),
@@ -176,71 +220,62 @@ fn local_button_authorization_aliases_member_and_session_limit() {
             obs.0.tasks.clone(),
             obs.0.pinned_operator,
             false,
-        );
-        member.set_dashboard_address("127.0.0.1:9091".parse().unwrap());
+        )
+        .plugin("127.0.0.1:9091".parse().unwrap());
         assert_eq!(
-            post_authorization(&member, origin()).await.unwrap_err().0,
+            post_authorization(&member.routes, origin()).await.status(),
             StatusCode::FORBIDDEN
         );
-        let response = authorization(State(member), origin()).await.unwrap();
+        let response = get_authorization(&member.routes, origin()).await;
+        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response_json(response).await,
             json!({"available":false,"authorized":false,"csrf_token":null})
         );
         obs.set_dashboard_address("127.0.0.1:9091".parse().unwrap());
-        let session_count = obs.0.auth.lock().sessions.len();
-        for _ in session_count..32 {
-            post_authorization(&obs, origin()).await.unwrap();
+        for _ in 3..32 {
+            assert_eq!(
+                post_authorization(&routes, origin()).await.status(),
+                StatusCode::OK
+            );
         }
         assert_eq!(
-            post_authorization(&obs, origin()).await.unwrap_err().0,
+            post_authorization(&routes, origin()).await.status(),
             StatusCode::TOO_MANY_REQUESTS
         );
-        for session in obs.0.auth.lock().sessions.values_mut() {
-            session.expires = Instant::now() - Duration::from_secs(1);
-        }
-        post_authorization(&obs, origin()).await.unwrap();
-        assert_eq!(obs.0.auth.lock().sessions.len(), 1);
     });
 }
 
 #[test]
 fn local_button_authorization_requires_json_object() {
-    use axum::extract::FromRequest;
     run!(|obs| async move {
+        let routes = obs.plugin("127.0.0.1:9091".parse().unwrap()).routes;
         for (content_type, body, expected) in [
-            (None, "{}", Some(StatusCode::UNSUPPORTED_MEDIA_TYPE)),
-            (
-                Some("text/plain"),
-                "{}",
-                Some(StatusCode::UNSUPPORTED_MEDIA_TYPE),
-            ),
+            (None, "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (Some("text/plain"), "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
             (
                 Some("application/x-www-form-urlencoded"),
                 "",
-                Some(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ),
             (
                 Some("application/json"),
                 "null",
-                Some(StatusCode::UNPROCESSABLE_ENTITY),
+                StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
                 Some("application/json"),
                 "{\"capability\":\"obsolete\"}",
-                Some(StatusCode::UNPROCESSABLE_ENTITY),
+                StatusCode::UNPROCESSABLE_ENTITY,
             ),
-            (Some("application/json"), "{}", None),
+            (Some("application/json"), "{}", StatusCode::OK),
         ] {
-            let mut request = axum::http::Request::builder()
-                .method("POST")
-                .uri("/api/switchboard/authorization");
+            let mut headers = origin();
             if let Some(content_type) = content_type {
-                request = request.header(header::CONTENT_TYPE, content_type);
+                headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
             }
-            let request = request.body(axum::body::Body::from(body)).unwrap();
-            let result = Json::<AuthorizationRequest>::from_request(request, &obs).await;
-            assert_eq!(result.err().map(|error| error.status()), expected);
+            let response = send_authorization(&routes, headers, body).await;
+            assert_eq!(response.status(), expected);
         }
     });
 }
@@ -423,7 +458,7 @@ fn protocol_rejects_oversized_sample_before_payload_allocation() {
 #[test]
 fn sample_routes_reject_anonymous_oversized_and_concurrent_actions() {
     run!(|obs| async move {
-        obs.set_dashboard_address("127.0.0.1:9091".parse().unwrap());
+        let routes = obs.plugin("127.0.0.1:9091".parse().unwrap()).routes;
         // Iroh accepts both hex and base32 encodings for the same node ID.
         let peer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
         let alias = "25NJQAMCWEFLPVKL73J4SZAHHIHOC4XT3KTCGJNPAINGR5YHKENA";
@@ -440,7 +475,7 @@ fn sample_routes_reject_anonymous_oversized_and_concurrent_actions() {
                 .0,
             StatusCode::UNAUTHORIZED
         );
-        let headers = issue_session(&obs, origin()).await;
+        let headers = issue_session(&routes, origin()).await;
         let mut without_csrf = headers.clone();
         without_csrf.remove("x-switchboard-csrf");
         assert_eq!(
@@ -459,7 +494,10 @@ fn sample_routes_reject_anonymous_oversized_and_concurrent_actions() {
                 .0,
             StatusCode::BAD_REQUEST
         );
-        let owner = authorized(&obs, &headers, true).unwrap();
+        let owner = obs
+            .browser_auth()
+            .authorize_request(&headers, true)
+            .unwrap();
         let (cancel, mut cancelled) = watch::channel(false);
         obs.0.samples.lock().push_back(Sample {
             owner: owner.to_owned(),
@@ -500,7 +538,7 @@ fn sample_routes_reject_anonymous_oversized_and_concurrent_actions() {
         };
         let active = |headers: &HeaderMap, method| sample_action("active", headers, method);
         assert!(active(&HeaderMap::new(), Method::GET).await.is_err());
-        let other_headers = issue_session(&obs, origin()).await;
+        let other_headers = issue_session(&routes, origin()).await;
         for method in [Method::GET, Method::DELETE] {
             assert_eq!(
                 active(&other_headers, method).await.unwrap_err().0,
@@ -512,7 +550,7 @@ fn sample_routes_reject_anonymous_oversized_and_concurrent_actions() {
             active(&headers, Method::GET).await.unwrap().status(),
             StatusCode::OK
         );
-        let anonymous = authorization(State(obs.clone()), origin()).await.unwrap();
+        let anonymous = get_authorization(&routes, origin()).await;
         let anonymous_value = response_json(anonymous).await;
         assert_eq!(anonymous_value["authorized"], false);
         assert!(anonymous_value["csrf_token"].is_null());

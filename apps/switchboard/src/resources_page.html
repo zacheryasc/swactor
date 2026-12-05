@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Switchboard Resources</title>
+  <script type="module" src="/switchboard/resources.js"></script>
+  <style>
+    :root{color-scheme:dark light}
+    body{margin:0;background:Canvas;color:CanvasText;font:14px/1.5 system-ui,sans-serif}
+    main{max-width:1050px;margin:auto;padding:24px}
+    h1,h2,h3{line-height:1.2}h1{margin-top:0}h2{font-size:1.25rem}h3{font-size:1rem}
+    section,details{margin:1rem 0;border:1px solid GrayText;border-radius:4px;padding:1rem}
+    button,input,select,textarea{font:inherit}button{padding:.25rem .65rem}button:enabled,summary{cursor:pointer}
+    input[type=text],select{box-sizing:border-box;max-width:100%;padding:.25rem;font-family:monospace}
+    .row{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem 1rem;margin:.5rem 0}
+    code,dd,li{overflow-wrap:anywhere}dd{margin-left:1.5rem}
+    table{border-collapse:collapse;width:100%}th,td{text-align:left;border-bottom:1px solid GrayText;padding:.25rem .5rem}
+    .table-scroll{overflow:auto}fieldset{min-width:0;border:0;padding:0;margin:0}
+    #resources-cores{list-style:none;padding:0}#resources-cores li{margin:.4rem 0}
+    textarea{box-sizing:border-box;width:100%;font-family:monospace}
+    .exec-output{max-height:18rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+    [hidden]{display:none!important}
+  </style>
+</head>
+<body>
+  <!--swactor:nav-->
+  <main>
+    <h1>Resources</h1>
+    <div class="row">
+      <p id="resources-auth-status" role="status">Checking browser authorization…</p>
+      <button type="button" id="resources-authorize" disabled>Authorize</button>
+    </div>
+    <section aria-label="Select a member">
+      <div class="row">
+        <label for="resources-member">Pinned member</label>
+        <select id="resources-member" disabled><option value="">Choose a pinned member</option></select>
+      </div>
+      <p id="resources-inventory-status" role="status"></p>
+      <form id="resources-verify" novalidate>
+        <fieldset id="resources-verify-fields" disabled>
+          <div class="row">
+            <label for="resources-node-id">Full node ID</label>
+            <input id="resources-node-id" type="text" size="66" spellcheck="false" autocomplete="off" autocapitalize="none" aria-describedby="resources-verify-help">
+          </div>
+          <p id="resources-verify-help">Use the 64 lowercase hexadecimal digits from the member’s identity or a trusted enrollment record. A name is only a label.</p>
+          <div class="row">
+            <label><input id="resources-node-verified" type="checkbox"> I verified this full node ID</label>
+            <button type="submit" id="resources-use-node">Use verified node ID</button>
+          </div>
+        </fieldset>
+        <p id="resources-verify-error" role="alert" hidden></p>
+      </form>
+      <p id="resources-selection" hidden>Selected node: <code id="resources-selected-node"></code></p>
+      <div class="row">
+        <button type="button" id="resources-load" disabled>Load</button>
+        <button type="button" id="resources-refresh" disabled>Refresh readiness</button>
+        <button type="button" id="resources-reread" hidden>Reread resources</button>
+        <button type="button" id="resources-reload" hidden>Reload offer</button>
+      </div>
+      <p id="resources-status" role="status">Authorize and select a member to load its resources.</p>
+    </section>
+    <details id="resources-setup">
+      <summary>Local Linux setup instructions</summary>
+      <p>Perform setup on the selected member, not in this dashboard. The browser cannot install prerequisites or change service configuration.</p>
+      <ol>
+        <li>Install non-setuid <code>bubblewrap</code>, <code>swactor-machine-launch</code> and the host-architecture static <code>swactor-machine-init</code>. Register a read-only Linux root filesystem by ID and generation in <code>/etc/switchboard/machine.json</code>. It must have <code>/work</code>, <code>/proc</code>, <code>/dev</code> and the <code>/.swactor-init</code> mount point.</li>
+        <li>For a new installation, run <code>switchboard machine-install ABSOLUTE_LEDGER_DIRECTORY</code> as the unprivileged member user. Bind the privileged <code>switchboard-machine-workspace.service</code> to that store ID and member UID in <code>/etc/switchboard/workspace.env</code>. Configure a supported local backing pool, its free-space floor and administrative limit, and use the same pool identity, mount directory and socket in the member config. Do not recreate a missing ledger or rebind a populated workspace pool to repair recovery.</li>
+        <li>Run <code>switchboard-machine-member.service</code> as the unprivileged member with cgroup v2 controllers <code>cpuset</code>, <code>memory</code> and <code>pids</code> delegated. Keep the manager in its own subgroup and both units in the same system mount namespace. Check the units with <code>systemctl status switchboard-machine-member.service switchboard-machine-workspace.service</code> on the member.</li>
+      </ol>
+      <p>After fixing the prerequisite, select <strong>Refresh readiness</strong>. This checks the member again without clearing the offer or restarting the operator.</p>
+    </details>
+    <div id="resources-snapshot" hidden>
+      <section aria-labelledby="resources-readiness-title">
+        <h2 id="resources-readiness-title">Readiness and recovery</h2>
+        <p id="resources-readiness"></p>
+        <p id="resources-recovery"></p>
+        <p id="resources-host-capacity"></p>
+        <p id="resources-pools"></p>
+        <h3>Registered root filesystems</h3>
+        <ul id="resources-rootfs"></ul>
+      </section>
+      <section aria-labelledby="resources-budgets-title">
+        <h2 id="resources-budgets-title">Budgets (bytes)</h2>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Resource</th><th scope="col">Configured offer</th><th scope="col">Effective budget</th><th scope="col">Held allocations</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">RAM</th><td id="resources-configured-ram"></td><td id="resources-effective-ram"></td><td id="resources-held-ram"></td></tr>
+              <tr><th scope="row">Workspace</th><td id="resources-configured-workspace"></td><td id="resources-effective-workspace"></td><td id="resources-held-workspace"></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section aria-labelledby="resources-offer-title">
+        <h2 id="resources-offer-title">Edit offer</h2>
+        <p>Saving replaces the entire offer. It never changes a held allocation.</p>
+        <p>Offer revision: <code id="resources-offer-revision"></code></p>
+        <p id="resources-source"></p>
+        <form id="resources-offer-form" novalidate>
+          <fieldset id="resources-offer-fields" disabled>
+            <div class="row">
+              <label for="resources-ram">RAM bytes</label>
+              <input id="resources-ram" type="text" inputmode="numeric" size="21" autocomplete="off" spellcheck="false">
+              <label for="resources-workspace">Workspace bytes</label>
+              <input id="resources-workspace" type="text" inputmode="numeric" size="21" autocomplete="off" spellcheck="false">
+            </div>
+            <h3>Physical core sibling groups</h3>
+            <p id="resources-topology-status"></p>
+            <ul id="resources-cores"></ul>
+            <button type="submit" id="resources-save">Save offer</button>
+          </fieldset>
+          <p id="resources-offer-error" role="alert" hidden></p>
+        </form>
+      </section>
+      <section aria-labelledby="resources-held-title">
+        <h2 id="resources-held-title">Held allocations</h2>
+        <ul id="resources-held"></ul>
+        <p id="resources-held-notice" role="status" hidden></p>
+      </section>
+    </div>
+    <section id="resources-lifecycle" aria-labelledby="resources-lifecycle-title" hidden>
+      <h2 id="resources-lifecycle-title">Instances</h2>
+      <form id="resources-create-form" novalidate>
+        <fieldset id="resources-create-fields" disabled>
+          <legend>Create instance on the selected member</legend>
+          <div class="row">
+            <label for="resources-create-rootfs">Root filesystem</label>
+            <select id="resources-create-rootfs"></select>
+            <label for="resources-create-cores">Physical cores</label>
+            <input id="resources-create-cores" type="text" value="1" size="5" inputmode="numeric" autocomplete="off">
+          </div>
+          <div class="row">
+            <label for="resources-create-ram">Instance RAM bytes</label>
+            <input id="resources-create-ram" type="text" size="21" inputmode="numeric" autocomplete="off">
+            <label for="resources-create-workspace">Instance workspace bytes</label>
+            <input id="resources-create-workspace" type="text" size="21" inputmode="numeric" autocomplete="off">
+            <button type="submit" id="resources-create">Create instance</button>
+          </div>
+        </fieldset>
+      </form>
+      <p id="resources-create-status" role="status"></p>
+      <p id="resources-create-pending" hidden></p>
+      <button type="button" id="resources-create-resolve" hidden>Resolve original Create</button>
+
+      <form id="resources-instance-form">
+        <div class="row">
+          <label for="resources-instance-input">Instance ID</label>
+          <input id="resources-instance-input" type="text" size="34" autocomplete="off" spellcheck="false" required pattern="[0-9a-f]{32}" title="32 lowercase hexadecimal digits">
+          <button type="submit" id="resources-instance-read">Inspect instance</button>
+        </div>
+      </form>
+      <div id="resources-instance" hidden>
+        <h3>Instance <code id="resources-instance-id"></code></h3>
+        <p id="resources-instance-status" role="status"></p>
+        <p id="resources-instance-error" role="alert" hidden></p>
+        <div id="resources-instance-details" hidden></div>
+        <div id="resources-terminate-controls" hidden>
+          <p id="resources-terminate-warning"><strong>Termination deletes this instance’s workspace.</strong> Capacity stays held until cleanup is verified.</p>
+          <div class="row">
+            <label><input type="checkbox" id="resources-terminate-confirm"> Confirm workspace deletion</label>
+            <button type="button" id="resources-terminate" aria-describedby="resources-terminate-warning">Terminate</button>
+          </div>
+        </div>
+        <form id="resources-exec-form" novalidate>
+          <fieldset id="resources-exec-fields" disabled>
+            <legend>Exec</legend>
+            <label for="resources-exec-argv">Arguments as a JSON array, starting with the absolute guest executable</label>
+            <textarea id="resources-exec-argv" rows="2" spellcheck="false" placeholder='["/bin/cat", "/work/check"]'></textarea>
+            <button type="submit" id="resources-exec">Run command</button>
+          </fieldset>
+          <button type="button" id="resources-exec-cancel" hidden>Cancel command</button>
+        </form>
+        <div id="resources-exec-result" hidden>
+          <p id="resources-exec-status" role="status"></p>
+          <p>Read-only byte preview: printable ASCII is shown literally, backslashes are doubled, and other bytes are shown as <code>\xNN</code>. The first 65536 bytes per stream are displayed.</p>
+          <h3>Stdout</h3>
+          <p id="resources-stdout-count"></p><pre id="resources-stdout" class="exec-output"></pre>
+          <h3>Stderr</h3>
+          <p id="resources-stderr-count"></p><pre id="resources-stderr" class="exec-output"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,2535 @@
+{
+  "version": 1,
+  "contract": "tools/swactor-machine/SPEC.md#911-coverage-obligations-and-evidence-quality",
+  "status_policy": "PASS requires complete observed family coverage. NOT RUN includes partial families with remaining schedules that can run. BLOCKED names an unavailable prerequisite and preserves any partial observations. FAIL names a check that ran and violated its contract. A gate command exit code describes its invoked tests, not this historical report.",
+  "sensitivity": [
+    {
+      "id": "sibling",
+      "status": "PASS",
+      "evidence": ".loop/archive/stage-29-portable-sensitivity.md"
+    },
+    {
+      "id": "readiness",
+      "status": "PASS",
+      "evidence": ".loop/archive/stage-29-readiness-sensitivity.md"
+    },
+    {
+      "id": "late-ready",
+      "status": "PASS",
+      "evidence": ".loop/archive/stage-29-portable-sensitivity.md"
+    },
+    {
+      "id": "release",
+      "status": "PASS",
+      "evidence": ".loop/archive/stage-29-portable-sensitivity.md"
+    },
+    {
+      "id": "discard",
+      "status": "PASS",
+      "evidence": ".loop/archive/stage-29-discard-sensitivity.md"
+    },
+    {
+      "id": "drain",
+      "status": "PASS",
+      "evidence": ".loop/archive/stage-29-drain-ordering.md"
+    },
+    {
+      "id": "pinned-operator",
+      "status": "BLOCKED",
+      "evidence": ".loop/archive/stage-29-evidence-retention-repair.md#sensitivity"
+    },
+    {
+      "id": "exec-sequence",
+      "status": "PASS",
+      "evidence": ".loop/archive/stage-29-exec-sequence-sensitivity.md"
+    },
+    {
+      "id": "control-reserve",
+      "status": "PASS",
+      "evidence": ".loop/archive/stage-29-control-reserve-sensitivity.md (L09 and P06 detected starvation)"
+    }
+  ],
+  "fixtures": {
+    "portable": {
+      "entry": "cargo nextest run --locked -p swactor-machine --test model_contract --test protocol_contract --no-tests fail; bash tools/swactor-machine/gates.sh portable (member wire); node --test apps/switchboard/src/resources_exec.test.mjs (browser framing)",
+      "combination": "Model and production codec v1; Linux tested; no kernel or live peer claim.",
+      "qualification": ".loop/archive/stage-29-runnable-gates-and-sensitivity.md#verification"
+    },
+    "store-vm": {
+      "entry": "WORKSPACE_VM_CONTRACT=store bash tools/swactor-machine/workspace-vm.sh",
+      "combination": "Non-root uid 1000, disposable Linux ext4/SQLite WAL; real owner process and controlled test effect driver. Not native enforcement.",
+      "qualification": ".loop/archive/stage-29-runnable-gates-and-sensitivity.md#verification"
+    },
+    "workspace-vm": {
+      "entry": "bash tools/swactor-machine/workspace-vm.sh",
+      "combination": "Isolated Linux x86-64 QEMU, cgroup v2, ext4/virtio and loop, Bubblewrap 0.13.1; native launcher/init v1, workspace Unix protocol v1. Current fixture exposes two NUMA nodes with one SMT core each."
+    },
+    "p06-service-vm": {
+      "entry": "bash tools/swactor-machine/gates.sh p06-service",
+      "combination": "Disposable x86-64 Linux KVM guest with 17 verified singleton guest-visible cores, cgroup v2, 1.5 GiB funded ext4/virtio pool and loop, native launcher/init v1 and workspace Unix protocol v1. Direct default Service admission. Virtual topology functional evidence, not independent physical-core performance.",
+      "qualification": ".loop/archive/stage-29-p06-native-service.md#direct-native-service"
+    },
+    "member-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=member bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Linux x86-64 systemd 262.2-1, delegated controllers, native launcher/init and workspace Unix v1."
+    },
+    "w05-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=w05 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with Prepare gated at each of eleven checkpoints, independent ledger and native inventory observations, and verified release after Terminate.",
+      "qualification": ".loop/archive/stage-29-w05-member-prepare-matrix.md#verification"
+    },
+    "m04-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m04 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack, separate fixture ext4 disks, counted trusted launcher invocations and independent ledger, journal, cgroup, mount and loop observations. No application transport."
+    },
+    "m08-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m08 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with the gated workspace crash owner holding Prepare after mount, Terminate committed while the setup is outstanding, the setup cancelled after gate release with no helper spawn, the mounted workspace reclaimed before release, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "m05-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m05 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with fixture-controlled Prepare and Busy cleanup, independent SQL and native observations, and a counted trusted launcher. No application transport."
+    },
+    "d02-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d02 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with a fixture-only trace barrier on the Running-phase COMMIT, a live trusted init, a pinned workspace mount, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "d03-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d03 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with a fixture-only trace barrier on the teardown-intent COMMIT, a live trusted init and workspace, automatic restart cleanup, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "d03c-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d03c SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with a fixture-only SQLite WAL-hook barrier after the teardown intent commits and before the reply, a live trusted init and workspace, restart fencing of the committed intent, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "d03d-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d03d SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with a paused workspace owner, a member killed after its own cgroup removal while the workspace Remove is blocked, a Remove admitted under the old epoch whose post-kill executor is not established, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "d03e-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d03e SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with the gated workspace crash owner, a member killed while the workspace Remove is held at the loop-settled checkpoint, the old request finishing after release with no member present, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "d03g-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d03g SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with the gated workspace crash owner held after unmount and before loop settlement: an unmounted workspace with the live backing image and the loop already autocleared at the member kill, the old request finishing the remaining removal with no member present, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. The retained-loop case is d03j-vm. No power cut or application transport."
+    },
+    "d03h-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d03h SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with the gated workspace crash owner held after the unlink checkpoint and before the journal seal, an empty native inventory at the member kill, the old request sealing with no member present, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "d03j-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d03j SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with the backing loop pinned across unmount so the workspace owner's image lease fails Busy, a failed teardown with the allocation still held, member SIGKILL, pin release, and a successful retry under the new epoch with independent SQL, cgroup and storage observations. No power cut or application transport."
+    },
+    "d03i-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d03i SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with a fixture-only WAL-hook barrier after the release COMMIT, a terminated instance with no resources held but no reply delivered, member SIGKILL, restart without duplicate release or replay, and independent SQL, cgroup, storage and counted-launcher observations. No power cut or application transport."
+    },
+    "d03f-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d03f SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with a fixture-only trace barrier on the removed-result COMMIT, a completed native removal before release, a member killed pre-COMMIT, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "d05-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d05 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Disposable systemd member with WAL VFS faults and deterministic workspace Remove reply barrier; independent SQL, kernel inventory and launch counts. The fixture captures and redelivers actual native release receipts after recovery and reuse. No power cut or application transport."
+    },
+    "m12-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m12 bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Disposable systemd member killed and restarted at each legal phase/setup-state cut with fixture-only dispatcher, prepare, ready and remove gates; independent SQL, cgroup, storage and counted-launcher snapshots bracket the fence and stale callbacks. No power cut or application transport."
+    },
+    "m07-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m07 bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Disposable systemd member with real cgroup, workspace and launcher paths. Eight failures run after a durable Create, including a replaced pool, a lowered cgroup RAM ceiling, a reduced effective CPU set, and a trusted PID 1 that withholds Ready. Independent snapshots witness the holds through verified native removal. No power cut or application transport."
+    },
+    "d06-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d06 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Disposable native/systemd member, retained workspace owner and storage, five invalid ledger inputs, and a distinct reader rebuilt from the Stage 02 schema-v1 ledger source with a positive v1 reopen control. Independent SQL, kernel and launcher observations."
+    },
+    "w07-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=w07 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with fixture-owned backing and bind replacements, independent SQL and kernel inventory, and counted trusted launcher invocations."
+    },
+    "d10-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d10 bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack, instrumented workspace fixture owner at deterministic checkpoints; no whole-guest power loss."
+    },
+    "transport-vm": {
+      "entry": "bash tools/swactor-machine/gates.sh transport",
+      "combination": "Shipped Linux Switchboard, pinned Iroh swactor/machine/1 over disposable identities; Dashboard JSON and v1 Exec stream, init and workspace v1; explicit unsupported-version cases."
+    },
+    "browser-vm": {
+      "entry": "bash tools/swactor-machine/gates.sh browser; follow tools/swactor-machine/qualification.md browser controls",
+      "combination": "Two isolated production Linux members and private relay; OMP app:auto managed WebKit, Dashboard same-origin local session with native backing on separate fixture disks."
+    },
+    "d09-vm": {
+      "entry": "bash tools/swactor-machine/gates.sh durability",
+      "combination": "QEMU/KVM 11.1.3 with Linux 7.1.12+x86-64, systemd 262.2-1, same pinned ext4 raw virtio disks, direct I/O with flush, host ext4 over PCIe NVMe. Host power remains on."
+    },
+    "d09-oracle": {
+      "entry": "cargo nextest run --locked -p swactor-machine --test member_contract -E 'test(=native_oracle::d09_receipt_distinguishes_core_labels_with_unchanged_siblings)' --no-tests fail",
+      "combination": "Standalone Linux receipt-oracle regression with unchanged sibling sets; no guest or power cut."
+    },
+    "t480-manual": {
+      "entry": "A1–A7 in the draft machine spec, only with separately authorized Switchboard connection",
+      "combination": "No host/version/transport combination qualified on the T480; do not substitute an isolated VM."
+    },
+    "m08b-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m08b SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with the member-spawned launcher gated after the sealed Prepare and before it execs the real launcher (post-spawn, pre-cgroup-entry and pre-Ready), Terminate committed while the setup is outstanding, the gate released so the same process execs the real launcher and reaches Ready, the late guest reclaimed by the cancelled setup, and independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "m09-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m09 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with two instances on separate cores, a pinned mount forcing Busy at the workspace unmount, a repeated Terminate issuing a fresh failed attempt, unrelated Exec and Inspect progress, and an explicit retry after unpin with independent SQL, cgroup, image, loop, mount and counted-launcher observations. No power cut or application transport."
+    },
+    "m09c-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m09c SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with two instances on separate cores, the target's cgroup.kill made unwritable so the member cannot stop the leaf, a repeated Terminate issuing a fresh failed attempt, unrelated Exec progress, and an explicit retry after restoring the control with independent SQL, cgroup, journal and counted-launcher observations. No power cut or application transport."
+    },
+    "m09d-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m09d SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with two instances on separate cores, a forced retained-loop removal boundary, a repeated Terminate issuing a fresh failed attempt, unrelated Exec progress, and an explicit retry after clearing the fault with independent SQL, cgroup, journal and counted-launcher observations. No power cut or application transport."
+    },
+    "m09e-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m09e SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with two instances on separate cores, a forced immutable-pool unlink-failure removal boundary, a repeated Terminate issuing a fresh failed attempt, unrelated Exec progress, and an explicit retry after clearing the fault with independent SQL, cgroup, journal and counted-launcher observations. No power cut or application transport."
+    },
+    "m09f-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m09f SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with two instances on separate cores, the target's empty cgroup leaf made unremovable by revoking write on the delegated parent, a repeated Terminate issuing a fresh failed attempt, unrelated Exec progress, and an explicit retry after restoring the parent with independent SQL, cgroup, journal and counted-launcher observations. No power cut or application transport."
+    },
+    "m09g-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m09g SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with a running unrelated instance plus a fixture-only delayed failing launcher: the target's setup fails before Ready while the controller revokes the delegated parent's write, so the teardown's empty-leaf removal also fails. Both diagnoses must stay durable through a repeated Terminate, unrelated Exec progress and an explicit retry. No power cut or application transport."
+    },
+    "m09h-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m09h SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with two running instances, the gated workspace owner blocked immediately before sealing a removal, and an immutable workspace WAL so the seal transaction fails. The native removal is already done while the CPU stays held; a repeated Terminate fails again and the unrelated instance Executes; restoring the WAL and retrying releases one CPU. No power cut or application transport."
+    },
+    "m09i-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m09i bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "The target's cgroup.events is unreadable to the member while the independent controller can observe the kernel emptying that cgroup. Two failed attempts preserve the allocation and prepared workspace; unrelated Exec progresses before explicit retry."
+    },
+    "m08c-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m08c SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with the member gated inside Launcher::start before any child exists (fixture-only launch gate), a Terminate committed at that point, then the late launcher child reclaimed. No power cut or application transport."
+    },
+    "m08e-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m08e SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with the member gated after the trusted init Ready and before ready settlement (fixture-only gate), a Terminate committed there, then the late ready settled and reclaimed. No power cut or application transport."
+    },
+    "l11-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=l11 SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with a standalone fixture init that answers a valid v1 Ready and then replies to the first Exec with an unframeable length prefix, plus a preserved copy of the real trusted init for in-place restoration. Independent SQL and native inventory; no power cut or application transport."
+    },
+    "l11-exec-gated-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=l11-exec-gated SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack as l11, but the fixture init sends Ready plus all but the last two bytes of an identical replay, then waits for Exec. Only then does it complete the replay and emit unframeable control. The member must publish Running and accept Exec before the replay completes, ignore the completed replay, and still diagnose the malformed frame. No power cut or application transport."
+    },
+    "p07-split-ready-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=p07-split-ready SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack as l11, but the fixture init sends Ready plus all but the last two bytes of an identical replay, waits for Exec, completes the replay, then returns ExecStarted and ExecFinished code 7 for that command. The completed replay must be ignored with framing preserved; losing the retained prefix cannot produce the exact terminal. No power cut or application transport."
+    },
+    "m08d-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m08d SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Same native/systemd stack with the real launcher and a live guest init gated before its Ready frame (feature-built init), a Terminate committed there, then the late Ready joined and reclaimed. No power cut or application transport."
+    },
+    "m08f-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=m08f SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "The native dispatcher pauses before spawning the setup worker. Terminate acknowledges cancellation before the worker starts; the workspace has no Prepare record and the launcher never runs."
+    },
+    "d02c-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d02c SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "The dispatcher pauses before spawning the setup worker after durable Create. The controller snapshots before SIGKILL, after death, and after terminal replay and Exec refusal, then authorizes admission of an unrelated instance."
+    },
+    "d02d-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d02d SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Independent SQL and native snapshots before and after SIGKILL at the pre-Create COMMIT barrier. The same token then creates a fresh instance that runs and terminates."
+    },
+    "d02e-vm": {
+      "entry": "SYSTEMD_VM_CONTRACT=d02e SYSTEMD_VM_DISK_DIR=/dev/shm bash tools/swactor-machine/systemd-vm.sh",
+      "combination": "Independent SQL and native snapshots before and after SIGKILL at the post-Create COMMIT/pre-reply barrier. After restart, terminal replay identifies the same instance, and the controller verifies release before authorizing an unrelated Create."
+    }
+  },
+  "cases": [
+    {
+      "id": "M01",
+      "status": "PASS",
+      "invariants": [
+        "I2",
+        "I3"
+      ],
+      "production": [
+        "crates/machine/src/model.rs::Bytes::new",
+        "crates/machine/src/model.rs::CreateRequest::new",
+        "crates/machine/src/model.rs::place",
+        "crates/machine/src/store/admission.rs::Ledger::create",
+        "crates/machine/src/service/owner.rs"
+      ],
+      "checks": [
+        "model_contract::m01_numeric_boundaries_and_empty_offer",
+        "store_contract::admission::service::m01_create_boundaries_preserve_ledger_and_dispatch",
+        "store_contract::admission::m05_replay_precedes_policy_and_only_a_commit_binds_the_token",
+        "store_contract::admission::service::history::m01_m15_seeded_strict_service_histories"
+      ],
+      "fixtures": [
+        "store-vm",
+        "portable"
+      ],
+      "required": "Empty offer; zero, negative and overflowing counts and bytes; invalid alignment and size; exact supported boundaries. Rejections change no revision, token, allocation or effect history.",
+      "observed": "Portable model checks plus the exact store-VM regression: 32 rejections spanning empty offer, signed bounds, invalid alignment and size left independent SQL metadata, token/allocation and intent tables unchanged and emitted no setup work. Reusing the rejected token at the minimum and maximum aligned exact fits committed exact bytes, two held siblings and one setup each. Coverage is the typed ingress, serialized decision and dispatch boundary; HTTP syntax and physical workspace funding are separate families.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-01-portable-placement.md",
+        ".loop/archive/stage-03-transactional-offer-create.md",
+        ".loop/archive/stage-08-implementation-conformance.md",
+        ".loop/archive/stage-29-m01-durable-boundaries.md"
+      ]
+    },
+    {
+      "id": "M02",
+      "status": "PASS",
+      "invariants": [
+        "I1"
+      ],
+      "production": [
+        "crates/machine/src/model.rs::CoreId::new",
+        "crates/machine/src/model.rs::Topology::new",
+        "crates/machine/src/model.rs::Offer::new",
+        "crates/machine/src/model.rs::place",
+        "crates/machine/src/linux/host.rs"
+      ],
+      "checks": [
+        "model_contract::m02_malformed_groups_are_not_admissible",
+        "model_contract::m02_equal_location_labels_sort_by_full_sibling_set",
+        "model_contract::m02_stale_group_and_pool_are_never_substituted",
+        "model_contract::m02_m03_small_snapshots_against_set_and_wide_integer_oracle",
+        "workspace_contract::host::workspace_vm_m07_l11_w07_refresh_real_host_without_restarting_member",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback"
+      ],
+      "fixtures": [
+        "portable",
+        "workspace-vm"
+      ],
+      "required": "Shuffled sparse IDs, mixed SMT widths, multiple packages/dies/NUMA nodes, offline/partial groups, overlapping logical CPU claims. Select deterministic whole disjoint groups and fail closed on overlap.",
+      "observed": "18,432 independent set/wide-integer comparisons covered sparse mixed-width groups across packages/dies, equal labels, incomplete/offline/undelegated siblings and malformed overlap. Native refresh matched kernel sibling files and restricted delegation. With two effective NUMA nodes, deliberately reversed offer input still yielded deterministic whole groups [0,1] then [2,3], matching independent sysfs, SQLite held rows and actual leaf cpusets. NUMA locality is not a placement policy.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-01-portable-placement.md",
+        ".loop/archive/stage-14-host-inventory-readiness.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md",
+        ".loop/archive/stage-29-m02-multi-numa-placement.md",
+        ".loop/archive/stage-29-atomic-publication/native/swactor-workspace-vm.PmlUVJK4/serial.log"
+      ]
+    },
+    {
+      "id": "M03",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I2",
+        "I5"
+      ],
+      "production": [
+        "crates/machine/src/model.rs::place",
+        "crates/machine/src/store/admission.rs::Ledger::create",
+        "crates/machine/src/store/lifecycle.rs::Ledger::cleanup_finished"
+      ],
+      "checks": [
+        "model_contract::m03_exact_fit_and_one_unit_over_each_effective_budget",
+        "model_contract::m03_checked_held_totals_and_corrupt_overlap",
+        "model_contract::m02_m03_small_snapshots_against_set_and_wide_integer_oracle",
+        "store_contract::admission::service::m03_exact_fit_and_overage_with_pending_and_failed_cleanup",
+        "store_contract::admission::m04_both_commit_orders_contend_for_each_last_resource",
+        "store_contract::admission::lifecycle::m09_cleanup_errors_and_partial_proofs_preserve_holds_until_explicit_retry",
+        "store_contract::admission::service::history::m01_m15_seeded_faulted_service_histories"
+      ],
+      "fixtures": [
+        "store-vm",
+        "portable"
+      ],
+      "required": "Exact fit and one additional core, aligned RAM page or workspace unit independently; correct resource refusal, no partial allocation; both Pending and failed cleanup count as held.",
+      "observed": "The independent portable oracle covered exact fit, one-unit overages and checked sums. Three fresh store-VM profiles exercised offer ceilings, enforceable host RAM, and each workspace ceiling with both Pending and durable failed-cleanup holds. All nine overages returned the matching resource refusal without a ledger mutation or setup dispatch; all three exact fits then accepted the same token and recorded exact bytes, the remaining whole sibling group and one setup intent/dispatch. This is decision, store and dispatch evidence with fixture-driven native completions.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-01-portable-placement.md",
+        ".loop/archive/stage-03-transactional-offer-create.md",
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stages-01-11-checkpoint-repair.md",
+        ".loop/archive/stage-29-m03-held-budget-boundaries.md"
+      ]
+    },
+    {
+      "id": "M04",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I2",
+        "I3",
+        "I5"
+      ],
+      "production": [
+        "crates/machine/src/store/admission.rs::Ledger::create",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/workspace/inventory/prepare.rs"
+      ],
+      "checks": [
+        "store_contract::admission::m04_both_commit_orders_contend_for_each_last_resource",
+        "store_contract::admission::service::ordered_history::m04_m06_ordered_service_histories",
+        "member_contract::systemd_m04_controller",
+        "member_contract::systemd_d10_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "m04-vm",
+        "d10-vm"
+      ],
+      "required": "Race two Creates for the last core, RAM and workspace separately, with spare cores for the byte bottlenecks; force both winners; loser has no token/CPU/image/launch.",
+      "observed": "Both commit orders passed for each of core, RAM and workspace limits, with two cores offered in the byte-bound schedules and both response owners retained. Every loser received the matching resource refusal without an allocation or native effect. Six pairs of running/released snapshots retained in host serial bind each winner ID to its SQL token, bytes, CPU and setup epoch/sequence, Prepare journal, funded image and loop/mount identities, cgroup events, cumulative launch count and confirmed removal.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-03-transactional-offer-create.md",
+        ".loop/archive/stage-08-implementation-conformance.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md",
+        ".loop/archive/stage-29-m04-native-contention.md",
+        ".loop/archive/stage-29-checkpoint-evidence/m04/serial.log",
+        ".loop/archive/stage-29-checkpoint-evidence/judge/m04-pairs.log"
+      ]
+    },
+    {
+      "id": "M05",
+      "status": "PASS",
+      "invariants": [
+        "I3"
+      ],
+      "production": [
+        "crates/machine/src/store/admission.rs::Ledger::create",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/store/lifecycle.rs",
+        "crates/machine/src/linux/member.rs"
+      ],
+      "checks": [
+        "store_contract::admission::m05_replay_precedes_policy_and_only_a_commit_binds_the_token",
+        "store_contract::admission::service::ordered_history::m04_m06_ordered_service_histories",
+        "member_contract::systemd_controller",
+        "member_contract::systemd_m05_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "member-vm",
+        "m05-vm"
+      ],
+      "required": "Overlap and repeat identical-token Creates; change rootfs, cores, RAM and workspace separately; replay in every phase under withdrawal, missing registration and unready host; correct a rejected request and reuse the token.",
+      "observed": "After an UnknownRootfs rejection preserved SQL and emitted no effects, two corrected identical-token requests with both response owners retained returned one acceptance and one replay of the same Pending instance. In all four real phases, withdrew the offer, then hid the fixture rootfs and refreshed to Unready; fresh tokens were refused while replay kept the original instance, and changing each request field conflicted. Retained SQL and native observations show unchanged revisions, immutable allocation and operation rows across each replay barrier, one setup and one launch overall, held backing until verified removal. Store transitions separately cover absent registration, changed rootfs generation and terminal reopen.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-03-transactional-offer-create.md",
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stage-08-implementation-conformance.md",
+        ".loop/archive/stage-19-production-linux-member-lifecycle.md",
+        ".loop/archive/stage-29-m05-native-token-replay.md",
+        ".loop/archive/stage-29-m05-refresh-order/swactor-systemd-vm.CiS0Jg1M/serial.log",
+        ".loop/archive/stage-29-checkpoint-evidence/m05/serial.log"
+      ]
+    },
+    {
+      "id": "M06",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I2",
+        "I5"
+      ],
+      "production": [
+        "crates/machine/src/store/admission.rs::Ledger::put_offer",
+        "crates/machine/src/store/admission.rs::Ledger::create",
+        "crates/machine/src/store/lifecycle.rs",
+        "crates/machine/src/service/owner.rs"
+      ],
+      "checks": [
+        "store_contract::admission::m06_offer_cas_and_create_observe_a_whole_committed_policy",
+        "store_contract::admission::m06_held_accounting_uses_typed_pool_identity",
+        "store_contract::admission::lifecycle::m06_release_does_not_reoffer_a_withdrawn_core",
+        "store_contract::admission::service::ordered_history::m04_m06_ordered_service_histories",
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "member-vm"
+      ],
+      "required": "Two Put calls at one revision with each winner; Put/Create both orderings; withdraw a held core and lower budget beneath holds; terminate, verify no implicit re-offer, then explicitly re-offer.",
+      "observed": "Both CAS winners and both transaction orders see a whole policy, including overlapping service withdrawal/Create and lost acknowledgment; exact holds unchanged under shrink. Typed pool identity regression distinguishes equivalent paths from a changed inode. Real ledger termination/release leaves the core unavailable until Put; systemd corroborates running withdrawal without reallocation and final native removal.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-03-transactional-offer-create.md",
+        ".loop/archive/stage-03-checkpoint-repair.md",
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stage-08-implementation-conformance.md",
+        ".loop/archive/stage-19-production-linux-member-lifecycle.md"
+      ]
+    },
+    {
+      "id": "M07",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I2",
+        "I3",
+        "I4",
+        "I5"
+      ],
+      "production": [
+        "crates/machine/src/service/refresh.rs",
+        "crates/machine/src/store/lifecycle.rs::Ledger::setup_finished",
+        "crates/machine/src/linux/host.rs",
+        "crates/machine/src/linux/launch.rs::prepare",
+        "crates/machine/src/linux/workspace/inventory/prepare.rs"
+      ],
+      "checks": [
+        "store_contract::admission::lifecycle::m07_setup_requires_matching_live_init_limits_and_funded_workspace",
+        "store_contract::admission::service::m07_l11_refresh_orders_probes_without_changing_held_allocations",
+        "workspace_contract::host::workspace_vm_m07_l11_w07_refresh_real_host_without_restarting_member",
+        "workspace_contract::prepare::workspace_vm_w05_checkpoint_faults_preserve_partial_identity_for_verified_remove",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "member_contract::systemd_m07_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "m07-vm"
+      ],
+      "required": "Change ceiling, topology and pool between commit and launch; finish overlapping refreshes in reverse; fail each setup stage while verifying no substitution, Running transition or premature release.",
+      "observed": "Overlapping service probes finished in reverse order without overwriting newer readiness or resizing holds. In the native systemd matrix a committed request retained its exact resources when memory.max fell below admitted RAM, the effective CPU set excluded the held core, or the registered pool path was replaced. The eight cuts also covered missing launcher, denied member mount handoff, denied leaf creation, launcher child exit, and a trusted PID 1 that received Hello but never produced Ready. The controller verified the failed receipt identities, charged resources through the Remove barrier, one release and empty native inventory; the member verified terminal replay and Exec refusal. In the launch VM, after each rootfs generation, PID limit and pool binding refusal, the controller independently observed no target cgroup, workspace journal row, image or mount, and unchanged loop bindings before the next attempt or Remove. Separate checks cover bad swap readback without guest entry and partial Prepare faults including funding/format/mount/handoff checkpoints followed by verified removal.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stage-11-fund-prepare-workspaces.md",
+        ".loop/archive/stage-14-host-inventory-readiness.md",
+        ".loop/archive/stage-15-enforced-launch.md",
+        ".loop/archive/stages-01-15-checkpoint-repair.md",
+        ".loop/archive/stage-29-m07-setup-boundaries.md",
+        ".loop/archive/judge-repair-3.md",
+        ".loop/archive/stage-29-m07-native-matrix.md",
+        ".loop/archive/judge-repair-4/workspace/swactor-workspace-vm.nmKJSEXI/"
+      ]
+    },
+    {
+      "id": "M08",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I5",
+        "I6"
+      ],
+      "production": [
+        "crates/machine/src/model/lifecycle.rs::transition_phase",
+        "crates/machine/src/store/lifecycle.rs::Ledger::terminate",
+        "crates/machine/src/store/lifecycle.rs::Ledger::setup_finished",
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/teardown.rs"
+      ],
+      "checks": [
+        "model_contract::m08_m10_lifecycle_cannot_resurrect_or_release_on_partial_evidence",
+        "store_contract::admission::lifecycle::m08_ready_terminate_and_setup_settlement_are_ordered",
+        "store_contract::admission::lifecycle::m08_cancel_before_effect_and_init_loss_before_ready_do_not_resurrect",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "member_contract::systemd_m08_controller",
+        "member_contract::systemd_d10_controller",
+        "member_contract::systemd_m08b_controller",
+        "member_contract::systemd_m08c_controller",
+        "member_contract::systemd_m08e_controller",
+        "member_contract::systemd_m08d_controller",
+        "member_contract::systemd_m08f_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "portable",
+        "workspace-vm",
+        "m08-vm",
+        "d10-vm",
+        "m08b-vm",
+        "m08c-vm",
+        "m08e-vm",
+        "m08d-vm",
+        "m08f-vm"
+      ],
+      "required": "Terminate before dispatch, during Prepare, after mount, before/after helper spawn, and immediately before/after Ready; inject duplicate, delayed, old-epoch, wrong-instance and superseded completion.",
+      "observed": "Portable/store covers both Ready/Terminate orders, cancellation, and late, duplicate, stale and wrong-source results. Native cuts cover mounted Prepare, before launcher spawn, after spawn before launcher exec, live init before Ready, and after trusted Ready before settlement. Late work remained charged through creator settlement and confirmed removal; D10 also saw an accepted old Prepare finish before Fence. In M08F the dispatcher was paused before spawning the setup worker. The Terminate reply witnessed cancellation publication before releasing the dispatcher. Setup settled cancelled with zero launches, and the workspace tombstone had no Prepare history.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stage-18-native-teardown-coordination.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md",
+        ".loop/archive/stage-29-m08-terminate-prepare.md",
+        ".loop/archive/stage-29-m08b-post-spawn.md",
+        ".loop/archive/stage-29-m08c-pre-spawn/",
+        ".loop/archive/stage-29-m08e-ready-race/",
+        ".loop/archive/stage-29-m08d-init-pre-ready/",
+        ".loop/archive/stage-29-native-boundary-repair.md"
+      ]
+    },
+    {
+      "id": "M09",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I5",
+        "I8",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/store/lifecycle.rs::Ledger::terminate",
+        "crates/machine/src/store/lifecycle.rs::Ledger::cleanup_finished",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/teardown.rs::cleanup",
+        "crates/machine/src/linux/workspace/inventory/remove.rs"
+      ],
+      "checks": [
+        "store_contract::admission::lifecycle::m09_cleanup_errors_and_partial_proofs_preserve_holds_until_explicit_retry",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "workspace_contract::remove::workspace_vm_w06_busy_mount_loop_and_image_require_explicit_remove_retry",
+        "member_contract::systemd_controller",
+        "member_contract::systemd_d10_controller",
+        "member_contract::systemd_m09_controller",
+        "member_contract::systemd_m09c_controller",
+        "member_contract::systemd_m09d_controller",
+        "member_contract::systemd_m09e_controller",
+        "member_contract::systemd_m09f_controller",
+        "member_contract::systemd_m09g_controller",
+        "member_contract::systemd_m09h_controller",
+        "member_contract::systemd_m09i_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "member-vm",
+        "d10-vm",
+        "m09-vm",
+        "m09c-vm",
+        "m09d-vm",
+        "m09e-vm",
+        "m09f-vm",
+        "m09g-vm",
+        "m09h-vm",
+        "m09i-vm"
+      ],
+      "required": "Fail each teardown step; repeat Terminate during the attempt and after it fails; require held ownership and separate startup/cleanup diagnoses while unrelated Inspect/Create/Exec progress.",
+      "observed": "Store covers partial/wrong proof, coalesced Terminate, explicit retry and stale receipt refusal. Native faults cover cgroup.kill denial, denial opening cgroup.events after kill, empty-leaf unlink denial, busy unmount, retained-loop image lease, image unlink denial, and a failed workspace remove-seal commit after native absence. M09I independently observed the target leaf empty while both attempts failed to open cgroup.events, with no workspace Remove and capacity still held; the sibling executed and explicit retry released ownership. The failed-launch variant retained both startup and cleanup diagnoses and refused a third Create for capacity while unrelated Exec progressed.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stage-12-remove-fence-recover-workspaces.md",
+        ".loop/archive/stage-18-native-teardown-coordination.md",
+        ".loop/archive/stage-19-checkpoint-repair.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md",
+        ".loop/archive/stage-29-m09-busy-remove.md",
+        ".loop/archive/stage-29-m09c-cgroup-denied/",
+        ".loop/archive/stage-29-m09-remaining-boundaries/",
+        ".loop/archive/stage-29-m09f-empty-leaf-remove/",
+        ".loop/archive/stage-29-m09g-failed-setup-diagnoses/",
+        ".loop/archive/stage-29-m09h-workspace-seal/",
+        ".loop/archive/stage-29-native-boundary-repair.md"
+      ],
+      "variants": "Member-removal faults at kill, cgroup emptiness observation, leaf removal, unmount, retained-loop lease, image unlink and durable workspace confirmation. Also covers simultaneous startup and cleanup failures."
+    },
+    {
+      "id": "M10",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I3",
+        "I5"
+      ],
+      "production": [
+        "crates/machine/src/store/lifecycle.rs::Ledger::cleanup_finished",
+        "crates/machine/src/store.rs::Ledger::open",
+        "crates/machine/src/linux/teardown.rs::cleanup"
+      ],
+      "checks": [
+        "store_contract::admission::service::m10_rejected_release_receipt_frees_the_lane_and_allows_explicit_retry",
+        "store_contract::admission::lifecycle::m10_release_commit_error_never_grants_capacity_before_reopen",
+        "store_contract::admission::lifecycle::m08_ready_terminate_and_setup_settlement_are_ordered",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "member_contract::systemd_d09_controller",
+        "member_contract::systemd_d05_controller",
+        "machine::resources_browser::two_member_browser_fixture"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "d09-vm",
+        "d05-vm",
+        "browser-vm"
+      ],
+      "required": "After confirmed native absence, reject release COMMIT or return an ambiguous result; resolve durable state before reuse, then deliver duplicate completion after eventual release and retain original token/allocation.",
+      "observed": "Native removal preceded one-shot WAL write, sync and full faults; unresolved owners refused admission. After member death, write and full reopened with the hold intact, while sync reopened as Terminated. Redelivering the actual original cleanup receipt for all three faults and the retry receipt for both rollbacks left revision, token, allocation and the one durable removal unchanged while a Running successor used the sole offered core. A third Create was refused without a row. A definite release rollback keeps the allocation and intent, frees the cleanup lane for sibling work, and exposes retryable settlement instead of lost ownership. Explicit Terminate re-dispatches the same durable intent once. Superseded receipts cannot settle it while the retry is queued or active. The native launch fixture and the two-member Resources browser regression observed verified native absence before retry, the held CPU at rollback, and exactly one release after explicit retry.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stage-18-native-teardown-coordination.md",
+        ".loop/archive/stage-29-d05-native.md",
+        ".loop/archive/stage-28-power-loss-durability.md",
+        ".loop/archive/stage-29-m10-native-duplicate.md",
+        ".loop/archive/judge-repair-m10-lane-l05.md",
+        ".loop/archive/judge-repair-2.md",
+        ".loop/archive/judge-repair-3.md",
+        ".loop/archive/judge-repair-4.md",
+        ".loop/archive/stage-29-m09-busy-remove.md"
+      ]
+    },
+    {
+      "id": "M11",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I5",
+        "I8"
+      ],
+      "production": [
+        "crates/machine/src/service.rs::Service::exec",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/protocol/init.rs",
+        "crates/machine/src/linux/init.rs",
+        "crates/machine/src/linux/launch/execute.rs"
+      ],
+      "checks": [
+        "store_contract::admission::service::m11_exec_one_lease_and_output_credit_never_blocks_termination",
+        "store_contract::admission::service::m11_exec_owner_loss_releases_only_after_verified_teardown",
+        "store_contract::admission::service::m11_init_loss_without_a_command_enters_teardown",
+        "protocol_contract::init::p05_p07_delayed_frames_and_binary_output_cannot_mutate_another_command",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "swactor_machine::linux::launch::execute::tests::p07_active_replay_does_not_preempt_original_terminal",
+        "member_contract::systemd_d10_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "portable",
+        "workspace-vm",
+        "d10-vm"
+      ],
+      "required": "Race Execs and Exec/Terminate in both orderings; duplicate active, completed and lost-ack sequence; deliver old completion under a newer lease; distinguish ordinary command failure and init death.",
+      "observed": "Service serial lease decisions admit one contender, reject after Terminate, retain the earlier lease until settlement, preserve newer lease under old-owner drop, and distinguish exit 7 from init-loss teardown. Production codec ignores old cancel/start/output/terminal and duplicate IDs under a newer lease. Real PID 1 rejects active, old and failed ID replays and guest marker records one effect; repaired supervisor preserves the original terminal under active-ID replay. D10 independently observed exec cancellation and command death without accidental instance termination, and concurrent durable Terminate.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-05-service-dispatch.md",
+        ".loop/archive/stages-01-11-checkpoint-repair.md",
+        ".loop/archive/stage-16-guest-command-ownership.md",
+        ".loop/archive/stages-16-17-checkpoint-repair.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md",
+        ".loop/archive/stage-27-application-browser-gate.md"
+      ]
+    },
+    {
+      "id": "M12",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I4",
+        "I5",
+        "I6"
+      ],
+      "production": [
+        "crates/machine/src/store/lifecycle.rs::Ledger::reconcile_epoch",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/workspace/owner.rs"
+      ],
+      "checks": [
+        "store_contract::admission::service::recovery::m12_fence_before_admission_then_reconcile_all_held_phases_without_replay",
+        "store_contract::admission::service::history::m01_m15_seeded_faulted_service_histories",
+        "member_contract::systemd_controller",
+        "member_contract::systemd_d02_controller",
+        "member_contract::systemd_m12_controller",
+        "member_contract::systemd_d10_controller",
+        "member_contract::systemd_d09_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "member-vm",
+        "d02-vm",
+        "d10-vm",
+        "d09-vm",
+        "m12-vm"
+      ],
+      "required": "Restart from all phases with each legal absent, partial, outstanding and settled setup state; deliver old callbacks; fence before admitting, reclaim possible effects without replay, and hold unknowns.",
+      "observed": "Sixteen real member-death cuts cover Pending with undispatched, journal-accepted, mounted and native-Ready-unrecorded setup; Running with live Exec; ShuttingDown with outstanding or settled setup, including a settled cancellation with prepared backing at journal step 11; and Terminated with cancelled, failed or ready setup. Both epochs advanced on restart. At gated cuts the fence waited for the old creator, preserving ledger revision and phase and refusing admission. Fixture-built old-epoch setup and Exec callbacks changed no status or revision and did not revive the old instance; stopping-ready used a Cancelled callback, not a captured Ready. Every case ran one sibling on the same offered core set; the pinned old workspace stayed charged until verified removal after an explicit retry.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-06-restart-durability.md",
+        ".loop/archive/stages-01-11-checkpoint-repair.md",
+        ".loop/archive/stage-19-production-linux-member-lifecycle.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md",
+        ".loop/archive/stage-28-power-loss-durability.md",
+        ".loop/archive/stage-29-d02-trusted-ready.md",
+        ".loop/archive/stage-29-m12-native-restart.md",
+        ".loop/archive/judge-repair-m10-lane-l05.md",
+        ".loop/archive/judge-repair-2.md"
+      ]
+    },
+    {
+      "id": "M13",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I5",
+        "I8"
+      ],
+      "production": [
+        "crates/machine/src/service.rs",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/service/work.rs",
+        "crates/machine/src/linux/member.rs"
+      ],
+      "checks": [
+        "store_contract::admission::service::m13_new_work_saturation_does_not_lose_completion_control_or_status",
+        "store_contract::admission::service::m13_elapsed_budget_or_missing_native_owner_never_proves_absence",
+        "store_contract::admission::service::m14_settled_setup_rollback_frees_the_lane_and_retries_without_relaunch",
+        "store_contract::admission::service::m13_all_reserved_capacity_held_refuses_admission_without_a_row_and_keeps_control",
+        "store_contract::admission::service::m11_exec_owner_loss_releases_only_after_verified_teardown",
+        "store_contract::admission::service::history::m01_m15_seeded_faulted_service_histories",
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "member-vm"
+      ],
+      "required": "Lose Create/Terminate replies and Exec output owners at every boundary; saturate setup/new-work/output while losing/coalescing wakes, pausing workers and jumping wall clock against monotonic deadlines; preserve intent, reserves and ownership.",
+      "observed": "Fixed/seeded service schedules drop Create and Terminate reply owners, drop the Exec output owner before settlement, and hold a dropped native setup owner. Setup, cleanup and Exec completion permits are occupied simultaneously: Create is then refused Busy with no row, token or revision change, a repeated Terminate joins the existing intent instead of multiplying cleanup, and status/control still answer. A six-hour monotonic jump releases nothing and resets no decision; the original absolute budget still expires exactly. Every producer enqueues then notifies and the owner drains queues rather than permits, so a permit consumed by an idle drain cannot strand work; the completion arriving after that idle drain alone wakes the owner and admits the next lease. Settlement restores one lane at a time, and the final state returns to zero held CPUs with a fresh admission. A settled setup receipt whose SQL row is rolled back frees the setup lane for unrelated admission, keeps the allocation held, and is re-settled by an explicit Terminate without relaunching the creator.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-05-service-dispatch.md",
+        ".loop/archive/stages-01-11-checkpoint-repair.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md",
+        ".loop/archive/stage-29-m13-reserved-capacity-and-deadlines.md",
+        ".loop/archive/judge-repair-4.md"
+      ]
+    },
+    {
+      "id": "M14",
+      "status": "PASS",
+      "invariants": [
+        "I5",
+        "I8"
+      ],
+      "production": [
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/store/lifecycle.rs::Ledger::cleanup_finished"
+      ],
+      "checks": [
+        "store_contract::admission::service::recovery::m14_permanently_unsettled_cleanup_does_not_timeout_or_block_unrelated_setup",
+        "store_contract::admission::service::m14_settled_setup_rollback_frees_the_lane_and_retries_without_relaunch",
+        "store_contract::admission::service::recovery::m12_fence_before_admission_then_reconcile_all_held_phases_without_replay",
+        "store_contract::admission::service::history::m01_m15_seeded_faulted_service_histories",
+        "model_contract::ownership::m15_ownership_reachable_states_and_conditional_progress"
+      ],
+      "fixtures": [
+        "store-vm",
+        "portable",
+        "workspace-vm"
+      ],
+      "required": "Generated finite-failure schedules with healthy dependencies and explicit retry, and permanently unsettled operation under virtual time; release exactly once in fair runs, retain ownership indefinitely when unsettled.",
+      "observed": "Faulted 1,000 × 128 production-service/SQLite histories assert per-barrier identity, releases and healthy disposal with no stranded holds; receipt-driven cleanup explicitly retried. Fixed service schedule advances past a virtual week while held, unchanged and observable; unrelated setup completes. Exhausted independent model checks conditional progress only with stable storage, worker settlement, fair runnable scheduling and required caller retries, and allows permanent unsettled stutter without release. A settled setup receipt that fails to persist is retained and re-settled by an explicit retry, never by a relaunch, and cleanup then releases exactly once.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-06-restart-durability.md",
+        ".loop/archive/stage-07-finite-ownership.md",
+        ".loop/archive/stage-08-implementation-conformance.md",
+        ".loop/archive/stages-01-11-checkpoint-repair.md",
+        ".loop/archive/judge-repair-4.md"
+      ]
+    },
+    {
+      "id": "M15",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I2",
+        "I3",
+        "I4",
+        "I5",
+        "I6"
+      ],
+      "production": [
+        "crates/machine/src/model.rs",
+        "crates/machine/src/store/admission.rs",
+        "crates/machine/src/store/lifecycle.rs",
+        "crates/machine/src/service/owner.rs"
+      ],
+      "checks": [
+        "model_contract::ownership::m15_ownership_reachable_states_and_conditional_progress",
+        "store_contract::admission::service::history::m01_m15_seeded_strict_service_histories",
+        "store_contract::admission::service::history::m01_m15_seeded_faulted_service_histories",
+        "store_contract::admission::service::ordered_history::m04_m06_ordered_service_histories",
+        "store_contract::admission::service::ordered_history::ordered_checker_calibration"
+      ],
+      "fixtures": [
+        "store-vm",
+        "portable",
+        "workspace-vm"
+      ],
+      "required": "Exhaust each declared finite configuration with separate intent/effect/result/fence/release, duplicate starts, stale owners and partial/lost results; assert I1–I6 and dispatch uniqueness, prove conditional fair progress and independently compare production histories and representative/counterexample replays.",
+      "observed": "Repaired BFS exhausted four fault-focused configurations (two instances, three tokens, two sibling groups, old/current/replacement epochs), 1,139,512 states and 20,811,929 edges, checking stale and post-teardown Ready, old work and conditional progress. Separate production service/SQLite strict and faulted campaigns each passed 1,000 × 128 with 33 semantic replays per lane, plus eight overlapping schedules and checker calibration. No model counterexample arose; illegal checker histories and fixed race regressions were retained. Effect receipts are test-owned, not native enforcement evidence.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-07-finite-ownership.md",
+        ".loop/archive/stage-08-implementation-conformance.md",
+        ".loop/archive/stages-01-11-checkpoint-repair.md"
+      ]
+    },
+    {
+      "id": "D01",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I5",
+        "I6"
+      ],
+      "production": [
+        "crates/machine/src/store.rs::Ledger::install",
+        "crates/machine/src/store.rs::Ledger::open",
+        "crates/machine/src/store/admission.rs::Ledger::create",
+        "crates/machine/src/linux/member.rs"
+      ],
+      "checks": [
+        "store_contract::d01_concurrent_install_and_real_owner_death",
+        "store_contract::d01_reopen_preserves_ordered_revisions_and_checks_epoch_exhaustion",
+        "store_contract::admission::d04_committed_token_survives_lost_reply_and_owner_death"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm"
+      ],
+      "required": "Race concurrent first startups and refuse the excluded owner; kill the holder, reacquire ownership, verify UUID, ordered revisions, token and allocation persist.",
+      "observed": "Two first-install contenders released together: one committed holder and one explicit rejection, nonempty WAL and real SIGKILL, then same UUID/offer and advanced only owner epoch. Separate reopen checks large exact revisions/epoch exhaustion; repaired D04 worker death captured and preserved token ID, exact bytes, held CPUs and complete setup tuple before death and after reopen/replay. Ownership evidence is at the real ledger boundary, not a native launcher benchmark.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-02-durable-store.md",
+        ".loop/archive/stage-03-transactional-offer-create.md",
+        ".loop/archive/stage-03-checkpoint-repair.md"
+      ]
+    },
+    {
+      "id": "D02",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I4",
+        "I5",
+        "I6"
+      ],
+      "production": [
+        "crates/machine/src/store/admission.rs::Ledger::create",
+        "crates/machine/src/store/lifecycle.rs::Ledger::setup_finished",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/member.rs"
+      ],
+      "checks": [
+        "store_contract::admission::persistence::d02_d03_sigkill_at_real_create_ready_terminate_and_release_boundaries",
+        "member_contract::systemd_controller",
+        "member_contract::systemd_d02_controller",
+        "member_contract::systemd_d10_controller",
+        "member_contract::systemd_d09_controller",
+        "member_contract::systemd_d02c_controller",
+        "member_contract::systemd_d02d_controller",
+        "member_contract::systemd_d02e_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "member-vm",
+        "d02-vm",
+        "d10-vm",
+        "d09-vm",
+        "d02c-vm",
+        "d02d-vm",
+        "d02e-vm"
+      ],
+      "required": "Actual owner death before/after Create COMMIT, committed-before-dispatch, after native setup before persistence, and after trusted Ready before Running commit; independently compare SQL and native resources through recovery.",
+      "observed": "Real member deaths cover pre/post-Create COMMIT, durable Create before dispatch and trusted Ready before Running COMMIT; D10 also cut after sealed Prepare before reply. D02D read neither allocation nor token before or after death, and retry created one fresh instance. D02C/E observed the same pending setup, CPU hold and empty native inventory across death; on restart they saw a cancelled old setup and exactly one verified removal, terminal token replay, refusal to Exec and zero launches through the controller-acknowledged recovery snapshot. A sibling then ran with the only launch. At the trusted-Ready cut, the live init and funded storage were witnessed before death; restart held the allocation with a pinned old workspace while a sibling ran on the other core. Explicit retry reclaimed both without replay.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-06-restart-durability.md",
+        ".loop/archive/stage-19-production-linux-member-lifecycle.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md",
+        ".loop/archive/stage-28-power-loss-durability.md",
+        ".loop/archive/stage-29-d02-trusted-ready.md",
+        ".loop/archive/stage-29-d02-recovery-snapshot-repair.md"
+      ]
+    },
+    {
+      "id": "D03",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I5",
+        "I6",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/store/lifecycle.rs::Ledger::terminate",
+        "crates/machine/src/store/lifecycle.rs::Ledger::cleanup_finished",
+        "crates/machine/src/linux/teardown.rs::cleanup",
+        "crates/machine/src/linux/workspace/inventory/remove.rs"
+      ],
+      "checks": [
+        "store_contract::admission::persistence::d02_d03_sigkill_at_real_create_ready_terminate_and_release_boundaries",
+        "workspace_contract::crash::workspace_vm_d07_remove_process_crash_matrix",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "member_contract::systemd_d03_controller",
+        "member_contract::systemd_d03c_controller",
+        "member_contract::systemd_d03d_controller",
+        "member_contract::systemd_d03e_controller",
+        "member_contract::systemd_d03f_controller",
+        "member_contract::systemd_d03g_controller",
+        "member_contract::systemd_d03h_controller",
+        "member_contract::systemd_d03i_controller",
+        "member_contract::systemd_d03j_controller",
+        "member_contract::systemd_d10_controller",
+        "member_contract::systemd_d09_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "d03-vm",
+        "d03c-vm",
+        "d03d-vm",
+        "d03e-vm",
+        "d03f-vm",
+        "d03g-vm",
+        "d03h-vm",
+        "d03i-vm",
+        "d03j-vm",
+        "d10-vm",
+        "d09-vm"
+      ],
+      "required": "Kill owner before/after teardown-intent COMMIT, after kill/empty cgroup, after unmount, loop detach and unlink, and before/after release COMMIT; observe whole old/new state and verify absence plus creator fencing before release.",
+      "observed": "Eight-cut SQL fixture includes before/after real Terminate and Release COMMIT, with synthetic absence. The native teardown-intent cut executed the teardown INSERT in epoch 2 and blocked at that transaction's COMMIT with a live init, one funded image, loop and ext4 mount, and launcher count 1. After unit SIGKILL the ledger still read Running at the same revision with the setup receipt ready and no teardown operation; the image, loop and mount survived and nothing relaunched. Restart advanced the epoch, created one teardown (epoch 3, sequence 2) and completed it as removed with workspace remove step 5, no held CPUs and empty loops; the token replayed at Terminated and Exec was refused. The committed-intent cut committed the teardown intent (epoch 2, sequence 2, revision 4) and blocked in the SQLite WAL hook before the reply; after SIGKILL the ledger still read shutting_down with that intent unsettled, storage identity unchanged and no relaunch. Restart fenced the old intent as failed and completed one fresh teardown (epoch 3, sequence 3) as removed with remove step 5, no held CPUs and empty loops; replay and Exec refusal passed again. The post-empty-cgroup cut paused the workspace owner, terminated the instance, and confirmed the member had removed the cgroup with the intent committed and the workspace still prepared; after SIGKILL the same ledger state and workspace identity survived. The final journal records a Remove admitted under epoch 2, sequence 2; at the cut the paused daemon had no Remove entry, so the retained evidence does not distinguish old-request completion from fence journal recovery. Restart fenced the intent as failed and verified absence through one fresh teardown (epoch 3, sequence 3) removed with remove step 5, no held CPUs and empty loops. The loop-settled cut gated the workspace owner after the unmount and loop-detach checkpoints; kernel and member-ledger witnesses showed the mount and loop gone, the backing image live, the cgroup absent, the intent unsettled and the CPU held. After killing the member and releasing the gate with no member present, the old request sealed the removal (journal state 4, remove step 5, image and mountpoint gone) while the ledger intent stayed unsettled and the CPU held; restart then fenced the intent as failed and released once after the fresh teardown. The unmounted cut gated the workspace owner after the unmount checkpoint but before the image lease: the full oracle read journal state 3 with remove step 2, the mount gone, the backing image live and the loop already autocleared, while the ledger read shutting_down with the intent unsettled, the CPU held and launcher count 1. After killing the member and releasing the gate with no member present, the old request sealed the removal (state 4, step 5); restart fenced the intent failed and released once after a fresh teardown. The unlinked cut gated the workspace owner after the unlink checkpoint and before the journal seal: journal state 3 with remove step 5, no image, mount, mountpoint or loop and an empty native inventory, while the ledger read shutting_down with the intent unsettled, the CPU held and launcher count 1. After killing the member and releasing the gate with no member present, the old request sealed the removal (state 4); restart fenced the intent failed and released once after a fresh teardown. The post-release-COMMIT cut delivered no reply after the release committed: the instance was already terminated with one removed teardown, no held CPUs and an empty native inventory, journal state 4 / step 5 and launcher count 1. SIGKILL left that state unchanged; restart replayed Terminated without changing the state revision, adding a removal, relaunching or releasing twice. The pre-release-COMMIT cut blocked the removed-result transaction before its COMMIT with all native resources already removed (journal state 4, remove step 5, empty native inventory) while the ledger still read shutting_down with the intent unsettled and the CPU held; SIGKILL left that state unchanged. Restart settled the old intent failed and completed one fresh teardown removed, releasing only after the verified absence. Workspace SIGKILL matrix separately covers Remove checkpoints. Native trigger rollback after verified absence retained the CPU. D10 kills the member after sealed Remove but before member release; D09 whole-guest cuts include acknowledged Terminate, after unlink, sealed removal and durable release. The retained-loop cut pinned the backing loop across unmount, so the workspace image lease failed Busy and the teardown settled failed with CPU and image held; the journal recorded remove step 2 with the failure. After member SIGKILL and pin release the loop autocleared; restart retried the removal under epoch 3, cleared the failure, sealed state 4 / step 5, recorded one new removed teardown and released once.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-06-restart-durability.md",
+        ".loop/archive/stage-13-workspace-crash-proof.md",
+        ".loop/archive/stage-18-native-teardown-coordination.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md",
+        ".loop/archive/stage-28-power-loss-durability.md",
+        ".loop/archive/stage-29-d03-teardown-intent.md",
+        ".loop/archive/stage-29-d03-committed-intent.md",
+        ".loop/archive/stage-29-d03-post-cgroup.md",
+        ".loop/archive/stage-29-d03-loop-settled.md",
+        ".loop/archive/stage-29-d03-unmounted.md",
+        ".loop/archive/stage-29-d03-unlinked.md",
+        ".loop/archive/stage-29-d03-release.md",
+        ".loop/archive/stage-29-d03-release-committed.md",
+        ".loop/archive/stage-29-d03-retained-loop.md"
+      ]
+    },
+    {
+      "id": "D04",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I6"
+      ],
+      "production": [
+        "crates/machine/src/store/admission.rs::Ledger::create",
+        "crates/machine/src/store.rs::Ledger::open",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/member.rs"
+      ],
+      "checks": [
+        "store_contract::admission::d04_committed_token_survives_lost_reply_and_owner_death",
+        "store_contract::admission::m05_replay_precedes_policy_and_only_a_commit_binds_the_token",
+        "member_contract::systemd_controller",
+        "member_contract::systemd_d09_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "member-vm",
+        "d09-vm"
+      ],
+      "required": "Drop successful Create response, actually kill/restart, replay identical and changed requests including after termination; retain one launch, immutable allocation, and terminal token.",
+      "observed": "Real member dropped its committed reply unread after a separately identified Running instance, then died by systemd SIGKILL. SQL and native snapshots across death/restart preserve the immutable physical-core allocation and backing while cleanup is Busy. Identical and four changed requests were checked both held and terminal: same ID/phase or TokenConflict, unchanged revisions, no second setup/launch and no lost terminal token. Unrelated Exec succeeded on the other core while the old allocation was held. Explicit retry confirmed cleanup before release.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-03-checkpoint-repair.md",
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stage-06-restart-durability.md",
+        ".loop/archive/stage-19-production-linux-member-lifecycle.md",
+        ".loop/archive/stage-29-d04-lost-create-response.md",
+        ".loop/archive/stage-29-checkpoint-evidence/d04/serial.log",
+        ".loop/archive/stage-28-power-loss-durability.md"
+      ]
+    },
+    {
+      "id": "D05",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I5",
+        "I6"
+      ],
+      "production": [
+        "crates/machine/src/store/admission.rs::Ledger::create",
+        "crates/machine/src/store/lifecycle.rs::Ledger::cleanup_finished",
+        "crates/machine/src/store.rs::Ledger::open",
+        "crates/machine/src/service/owner.rs"
+      ],
+      "checks": [
+        "store_contract::admission::persistence::d05_wal_faults_never_publish_partial_create_or_release",
+        "store_contract::admission::lifecycle::m10_release_commit_error_never_grants_capacity_before_reopen",
+        "member_contract::systemd_d05_controller",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback"
+      ],
+      "fixtures": [
+        "store-vm",
+        "d05-vm",
+        "workspace-vm"
+      ],
+      "required": "Inject SQLite WAL write, sync and full-disk errors and commit-result ambiguity on both admission and release; no success/dispatch while unresolved, and only whole state after reopen.",
+      "observed": "Six integrated systemd schedules joined WAL xWrite (778), xSync (1034), and SQLITE_FULL (13) faults to actual admission and native removal. All unresolved owners refused admission; SQL, kernel inventory and counted launches showed no dispatch from ambiguous Create. Confirmed native removal preceded the release fault. Same-ledger SIGKILL/restart preserved whole old state for the write/full faults and whole committed state for the sync faults, without replaying native work; terminal token replay and successor reuse passed. Store-level VFS and durable WAL-hook error checks corroborate rollback and ambiguity. No real disk fill or physical power-loss claim.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stage-06-restart-durability.md",
+        ".loop/archive/stage-29-d05-sqlite-full.md",
+        ".loop/archive/stage-29-d05-native.md",
+        ".loop/archive/stage-18-native-teardown-coordination.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "D06",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I5",
+        "I6",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/store.rs::Ledger::open",
+        "crates/machine/src/store.rs::Ledger::install",
+        "crates/machine/src/store/lifecycle.rs",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/workspace/inventory/audit.rs",
+        "crates/machine/src/linux/member.rs"
+      ],
+      "checks": [
+        "store_contract::d06_binding_schema_and_required_rows_fail_closed",
+        "store_contract::d06_lost_or_corrupt_ledger_is_not_reinitialized",
+        "store_contract::d06_public_paths_and_foreign_sidecars_are_not_opened",
+        "store_contract::d06_failed_install_migration_rolls_back_schema_and_identity",
+        "store_contract::admission::d06_migration_preserves_the_bound_v1_store_and_rolls_back_on_error",
+        "store_contract::admission::d06_missing_held_sibling_or_setup_intent_is_not_free_capacity",
+        "store_contract::admission::d06_unsettled_terminal_or_unreadable_token_fails_before_epoch_change",
+        "store_contract::admission::lifecycle::d06_v2_migration_preserves_pending_effects_without_replaying_them",
+        "store_contract::admission::lifecycle::d06_future_epoch_operations_fail_before_epoch_or_capacity_changes",
+        "store_contract::admission::lifecycle::d06_live_phases_reject_existing_teardown_before_epoch_change",
+        "store_contract::admission::lifecycle::d06_pending_with_settled_setup_fails_before_epoch_change",
+        "store_contract::admission::lifecycle::d06_overlapping_unsettled_operations_fail_before_epoch_change",
+        "store_contract::admission::lifecycle::d06_settled_retry_before_outstanding_predecessor_fails_before_epoch_change",
+        "store_contract::admission::lifecycle::d06_noncontiguous_or_regressing_operation_history_fails_before_epoch_change",
+        "store_contract::admission::lifecycle::d06_ready_without_both_identities_fails_before_epoch_change",
+        "store_contract::admission::lifecycle::d06_contradictory_release_records_fail_before_epoch_or_capacity_changes",
+        "store_contract::admission::lifecycle::d06_verified_absence_of_unknown_setup_resources_survives_reopen",
+        "store_contract::admission::service::recovery::d06_missing_wrong_or_unbound_fence_never_grants_capacity",
+        "store_contract::admission::service::recovery::d06_fence_receipt_is_not_a_member_cleanup_diagnostic",
+        "workspace_contract::host::workspace_vm_recovery_audit_pages_partial_journal_and_refuses_unbound_entries",
+        "member_contract::systemd_d06_controller",
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "store-vm",
+        "workspace-vm",
+        "member-vm",
+        "d06-vm"
+      ],
+      "required": "Reject corrupt/truncated/missing ledgers with owned native resources, foreign UUID and obsolete/future schema; fail migration atomically; refuse real newer state with a distinctly older binary; no reset, dispatch, rebind or deletion of unknowns.",
+      "observed": "Reopen checks reject malformed or missing state, foreign binding, unsupported schema, incomplete allocation, contradictory release proof, invalid phase/operation combinations, missing Ready identities and impossible operation histories before changing the owner epoch. Reconciliation-only fence receipts are not member cleanup diagnoses; substituting one for a null or prior real diagnostic is rejected. Migration rollback preserves the store. The systemd replacement refused five invalid ledger inputs without altering registered storage or relaunching. The rebuilt v1 reader reopened its own v1 control, then refused the original, unmodified v3 ledger of a previously Running instance without changing its bytes or inode, creating sidecars, or disturbing the retained mount, loop, and backing image. The stopped member's cgroup was already gone. Restoring the bound ledger enabled fenced cleanup and terminal replay. Native startup audit also preserved an unbound backing inode.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-02-durable-store.md",
+        ".loop/archive/stage-03-transactional-offer-create.md",
+        ".loop/archive/stage-03-checkpoint-repair.md",
+        ".loop/archive/stage-04-lifecycle-release.md",
+        ".loop/archive/stage-06-restart-durability.md",
+        ".loop/archive/stages-01-11-checkpoint-repair.md",
+        ".loop/archive/stage-19-production-linux-member-lifecycle.md",
+        ".loop/archive/stage-19-checkpoint-repair.md",
+        ".loop/archive/stage-29-d06-phase-repair.md",
+        ".loop/archive/stage-29-d06-pending-repair.md",
+        ".loop/archive/stage-29-d06-ready-identities.md",
+        ".loop/archive/stage-29-d06-overlapping-operations.md",
+        ".loop/archive/stage-29-d06-refuted-retry-order.md",
+        ".loop/archive/stage-29-d06-impossible-histories.md",
+        ".loop/archive/stage-29-d06-native.md",
+        ".loop/archive/stage-29-d06-fence-diagnostic-repair.md",
+        ".loop/archive/stage-29-d06-older-reader.md"
+      ]
+    },
+    {
+      "id": "D07",
+      "status": "PASS",
+      "invariants": [
+        "I5",
+        "I6",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/bin/swactor-machine-workspace.rs",
+        "crates/machine/src/linux/workspace/owner.rs",
+        "crates/machine/src/linux/workspace/journal.rs",
+        "crates/machine/src/linux/workspace/inventory/prepare.rs",
+        "crates/machine/src/linux/workspace/inventory/remove.rs",
+        "crates/machine/src/linux/workspace/socket.rs"
+      ],
+      "checks": [
+        "workspace_contract::crash::workspace_vm_d07_prepare_process_crash_matrix",
+        "workspace_contract::crash::workspace_vm_d07_remove_process_crash_matrix",
+        "workspace_contract::crash::workspace_vm_d07_formatter_survival_and_whole_tree_shutdown",
+        "workspace_contract::crash::workspace_vm_w08_delayed_prepare_reply_cannot_override_recovery",
+        "workspace_contract::remove::workspace_vm_w08_fence_drains_accepted_prepare_and_tombstones_survive_reopen",
+        "member_contract::systemd_d10_controller"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "d10-vm"
+      ],
+      "required": "Kill actual workspace owner at Prepare/Remove journal/filesystem barriers, including active mutating child; restart at same endpoint with old work and replies delayed; recover partial identities, repeat Fence and enforce epoch/tombstones.",
+      "observed": "26 Prepare and 14 Remove SIGKILL cuts with independent SQL and image/mount/loop state; actual formatter survived owner death, with separately observed late write and cgroup-killed schedules. Repaired same-endpoint ext4 and /run socket reopen retained Busy backing/tombstone; repeated Fence waited for old workers and prevented stale mutation, including delayed reply/current-epoch recreation. D10 adds combined real systemd owner restart and unrelated service progress with a busy sibling held. Workspace process-crash scope is distinct from D03 member cuts and D09 power loss.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-13-workspace-crash-proof.md",
+        ".loop/archive/stages-01-15-checkpoint-repair.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md"
+      ]
+    },
+    {
+      "id": "D08",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I5",
+        "I6",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/member.rs::Member::open",
+        "crates/machine/src/linux/teardown.rs",
+        "crates/machine/src/linux/workspace/owner.rs",
+        "crates/machine/src/service/owner.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_controller",
+        "member_contract::systemd_member"
+      ],
+      "fixtures": [
+        "member-vm"
+      ],
+      "required": "Hard-kill installed systemd member with commands and detached descendants alive; preserve workspace-owner PID; whole old member tree gone before fenced replacement admission; hold busy old storage until explicit retry and verified release.",
+      "observed": "SIGKILL to installed unit's main PID under KillMode=control-group; independent pidfds confirm active Exec, detached descendant and supervisor-created no-parent-death control all exit before restart. Same workspace daemon fenced; pinned old mount stays charged while replacement sibling executes, then explicit retry releases without replay. Fixture overrides ExecStart to drive production Member and Restart=no to observe the boundary; automatic restart policy is outside this cut.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-19-production-linux-member-lifecycle.md",
+        ".loop/archive/stage-19-checkpoint-repair.md"
+      ]
+    },
+    {
+      "id": "D09",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I5",
+        "I6"
+      ],
+      "production": [
+        "crates/machine/src/store.rs",
+        "crates/machine/src/store/lifecycle.rs",
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/workspace/journal.rs",
+        "crates/machine/src/linux/workspace/owner.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_d09_controller",
+        "member_contract::native_oracle::d09_receipt_distinguishes_core_labels_with_unchanged_siblings",
+        "member_contract::systemd_member"
+      ],
+      "fixtures": [
+        "d09-vm",
+        "d09-oracle"
+      ],
+      "required": "Externally record acknowledged state and SIGKILL the whole guest at admission, termination and journal boundaries; reboot the same disks and independently verify token/launch identity, fence, held capacity and exactly-once release; record storage/cache/flush settings.",
+      "observed": "Nine separate cut/recovery pairs, nine external SIGKILL exits and 18 boot IDs on the original raw files. Before service startup, independently decoded full ordered core identities (package, die, core number and siblings) matched the external acknowledgment; the released row retained its allocation identity and no held CPUs. Replaying the release log rejected package-only, die-only, core-only and sibling changes, and missing or duplicate reopen observations. Launch count stayed 0 or 1 with no replay; all nine recovery loop inventories were empty. Qualified stack: guest ext4 on fully backed 64/768 MiB raw virtio-blk, QEMU cache=none/aio=threads, direct + writeback with flush enabled, guest writeback/no FUA and ext4 barriers, host ext4 rw,noatime on PCIe NVMe writeback/FUA, 512-byte sectors, both WAL stores synchronous=FULL. No physical host power loss or other storage qualification.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-28-power-loss-durability.md",
+        ".loop/archive/stages-28-29-checkpoint-repair.md",
+        ".loop/archive/stage-29-checkpoint-evidence/d09/host.jsonl",
+        ".loop/archive/stage-29-checkpoint-evidence/judge/cuts.log"
+      ]
+    },
+    {
+      "id": "D10",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I2",
+        "I3",
+        "I4",
+        "I5",
+        "I6",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/store/admission.rs",
+        "crates/machine/src/store/lifecycle.rs",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/workspace/owner.rs",
+        "crates/machine/src/linux/workspace/journal.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_d10_controller",
+        "member_contract::systemd_member"
+      ],
+      "fixtures": [
+        "d10-vm"
+      ],
+      "required": "All nine M04/M08/M11 × D02/D03/D07 pairings including lost effect replies, old mutation permitted to finish after its epoch check, and no Fence/release until that work settles. Keep ownership assertions and unrelated-work witness after faults.",
+      "observed": "All 9/9 in actual disposable systemd VM with 98 SQL/native snapshots, and 9/9 again after Stage 28. Old Prepare sealed after the replacement epoch advanced while Fence could not acknowledge and capacity stayed held. Each cut checked exact allocations, immutable binding, epoch/operation identity, backing and mounts, no replay or double release; unrelated Exec ran with an old sibling still busy, after which explicit retry safely released it. No individual D02/D03/D07 or power-loss extrapolation.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-21-combined-races-crash-cuts.md",
+        ".loop/archive/stage-28-power-loss-durability.md",
+        ".loop/archive/stage-29-atomic-publication/native/swactor-systemd-vm.EY37sJ5D/serial.log"
+      ]
+    },
+    {
+      "id": "L01",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I2",
+        "I4",
+        "I5",
+        "I7"
+      ],
+      "production": [
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/launch/execute.rs",
+        "crates/machine/src/linux/teardown.rs",
+        "crates/machine/src/store/lifecycle.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "member-vm"
+      ],
+      "required": "Create; run both §1 commands and Exec again after idle; verify exact separated out/err, exit 7, persistent /work/check and unchanged instance/allocation; terminate and check execution and backing absence.",
+      "observed": "The production member path under systemd returned the exact stdout/stderr and exit 7; /work/check read ready across the idle barrier. The same allocation survived core withdrawal; explicit Terminate/retry removed the leaf, mount and backing, with no held CPU and a final empty loop inventory.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-19-production-linux-member-lifecycle.md",
+        ".loop/archive/stage-19-checkpoint-repair.md"
+      ]
+    },
+    {
+      "id": "L02",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I4"
+      ],
+      "production": [
+        "crates/machine/src/linux/launch.rs::prepare",
+        "crates/machine/src/linux/launch/handoff.rs",
+        "crates/machine/src/linux/host/cgroup.rs"
+      ],
+      "checks": [
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback"
+      ],
+      "fixtures": [
+        "workspace-vm"
+      ],
+      "required": "Observe exact leaf limits and full sibling affinities at first guest entry, in threads and descendants; separately fail limit setup/readback and require neither guest entry nor Ready.",
+      "observed": "Independent reads verified exact leaf controls and SMT CPU set 0-1 at PID 1 before Hello and checked leaf membership and affinity for the Exec leader, pthread and descendant. The separate leaf assigned CPUs 2-3 had a bad swap-limit readback and produced no guest-entry marker and no Ready.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-15-enforced-launch.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "L03",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I5",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/host/cgroup.rs",
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/teardown.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "member-vm"
+      ],
+      "required": "Exceed a finite leaf memory.max with swap disabled and an independently live sibling and outside sentinel; prove leaf OOM and init death with ancestor headroom; keep capacity charged until verified cleanup.",
+      "observed": "48 MiB demand in a 32 MiB leaf gave oom=1, oom_kill=4 and oom_group_kill=1 with zero swap and unchanged ancestor-local limit/OOM events. Pidfds confirmed init and allocator death; both sentinels survived. The allocation stayed held across denied cgroup cleanup and a pinned workspace, then released on verified removal.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "L04",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I5",
+        "I7",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/host/cgroup.rs",
+        "crates/machine/src/linux/init/child.rs",
+        "crates/machine/src/linux/teardown.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "member-vm"
+      ],
+      "required": "Reach the finite leaf PID limit with threads/descendants and observe accounting plus the spawn failure; separately cancel and terminate at the limit without starting another guest helper; prove sibling progress.",
+      "observed": "Two runs reached 48 tasks, including descendants, with pids.events and guest EAGAIN. Cancellation reaped the command tree with no new PID-limit event and allowed another Exec; termination at the limit removed processes and backing, with sibling and outside sentinel alive.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "L05",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I9",
+        "I10"
+      ],
+      "production": [
+        "crates/machine/src/linux/host/sandbox.rs",
+        "crates/machine/src/linux/launch/handoff.rs",
+        "crates/machine/src/linux/init.rs"
+      ],
+      "checks": [
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback"
+      ],
+      "fixtures": [
+        "workspace-vm"
+      ],
+      "required": "Check namespace identities, PID 1, exact environment/cwd, rootfs and intended writable mounts, host home/PIDs/network endpoint, /sys, service sockets and inherited descriptors, with fixture-side positive controls.",
+      "observed": "The trusted first-entry observer measured PID 1 in six distinct namespaces, exact cwd /work and environment (HOME, LC_ALL, PATH, PWD, TMPDIR), only descriptors 0/1/2, and the exact twelve mount tuples including flags, types and multiplicity. It created the /work report but opening a new sentinel in a mode-0777 rootfs directory failed with EROFS and created no file. /proc and /dev/null were usable; /sys and the host sentinel were absent. The controller independently verified namespace identities and witnessed a host PID, service socket and listening endpoint present outside but unavailable inside.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-15-enforced-launch.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md",
+        ".loop/archive/stage-29-l05-sandbox-witnesses.md",
+        ".loop/archive/judge-repair-2.md",
+        ".loop/archive/judge-repair-4.md"
+      ]
+    },
+    {
+      "id": "L06",
+      "status": "PASS",
+      "invariants": [
+        "I7",
+        "I8"
+      ],
+      "production": [
+        "crates/machine/src/linux/init/child.rs",
+        "crates/machine/src/linux/launch/execute.rs",
+        "crates/machine/src/service/work.rs"
+      ],
+      "checks": [
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback"
+      ],
+      "fixtures": [
+        "workspace-vm"
+      ],
+      "required": "Exercise literal metacharacters and empty argv, NUL/non-UTF-8, separately checked stdout/stderr patterns larger than any queue, exit 0/7/127, signal death and missing executable; check one truthful terminal and subsequent Exec.",
+      "observed": "Direct and supervised native Exec preserved literal and empty argv and distinct binary stream patterns, including a greater-than-2-MiB payload per stream on the supervised path. Exit 0/7/127 and SIGTERM were distinct; missing and non-interpreted executable returned execution failure rather than exit 127, and later commands ran. Each stream was compared independently before the terminal.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-16-guest-command-ownership.md",
+        ".loop/archive/stage-17-streams-backpressure-cancellation.md",
+        ".loop/archive/stages-16-17-checkpoint-repair.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "L07",
+      "status": "PASS",
+      "invariants": [
+        "I5",
+        "I7",
+        "I8"
+      ],
+      "production": [
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/launch/execute.rs",
+        "crates/machine/src/linux/init/child.rs",
+        "crates/machine/src/linux/teardown.rs"
+      ],
+      "checks": [
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "member_contract::systemd_machine_transport_controller"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "transport-vm"
+      ],
+      "required": "Race two requests for one Exec lease; drop the accepted output owner while an ordinary child and a detached descendant are live; verify reaping before reuse, preserved healthy workspace, and detached death on Terminate.",
+      "observed": "The competing Exec was Busy. Dropping the saturated reader preserved Busy during the TERM grace; the ordinary group was gone before reuse. A detached child survived cancellation in its own leaf and died on committed cgroup stop, then storage was removed. A real HTTP owner drop separately cancelled a quiet Exec without terminating the instance.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-17-streams-backpressure-cancellation.md",
+        ".loop/archive/stage-18-native-teardown-coordination.md",
+        ".loop/archive/stage-24-exec-transport.md"
+      ]
+    },
+    {
+      "id": "L08",
+      "status": "PASS",
+      "invariants": [
+        "I7",
+        "I8"
+      ],
+      "production": [
+        "crates/machine/src/linux/launch/execute.rs",
+        "crates/machine/src/linux/init.rs",
+        "crates/machine/src/service/work.rs",
+        "crates/process/src/output.rs",
+        "crates/dashboard/src/server.rs"
+      ],
+      "checks": [
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "swactor-machine::linux::init::tests::staging_prioritizes_control_only_at_frame_boundaries",
+        "swactor-process::output::process_tests::randomized_pipe_bytes_exceed_bound_and_exit_only_after_drain",
+        "member_contract::systemd_machine_transport_controller"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "transport-vm",
+        "portable"
+      ],
+      "required": "Pause the reader until all byte queues fill beyond the drain deadline, resume and check byte-exact streams, terminal last and measured maximum queue occupancy; run a quiet command longer than request-header deadlines without treating silence as exit/failure.",
+      "observed": "After 1.202 s of native slow-reader pressure (600 ms drain interval), both child pipes held 65,536 bytes, each init pending read held 4,096 bytes, and the ticket held 32,768 bytes. The process ring directly measured 0 resident chunks/bytes at that cut, with peaks of 6 chunks and 20,851 bytes up to the cut and 10 chunks and 33,192 bytes through terminal, within 64 chunks and 262,144 bytes. The VM resumed both streams byte-exact, gave one exit 7 last then EOF, and tore down with an empty loop inventory. Separate component cuts reached all 64 process slots with a blocked producer and blocked a full-size staged frame on a one-page wire pipe; both resumed exact output in order. A quiet native command completed after its request budget, and HTTP Exec stayed busy beyond the five-second header deadline and later cancelled on disconnect.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-17-streams-backpressure-cancellation.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md",
+        ".loop/archive/stage-24-exec-transport.md",
+        ".loop/archive/stage-29-l08-queue-witnesses.md",
+        ".loop/archive/stage-29-l08-buffer-bound.md",
+        ".loop/archive/stage-29-l08-process-ring.md",
+        ".loop/archive/stage-29-cross-reads.md"
+      ]
+    },
+    {
+      "id": "L09",
+      "status": "PASS",
+      "invariants": [
+        "I5",
+        "I7",
+        "I8",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/launch/execute.rs",
+        "crates/machine/src/linux/teardown.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_controller",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback"
+      ],
+      "fixtures": [
+        "member-vm",
+        "workspace-vm"
+      ],
+      "required": "Block output, fill ordinary control admission and native setup slots, drop one Exec owner and terminate another; independently freeze init; require cancellation, stop, healthy-instance progress and no timeout-based release within predeclared native budgets.",
+      "observed": "All 32 ordinary slots and four setup slots filled with a blocked writer. Cancellation without credit, reserved status/Terminate, and reused and healthy-instance Exec progressed in 505 ms from the fixture barrier against 3 s. Pidfds proved frozen leaf death while setup remained blocked, and SQL/backing stayed held until cleanup. An earlier independent frozen-init run confirmed stop without an init reply; denied kill and release-commit failure preserved holds.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-18-native-teardown-coordination.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "L10",
+      "status": "PASS",
+      "invariants": [
+        "I7"
+      ],
+      "production": [
+        "crates/machine/src/linux/init.rs",
+        "crates/machine/src/linux/init/child.rs",
+        "crates/machine/src/linux/launch/execute.rs"
+      ],
+      "checks": [
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback"
+      ],
+      "fixtures": [
+        "workspace-vm"
+      ],
+      "required": "Hold inherited pipes open after leader exit, including quiet and paced output with no reader backpressure; require an explicit drain failure and holder cleanup before reuse. Close output before leader exit in another run and require one actual terminal only after the leader exits.",
+      "observed": "Quiet and paced inherited pipes returned IncompleteOutput with the 600 ms deadline; the real pipe holder was absent before slot reuse. The early-EOF command stayed Busy with no premature terminal past the admission deadline and returned its actual exit after the leader-release barrier.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-17-streams-backpressure-cancellation.md",
+        ".loop/archive/stages-16-17-checkpoint-repair.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "L11",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I5",
+        "I6",
+        "I7"
+      ],
+      "production": [
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/host.rs::Host::refresh",
+        "crates/machine/src/linux/launch/execute.rs",
+        "crates/machine/src/protocol/init.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_l11_bad_controller",
+        "member_contract::systemd_controller",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "workspace_contract::host::workspace_vm_m07_l11_w07_refresh_real_host_without_restarting_member",
+        "member_contract::systemd_machine_transport_controller",
+        "member_contract::systemd_m08d_controller",
+        "member_contract::systemd_m08e_controller",
+        "member_contract::systemd_l11_gated_controller"
+      ],
+      "fixtures": [
+        "l11-vm",
+        "member-vm",
+        "workspace-vm",
+        "transport-vm",
+        "m08d-vm",
+        "m08e-vm",
+        "l11-exec-gated-vm"
+      ],
+      "required": "Kill idle/active init, deliver malformed native init control and late Ready, and withhold/restore a runtime prerequisite; require typed failure, teardown without revival and successful new native creation after refresh in the same process.",
+      "observed": "Idle and active init-loss paths were observed: production idle death diagnosed and cleaned up, and the native in-flight command was unknown rather than assigned an exit. Delayed Ready is covered natively twice: with the real launcher having spawned a gated init and Terminate committed before Ready, the late Ready settlement is discarded as `cancelled` and the instance ends `terminated` with empty native inventory; with Ready already trusted but its settlement gated, a later settlement records `ready` while the phase stays `shutting_down` and teardown follows. Both retained one launcher invocation, refused a later Exec, replayed `Terminated` for the token, and never ran a second guest. Malformed control is covered on the live path: a standalone fixture init answered a valid v1 Ready, then replied to the first Exec with a 0xffff length prefix. Its Exec-gated variant withholds the duplicate Ready's last two bytes until Exec before that reply. The lease resolved as `InitLost(\"exec: invalid machine frame length\")` rather than an exit status, the startup diagnostic recorded the same frame error, and the instance reached `terminated`. Held capacity is read live from SQL rather than inferred from history: one held CPU while `running`, then either `shutting_down` with one still held or the completed `terminated` with none, and none at the terminal. After the controller restored the real trusted init in place, the same member process refreshed to Ready and ran a genuine Exec to exit 127. Restored launcher, workspace fencing/rootfs prerequisites and cpuset also recovered via refresh in the same member process. An installed incompatible v2 Ready separately failed startup, never ran a guest, and was removed.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-14-host-inventory-readiness.md",
+        ".loop/archive/stages-01-15-checkpoint-repair.md",
+        ".loop/archive/stage-16-guest-command-ownership.md",
+        ".loop/archive/stage-19-production-linux-member-lifecycle.md",
+        ".loop/archive/stage-19-checkpoint-repair.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md",
+        ".loop/archive/stage-24-exec-transport.md",
+        ".loop/archive/stage-29-m08d-init-pre-ready.md",
+        ".loop/archive/stage-29-m08e-ready-race.md",
+        ".loop/archive/stage-29-l11-malformed-init.md",
+        ".loop/archive/stage-29-l11-held-cpus/",
+        ".loop/archive/judge-repair-p07-exec-gated/"
+      ]
+    },
+    {
+      "id": "L12",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I5",
+        "I8",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/linux/teardown.rs",
+        "crates/machine/src/linux/workspace/inventory/remove.rs",
+        "crates/machine/src/store/lifecycle.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "member-vm"
+      ],
+      "required": "Complete at least 100 create/exec/cancel/terminate cycles, plus failed setup and explicit cleanup retry; independently compare process, cgroup, mount, loop, descriptor and unsettled-operation baselines after each cycle, without treating durable token history as leaked work.",
+      "observed": "100 full cycles plus failed setup and a busy retry passed. Per cycle pidfds, leaf, mount, loop and backing checks showed quiescence; member/workspace descriptor target multisets returned to 14/22 and no CPUs or unsettled operations remained held. Final independent inventory was empty.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "W01",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I5",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/workspace/inventory/prepare.rs",
+        "crates/machine/src/linux/workspace/inventory/remove.rs"
+      ],
+      "checks": [
+        "workspace_contract::prepare::workspace_vm_w01_real_prepare_stays_funded_through_guest_write_and_delete",
+        "workspace_contract::prepare::workspace_vm_w01_rejects_real_non_ext4_backend",
+        "workspace_contract::prepare::workspace_vm_w05_checkpoint_faults_preserve_partial_identity_for_verified_remove",
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "member-vm"
+      ],
+      "required": "Independently measure full backing before/after format, guest writes, guest deletes and removal; reject a real unsupported/sparse-only backend; verify no image, loop, mount or open reference retains its allocation.",
+      "observed": "The workspace lane measured full FIEMAP coverage before and after format, observed zero effective loop discard capability, and rejected an actual tmpfs backend. The systemd controller measured the same 64 MiB backing before guest writes, after a real launched guest filled it, and after a separate guest Exec unlinked and synced the payload. Guest free space recovered while backing identity, full extents, loop binding and the ledger hold stayed intact. Checked removal confirmed no backing, mount, loop or owned open reference remained and the pool reclaimed the allocation. No explicit trim was issued; discard evidence is kernel capability readback.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-11-fund-prepare-workspaces.md",
+        ".loop/archive/stages-01-11-checkpoint-repair.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md",
+        ".loop/archive/stage-29-w01-guest-delete-backing.md"
+      ]
+    },
+    {
+      "id": "W02",
+      "status": "PASS",
+      "invariants": [
+        "I2",
+        "I4",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/workspace/inventory/prepare.rs",
+        "crates/machine/src/linux/launch/handoff.rs"
+      ],
+      "checks": [
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "member-vm"
+      ],
+      "required": "Fill a running guest filesystem using real writes and fsync; observe image-local ENOSPC, unchanged image length, host floor intact, and successful synced writes by both host and sibling.",
+      "observed": "The guest hit ENOSPC after 53,477,376 synced bytes. Independent reads found unchanged backing lengths and identities and verified both sentinels, with 37,679,104 bytes available against a 33,554,432-byte floor. Both workspaces were reclaimed.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "W03",
+      "status": "PASS",
+      "invariants": [
+        "I2",
+        "I4",
+        "I5",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/workspace/inventory/prepare.rs",
+        "crates/machine/src/store/admission.rs",
+        "crates/machine/src/linux/member.rs"
+      ],
+      "checks": [
+        "workspace_contract::prepare::workspace_vm_w03_near_floor_admission_and_prepare_replay",
+        "member_contract::systemd_controller"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "member-vm"
+      ],
+      "required": "Race funding near the host floor with a funded image and outstanding unbacked allocations; inject actual exhaustion and distinguish reserved from available blocks; require only the physical winner, no sparse fallback and visible loser failure with cleanup.",
+      "observed": "The production member had two durable unbacked Pending allocations while a funded sibling remained usable; exactly one new image was funded and the InsufficientSpace loser was cleaned up. The workspace lane distinguished reserved blocks from available space and independently observed rejection after a real external reservation; replay preserved backing identities.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-11-fund-prepare-workspaces.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md"
+      ]
+    },
+    {
+      "id": "W04",
+      "status": "PASS",
+      "invariants": [
+        "I6",
+        "I9",
+        "I10"
+      ],
+      "production": [
+        "crates/machine/src/linux/workspace.rs::serve",
+        "crates/machine/src/linux/workspace/owner.rs",
+        "crates/machine/src/protocol/workspace.rs"
+      ],
+      "checks": [
+        "workspace_contract::workspace_vm_w04_authentication_and_malformed_frames_have_no_effects",
+        "workspace_contract::workspace_vm_w07_symlinks_and_replaced_pool_are_not_absence",
+        "protocol_contract::workspace::p02_workspace_every_request_rejects_appended_path_command_or_option_fields",
+        "protocol_contract::workspace::p02_workspace_rejects_invalid_request_fields_and_bounds",
+        "protocol_contract::workspace::p02_workspace_golden_frames_and_all_strict_prefixes"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "portable"
+      ],
+      "required": "Reject wrong Unix peer/store/epoch, traversal or malformed IDs, overflow/unsupported size, extra path/command/mount-option fields and derived symlinks before unauthorized native changes; verify independent journal/inventory and sentinel controls.",
+      "observed": "The real Unix peer check distinguished fixture UIDs; the native gate then rejected an unbound root peer, wrong store and future epoch on mutations, a truncated and a zero ID, oversized and unaligned sizes, an appended option field and a doubled request, with journal, pool, mounts, mount table, loops and foreign sentinel unchanged. The request schema is closed: every variant carries only instance IDs, sizes, pool identity, a mount namespace and an optional UUID, so there is no path, command or mount-option field to accept. A per-variant portable check appends `/etc/shadow`, `sh -c id`, `nosuid,nodev,exec`, an option string and an extra typed field to each golden frame and requires `Trailing`, while the unmodified frames decode exactly; every strict prefix is `Truncated`, and each actual field (size bounds/alignment/overflow, pool inode, optional-UUID tag, audit cursor) is mutated and rejected. Derived image/mount symlinks and a replaced pool are refused as ownership mismatch and never reported as safe absence.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-10-privileged-workspace-boundary.md",
+        ".loop/archive/stage-11-fund-prepare-workspaces.md",
+        ".loop/archive/stage-12-remove-fence-recover-workspaces.md",
+        ".loop/archive/stage-20-linux-enforcement-resource-bounds.md",
+        ".loop/archive/stage-29-w04-closed-request-schema.md"
+      ]
+    },
+    {
+      "id": "W05",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I5",
+        "I6",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/workspace/inventory/prepare.rs",
+        "crates/machine/src/linux/workspace/inventory/remove.rs",
+        "crates/machine/src/linux/launch.rs::prepare",
+        "crates/machine/src/store/lifecycle.rs"
+      ],
+      "checks": [
+        "workspace_contract::prepare::workspace_vm_w05_checkpoint_faults_preserve_partial_identity_for_verified_remove",
+        "workspace_contract::crash::workspace_vm_d07_prepare_process_crash_matrix",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "member_contract::systemd_w05_controller"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "w05-vm"
+      ],
+      "required": "Fail after file creation, preallocation, format, attach, mount and ownership setup; at each cut check partial identity, no Running, same-allocation Prepare replay without a second image/loop, and verified cleanup and release after clearing the fault.",
+      "observed": "Workspace-side journal faults at steps 2, 3, 4, 6, 8, 9, 10 and 11 fail after file creation, preallocation, format intent, format, loop attach, mount and ownership handoff. The duplicate Prepare returns the identical failure with unchanged journal, pool entries, backing device/inode/birth identities and loop-to-backing bindings immediately before Remove. Remove then leaves the fixture pool empty and restores the pre-Prepare loop inventory. Real process-death cuts independently verified journal and native identity. The member-ledger matrix walks all eleven Prepare checkpoints with Prepare gated, not faulted: Pending with setup outstanding, no teardown, CPU held, zero launches and the expected native inventory; Terminate commits ShuttingDown without dispatching teardown until Prepare settles. Releasing the gate settles the cancelled setup into one removed teardown with CPU released; the original token replays at Terminated and Exec is refused. The member matrix does not claim cleanup after a member-visible Prepare failure at every checkpoint.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-11-fund-prepare-workspaces.md",
+        ".loop/archive/stage-12-remove-fence-recover-workspaces.md",
+        ".loop/archive/stage-13-workspace-crash-proof.md",
+        ".loop/archive/stages-01-15-checkpoint-repair.md",
+        ".loop/archive/stage-29-w05-member-prepare-matrix.md",
+        ".loop/archive/stage-29-w05-member-prepare-matrix.md#duplicate-prepare-native-observations",
+        ".loop/archive/judge-repair-2.md",
+        ".loop/archive/judge-repair-4/workspace/swactor-workspace-vm.nmKJSEXI/"
+      ]
+    },
+    {
+      "id": "W06",
+      "status": "PASS",
+      "invariants": [
+        "I5",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/teardown.rs",
+        "crates/machine/src/linux/workspace/inventory/remove.rs",
+        "crates/machine/src/store/lifecycle.rs"
+      ],
+      "checks": [
+        "workspace_contract::remove::workspace_vm_w06_busy_mount_loop_and_image_require_explicit_remove_retry",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback",
+        "member_contract::systemd_d10_controller"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "d10-vm"
+      ],
+      "required": "Pin a mount or retain loop/image references, verify Busy and no lazy-unmount release, then unpin and explicitly repeat termination with the daemon still up and another workspace usable throughout.",
+      "observed": "Workspace-level mount, loop, readable-image and metadata-only pins returned Busy; even a link-count-zero metadata pin retained funded bytes until closed. Native Terminate remained ShuttingDown with the allocation and backing held while a sibling executed and preserved its sentinel; explicit retry after closing the mount pin completed without restarting either daemon.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-12-remove-fence-recover-workspaces.md",
+        ".loop/archive/stage-18-native-teardown-coordination.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md"
+      ]
+    },
+    {
+      "id": "W07",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I4",
+        "I5",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/host/sandbox.rs",
+        "crates/machine/src/linux/host/workspace.rs",
+        "crates/machine/src/linux/workspace/inventory.rs",
+        "crates/machine/src/store/admission.rs"
+      ],
+      "checks": [
+        "workspace_contract::host::workspace_vm_m07_l11_w07_refresh_real_host_without_restarting_member",
+        "workspace_contract::workspace_vm_w07_symlinks_and_replaced_pool_are_not_absence",
+        "workspace_contract::workspace_vm_w07_recorded_partial_image_requires_a_native_identity_match",
+        "workspace_contract::workspace_vm_w09_foreign_image_mount_and_loop_survive_removal",
+        "member_contract::systemd_w07_controller",
+        "member_contract::systemd_d09_controller"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "w07-vm",
+        "d09-vm"
+      ],
+      "required": "Replace only the configured fixture pool, change rootfs generation and introduce a foreign file/mount at its expected name; refuse substitution, format or destructive cleanup; keep affected allocation held and accept unchanged token replay as the original record.",
+      "observed": "Real refresh refused changed pool identity, replaced root directory and wrong generation. On the D09 lane, real token replay after a configured rootfs-generation change returned the original instance without another launch. Native member Terminate refused each of a replaced backing file, stacked mount, and replaced pool path while preserving the sentinel identity and contents and the original funded image, mount, loop, and full CPU/RAM/workspace hold. Replays returned the original held instance without another setup or launch; fresh requests failed. Each repair followed by explicit retry removed only the owned resources and released the hold without restarting either service.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-10-privileged-workspace-boundary.md",
+        ".loop/archive/stage-12-remove-fence-recover-workspaces.md",
+        ".loop/archive/stage-14-host-inventory-readiness.md",
+        ".loop/archive/stage-28-power-loss-durability.md",
+        ".loop/archive/stage-29-w07-workspace-identity.md",
+        ".loop/archive/stage-29-checkpoint-evidence/w07/serial.log"
+      ]
+    },
+    {
+      "id": "W08",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I5",
+        "I6",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/workspace/owner.rs",
+        "crates/machine/src/linux/workspace/journal.rs",
+        "crates/machine/src/linux/workspace/socket.rs",
+        "crates/machine/src/linux/member.rs"
+      ],
+      "checks": [
+        "workspace_contract::remove::workspace_vm_w08_fence_drains_accepted_prepare_and_tombstones_survive_reopen",
+        "workspace_contract::crash::workspace_vm_w08_delayed_prepare_reply_cannot_override_recovery",
+        "workspace_contract::crash::workspace_vm_d07_formatter_survival_and_whole_tree_shutdown",
+        "member_contract::systemd_d10_controller"
+      ],
+      "fixtures": [
+        "workspace-vm",
+        "d10-vm"
+      ],
+      "required": "Race Prepare/Remove/Fence across accepted mutation, delayed/lost replies and real daemon death/reopen; require Fence only after old work settles, durable tombstones rejecting recreation including late old Prepare, and no release while removal is uncertain.",
+      "observed": "Fence advanced the epoch but did not acknowledge while an old allocator/formatter remained outstanding. Reopen at the same socket after SIGKILL kept a busy tombstone/backing and sibling sentinel; delayed and stale requests could not revive removed resources. D10 independently observed a sealed old mutation after epoch advance and machine capacity held through lost replies until verified removal.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-12-remove-fence-recover-workspaces.md",
+        ".loop/archive/stage-13-workspace-crash-proof.md",
+        ".loop/archive/stages-01-15-checkpoint-repair.md",
+        ".loop/archive/stage-21-combined-races-crash-cuts.md"
+      ]
+    },
+    {
+      "id": "W09",
+      "status": "PASS",
+      "invariants": [
+        "I5",
+        "I9"
+      ],
+      "production": [
+        "crates/machine/src/linux/teardown.rs",
+        "crates/machine/src/linux/host/cgroup.rs",
+        "crates/machine/src/linux/workspace/inventory.rs",
+        "crates/machine/src/linux/workspace/inventory/remove.rs"
+      ],
+      "checks": [
+        "workspace_contract::workspace_vm_w09_foreign_image_mount_and_loop_survive_removal",
+        "workspace_contract::workspace_vm_w07_recorded_partial_image_requires_a_native_identity_match",
+        "linux_contract::launch_vm_l02_l05_enforced_entry_and_failed_readback"
+      ],
+      "fixtures": [
+        "workspace-vm"
+      ],
+      "required": "Run owned and partial cleanup beside unrelated cgroups, mounts, images and loops; exercise resource-number reuse and refuse changed identity; check identities and sentinel contents across refusal, removal and replay.",
+      "observed": "Foreign files, two mounts, unrelated loops and sentinels survived Inspect and Remove refusals, owned removal and exact loop-minor reuse followed by Remove replay. A recorded partial backing rejected a replacement inode/birth identity and preserved both files. Separate native teardown refused the replacement cgroup inode, retained backing, and left a sibling cgroup and workspace sentinel usable.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-10-privileged-workspace-boundary.md",
+        ".loop/archive/stage-12-remove-fence-recover-workspaces.md",
+        ".loop/archive/stage-18-native-teardown-coordination.md"
+      ]
+    },
+    {
+      "id": "P01",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I10"
+      ],
+      "production": [
+        "apps/switchboard/src/machine/server.rs",
+        "apps/switchboard/src/machine/server/linux.rs",
+        "apps/switchboard/src/machine/client.rs",
+        "apps/switchboard/src/resources_page.js"
+      ],
+      "checks": [
+        "machine::authenticated_machine_member",
+        "machine::resources_browser::two_member_browser_fixture"
+      ],
+      "fixtures": [
+        "transport-vm",
+        "browser-vm"
+      ],
+      "required": "Exercise all seven operation kinds against the shipped member as its pinned operator, an unrelated operator, another enrolled member and a name substitute. Denials have no ledger/native/guest effects; retain the selected pin on Create resolution and never fall back to shell.",
+      "observed": "All seven operations refused each of three fresh nonoperator identities; ledger/revisions, journal, cgroups, mounts, loops, backing and guest counter unchanged. The authorized pin exercised the lifecycle, binary Exec and verified teardown. A shell-only peer was refused with no fallback; two real browser pins prevented resolution on the wrong member.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-22-authenticated-member-transport.md",
+        ".loop/archive/stage-27-application-browser-gate.md"
+      ]
+    },
+    {
+      "id": "P02",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I7",
+        "I8"
+      ],
+      "production": [
+        "crates/machine/src/protocol.rs",
+        "crates/machine/src/protocol/init.rs",
+        "crates/machine/src/protocol/workspace.rs",
+        "apps/switchboard/src/machine/wire.rs",
+        "apps/switchboard/src/resources_exec.mjs"
+      ],
+      "checks": [
+        "protocol_contract::p02_bad_frame_length_is_fatal_even_with_a_coalesced_valid_suffix",
+        "protocol_contract::init::p02_p08_golden_directional_frames_and_every_split",
+        "protocol_contract::init::p02_p08_malformed_init_headers_and_fields",
+        "protocol_contract::init::p02_exact_exec_and_output_frame_limits",
+        "protocol_contract::init::p02_illegal_init_transitions_fail_closed",
+        "protocol_contract::init::p02_eof_never_synthesizes_a_terminal_result",
+        "protocol_contract::init::p02_seeded_production_decoders_handle_bounded_malformed_frames",
+        "protocol_contract::workspace::p02_workspace_golden_frames_and_all_strict_prefixes",
+        "protocol_contract::workspace::p02_workspace_arbitrary_splits_and_coalescing",
+        "protocol_contract::workspace::p02_workspace_rejects_invalid_request_fields_and_bounds",
+        "protocol_contract::workspace::p02_workspace_rejects_invalid_reply_status_inventory_and_trailing",
+        "protocol_contract::workspace::p02_workspace_seeded_mutations_exercise_both_production_decoders",
+        "switchboard::machine::wire::tests::validates_version_kind_and_fixed_width_correlation",
+        "switchboard::machine::wire::tests::enforces_framing_inclusive_limits_before_body_read_or_write",
+        "switchboard::machine::wire::tests::preserves_binary_frames_and_exec_correlation_without_consuming_following_frame",
+        "resources_exec.test.mjs::opaque frames survive all split positions and one-byte chunks",
+        "resources_exec.test.mjs::accepts a split maximum-size data frame without merging output",
+        "resources_exec.test.mjs::does not accept truncated frames, missing terminal, or trailing data",
+        "resources_exec.test.mjs::validates header bounds, tags, UTF-8 and terminal fields",
+        "resources_exec.test.mjs::keeps streamed bytes but rejects lossy or ambiguous terminal fields"
+      ],
+      "fixtures": [
+        "portable"
+      ],
+      "required": "Feed valid frames at every strict prefix/split and coalesced, and reject zero/oversize and malformed tags/version/UTF-8/argv/trailing fields or illegal sequences without excessive allocation or execution. Confirm exact maxima and opaque output; run deterministic malformed-input tests on the production decoders.",
+      "observed": "Private init/workspace golden frames, lengths, field/identity/cancel/transition checks and production-decoder seeded campaigns (512 init, 1,024 workspace) passed. Final Stage 27 model/codec lane 55/55, member wire 3/3 and browser decoder 7/7; these are framing tests, not an isolation or arbitrary-input proof.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-09-private-wire-contracts.md",
+        ".loop/archive/stages-01-11-checkpoint-repair.md",
+        ".loop/archive/stage-26-resources-instance-lifecycle.md",
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/judge-repair-exec-terminal.md"
+      ]
+    },
+    {
+      "id": "P03",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I4",
+        "I5",
+        "I7"
+      ],
+      "production": [
+        "apps/switchboard/src/machine_control.rs",
+        "apps/switchboard/src/machine_control/exec.rs",
+        "apps/switchboard/src/machine/client.rs",
+        "apps/switchboard/src/machine/server/linux.rs",
+        "apps/switchboard/src/resources_page.js",
+        "crates/machine/src/store.rs"
+      ],
+      "checks": [
+        "machine::authenticated_machine_member",
+        "machine::resources_browser::two_member_browser_fixture"
+      ],
+      "fixtures": [
+        "transport-vm",
+        "browser-vm"
+      ],
+      "required": "Cut Create before commit, after committed Pending before workspace Prepare, and after setup before a confirmed reply; reconnect and explicitly resolve using the original node/token. Cut Exec before and after ACK without resending; observe the actual guest effect count and retain the instance.",
+      "observed": "The pre-forward, post-commit and post-setup cuts resolved on fresh authenticated sessions to one durable setup each; the pre-submission HTTP body deadline made no machine call or resolution marker. Two Exec pre-ACK cuts showed unknown with zero effects before forwarding and one after forwarding; eight post-ACK cuts stayed incomplete, with exact visible prefix, no replay and later work on the same instance. Browser 202 body cut/reload preserved one original token and instance. The ambiguous-Create cuts were re-run after a judge run reported a fixture relay panic on request expiry: all three resolved the original token with one durable setup per token, verified native cleanup, and left an empty loop inventory. The judge's later failure came from the shipped lane not pinning disk backing; `gates.sh transport` now selects tmpfs when it has room, prints the backing, and never widens a deadline. Through that entry point the lane passed again.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-23-operator-control-api.md",
+        ".loop/archive/stage-24-exec-transport.md",
+        ".loop/archive/stage-26-resources-instance-lifecycle.md",
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/judge-repair-p07-duplicate-ready.md",
+        ".loop/archive/stage-29-transport-storage-prerequisite.md",
+        ".loop/archive/judge-repair-u05-rejected-resolve.md",
+        ".loop/archive/judge-repair-u05-workspace-size.md",
+        ".loop/archive/judge-repair-u05-ram-alignment.md"
+      ]
+    },
+    {
+      "id": "P04",
+      "status": "PASS",
+      "invariants": [
+        "I10"
+      ],
+      "production": [
+        "apps/switchboard/src/browser_auth.rs",
+        "apps/switchboard/src/machine_control.rs",
+        "apps/switchboard/src/machine_control/exec.rs",
+        "apps/switchboard/src/machine/server.rs",
+        "apps/switchboard/src/machine/server/linux.rs"
+      ],
+      "checks": [
+        "machine::authenticated_machine_member",
+        "browser_auth::tests::expired_session_rejects_machine_requests_over_loopback_http"
+      ],
+      "fixtures": [
+        "transport-vm"
+      ],
+      "required": "Reject missing/foreign Origin, forged Host, non-loopback listener, missing/expired session, missing/wrong CSRF, wrong type and a state-changing GET before forwarding. A valid browser session still cannot confer pinned operator authority; keep secrets and CSRF out of URLs.",
+      "observed": "Real TCP policy denials were observed before any Iroh forwarding and did not change SQL/native inventories. The issued cookie reached a missing-client sentinel while fresh; aged fixture session metadata produced expired 401s for both GET and POST before client lookup. A valid local session using the wrong peer key was rejected at the member. Fixture authenticated with a cookie and CSRF header.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-23-operator-control-api.md",
+        ".loop/archive/stage-27-application-browser-gate.md"
+      ]
+    },
+    {
+      "id": "P05",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I4",
+        "I7",
+        "I10"
+      ],
+      "production": [
+        "apps/switchboard/src/machine/client.rs",
+        "apps/switchboard/src/machine/wire.rs",
+        "apps/switchboard/src/machine_control.rs",
+        "apps/switchboard/src/resources_page.js",
+        "crates/machine/src/service.rs",
+        "crates/machine/src/protocol/init.rs",
+        "crates/machine/src/protocol/workspace.rs"
+      ],
+      "checks": [
+        "machine::authenticated_machine_member",
+        "machine::resources_browser::two_member_browser_fixture",
+        "protocol_contract::init::p05_p07_delayed_frames_and_binary_output_cannot_mutate_another_command",
+        "protocol_contract::init::p05_p08_identity_and_version_mismatch_leave_only_unknown_outcome",
+        "protocol_contract::workspace::p05_workspace_reply_binds_every_request_identity_field"
+      ],
+      "fixtures": [
+        "transport-vm",
+        "browser-vm",
+        "portable"
+      ],
+      "required": "Delay replies across connect/reconnect, node selection, state revisions and operation epochs; send mismatched request/member/instance identities. Only source-bound fresh observations may publish allocations or phases or settle the intended Exec.",
+      "observed": "Authenticated transport rejected a substitute pin, wrong member/request/instance, stale page on a fresh connection and stale Exec epoch. Held cursors invalidated at Exec admission and settlement with no durable revision change; fresh cursors worked. Private protocol exercised stale Ready/Exec acknowledgments and terminals plus workspace reply identity binding. Two-member browser cancelled pending old-node Resources and Instance GETs and kept the selected member's distinct state; same-node newer resource snapshots forced authoritative instance reads in the Stage 27 repair.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-09-private-wire-contracts.md",
+        ".loop/archive/stage-22-authenticated-member-transport.md",
+        ".loop/archive/stage-23-live-snapshot-repair.md",
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/stage-27-checkpoint-repair.md",
+        ".loop/archive/judge-repair-u03-late-create.md",
+        ".loop/archive/judge-repair-u03-held-snapshot.md",
+        ".loop/archive/judge-repair-u03-replay-snapshot.md"
+      ]
+    },
+    {
+      "id": "P06",
+      "status": "PASS",
+      "invariants": [
+        "I5",
+        "I7",
+        "I8"
+      ],
+      "production": [
+        "crates/dashboard/src/server.rs",
+        "apps/switchboard/src/machine_control/exec.rs",
+        "apps/switchboard/src/machine/client.rs",
+        "apps/switchboard/src/machine/server.rs",
+        "apps/switchboard/src/machine/server/linux.rs",
+        "crates/machine/src/service.rs",
+        "crates/machine/src/service/owner.rs",
+        "crates/machine/src/linux/launch/execute.rs",
+        "apps/switchboard/src/resources_exec.mjs"
+      ],
+      "checks": [
+        "machine::authenticated_machine_member",
+        "linux_contract::exec_flow::p06::p06_vm_direct_service",
+        "linux_contract::launch_fixture_member",
+        "dashboard::server::tests::header_deadline_closes_incomplete_request_and_shutdown_drains_accepted_response",
+        "dashboard::server::tests::full_listener_refuses_new_http_connections_and_reclaims_a_slot",
+        "resources_exec.test.mjs::does not accept truncated frames, missing terminal, or trailing data",
+        "resources_exec.test.mjs::an abort after a terminal is still incomplete"
+      ],
+      "fixtures": [
+        "transport-vm",
+        "p06-service-vm",
+        "workspace-vm",
+        "portable"
+      ],
+      "required": "Cut output/terminal boundaries; stall pre-route HTTP and authenticated Iroh headers; saturate authenticated dispatch against slow dependencies and remove load. Preserve status/cancellation/completions, bound resources, measure useful work and oldest unsettled age, and recover within predeclared budgets without restart or retry amplification.",
+      "observed": "Disposable v1 transport: fifteen post-ACK cuts covered both data frame positions and the inter-stream boundary in both orders, plus ACK-only and four terminal cuts; every result stayed incomplete without replay. A stalled HTTP header expired at 5.002 s and the oldest of sixteen Iroh headers at 5.011 s. Eight real commands held the shared HTTP/Iroh dispatch ceiling through a 5.228 s window; all 27 excess submissions per layer were refused, oldest unsettled age 5.409 s. Eight Iroh status permits were held and a ninth refused while reserved Terminate and two Exec terminals completed; new useful work recovered in 30.755 ms. Sustained sampled process deltas stayed within +16 FDs, +0 threads, and +412 KiB RSS; unchanged unit and epoch identities. Separate native KVM Service lane verified 17 singleton guest-visible cores and held 16 real Execs. An independently verified idle seventeenth instance received Busy 11/11 without dispatch; status max 1.659 ms, oldest unsettled age 2.035 s, Terminate ACK 1.454 ms, cancellation and new useful Exec recovered in 908.043 ms within the declared 4 s. Fifteen other useful completions, one cancellation, one contender append; no added sampled FDs or threads, +436 KiB RSS HWM. All guests cleaned up, both loop inventories empty. This qualifies the default fixture schedules, not alternate settings, per-byte fault injection, continuous FD/thread peaks or physical-host throughput.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-17-streams-backpressure-cancellation.md",
+        ".loop/archive/stage-24-exec-transport.md",
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/stage-27-checkpoint-repair.md",
+        ".loop/archive/stage-29-transport-storage-prerequisite.md",
+        ".loop/archive/stage-29-p06-native-service.md",
+        ".loop/archive/stage-29-cross-reads.md"
+      ]
+    },
+    {
+      "id": "P07",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I7"
+      ],
+      "production": [
+        "crates/machine/src/protocol/init.rs",
+        "crates/machine/src/linux/init.rs",
+        "crates/machine/src/linux/launch.rs::Starting::handshake",
+        "crates/machine/src/linux/launch/execute.rs",
+        "apps/switchboard/src/machine_control/exec.rs",
+        "apps/switchboard/src/resources_exec.mjs"
+      ],
+      "checks": [
+        "protocol_contract::init::p05_p07_delayed_frames_and_binary_output_cannot_mutate_another_command",
+        "swactor_machine::linux::launch::execute::tests::p07_active_replay_does_not_preempt_original_terminal",
+        "linux_contract::launch_fixture_member",
+        "machine::authenticated_machine_member",
+        "member_contract::systemd_p07_split_ready_controller"
+      ],
+      "fixtures": [
+        "portable",
+        "workspace-vm",
+        "transport-vm",
+        "p07-split-ready-vm"
+      ],
+      "required": "Keep guest output resembling control opaque. In the private test transport, duplicate and delay Ready (including a duplicate whose suffix waits for Exec), terminal and Exec frames, including old Exec after a newer start. Only current identities update state; an accepted sequence has at most one start and one terminal.",
+      "observed": "Binary/control-like stdout and stderr arrived separately through actual guest/HTTP. Private production codec sessions ignored duplicate Ready/terminal and stale command frames, and rejected old/out-of-order Exec. Launched PID 1 rejected old and failed IDs after reuse and during newer work; independent marker confirmed one guest effect. The repaired production supervisor decoder preserved the original exit 23 after the active-ID replay rejection. The startup handshake completes on the first accepted, identity-matched Ready and hands any trailing bytes to the Exec reader: the retained `p07-split-ready` fixture withholds the duplicate Ready's last two bytes until Exec, then returns a valid command response, and that exact exit 7 is required on the instance. Dropping the retained prefix desynchronises framing and cannot produce that terminal.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-09-private-wire-contracts.md",
+        ".loop/archive/stage-16-guest-command-ownership.md",
+        ".loop/archive/stage-29-exec-sequence-sensitivity.md",
+        ".loop/archive/stages-16-17-checkpoint-repair.md",
+        ".loop/archive/stage-24-exec-transport.md",
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/judge-repair-p07-duplicate-ready.md",
+        ".loop/archive/judge-repair-p07-exec-gated/",
+        ".loop/archive/judge-repair-p07-split-ready/"
+      ]
+    },
+    {
+      "id": "P08",
+      "status": "PASS",
+      "invariants": [
+        "I4",
+        "I5",
+        "I7",
+        "I10"
+      ],
+      "production": [
+        "apps/switchboard/src/machine/client.rs",
+        "apps/switchboard/src/machine/server/linux.rs",
+        "apps/switchboard/src/machine/wire.rs",
+        "apps/switchboard/src/machine_control/exec.rs",
+        "apps/switchboard/src/resources_exec.mjs",
+        "crates/machine/src/protocol/init.rs",
+        "crates/machine/src/protocol/workspace.rs",
+        "crates/machine/src/linux/launch.rs",
+        "crates/machine/src/linux/workspace.rs"
+      ],
+      "checks": [
+        "machine::authenticated_machine_member",
+        "machine::resources_browser::two_member_browser_fixture",
+        "protocol_contract::init::p02_p08_malformed_init_headers_and_fields",
+        "protocol_contract::init::p05_p08_identity_and_version_mismatch_leave_only_unknown_outcome",
+        "protocol_contract::workspace::p08_workspace_requires_exact_version_and_direction_tags",
+        "resources_exec.test.mjs::cancels and unlocks an open body on protocol failure"
+      ],
+      "fixtures": [
+        "transport-vm",
+        "browser-vm",
+        "portable"
+      ],
+      "required": "Qualify each supported combination and refuse incompatible versions on operator/member/init/workspace boundaries, including installed helper mismatch, without shell fallback, guessed decoding, downgrade, or loss of already-created ownership.",
+      "observed": "Only the stock Linux chain was qualified: authenticated swactor/machine/1 on Iroh, shipped Linux launcher and static v1 init, v1 Unix workspace, Dashboard HTTP JSON and application/vnd.swactor.machine-exec.v1. Shipped browser/HTTP completed native lifecycle and real streams; shell-only ALPN and unsupported machine version refused. An installed test init v2 Ready did not start guest work or reach Running; committed setup and native effects were durably cleaned. Root fixture Unix v2 Fence response blocked admission without repeated fencing or native effects, and stock v1 workspace restored Ready. The mismatch peer was not an alternate installed workspace daemon release. No legacy/shell compatibility, non-Linux, mixed shipped daemon releases, live handoff or T480 qualification was observed.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-09-private-wire-contracts.md",
+        ".loop/archive/stage-22-authenticated-member-transport.md",
+        ".loop/archive/stage-24-exec-transport.md",
+        ".loop/archive/stage-27-application-browser-gate.md"
+      ]
+    },
+    {
+      "id": "U01",
+      "status": "PASS",
+      "invariants": [
+        "I2",
+        "I4",
+        "I10"
+      ],
+      "production": [
+        "apps/switchboard/src/resources_page.js",
+        "apps/switchboard/src/resources_page.html",
+        "apps/switchboard/src/browser_auth.rs",
+        "apps/switchboard/src/machine_control.rs",
+        "crates/machine/src/linux/host.rs"
+      ],
+      "checks": [
+        "machine::resources_browser::two_member_browser_fixture"
+      ],
+      "fixtures": [
+        "browser-vm"
+      ],
+      "required": "Start empty and unready, authorize the browser, display the actual missing prerequisite and local setup instructions, refresh after out-of-band repair without clearing state/restarting, then save the first offer. Browser must not perform privileged host setup.",
+      "observed": "Before Authorize, Load was disabled. First pin at revision 0 showed zero offered bytes, unknown effective limits and the missing /proc prerequisite with setup instructions. Browser operations left prerequisites/native inventory unchanged. Out-of-band repair and Refresh produced Ready without restarting operator/member; first Save committed revision 1.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-25-resources-inventory-offers.md",
+        ".loop/archive/stage-27-application-browser-gate.md"
+      ]
+    },
+    {
+      "id": "U02",
+      "status": "PASS",
+      "invariants": [
+        "I1",
+        "I2",
+        "I4",
+        "I5",
+        "I7"
+      ],
+      "production": [
+        "apps/switchboard/src/resources_page.js",
+        "apps/switchboard/src/resources_exec.mjs",
+        "apps/switchboard/src/machine_control.rs",
+        "crates/machine/src/service.rs",
+        "crates/machine/src/linux/teardown.rs"
+      ],
+      "checks": [
+        "machine::resources_browser::two_member_browser_fixture"
+      ],
+      "fixtures": [
+        "browser-vm"
+      ],
+      "required": "Offer a real core, observe committed Pending before Ready, then run both §1 commands. Withdraw the held core, inspect it, explicitly confirm workspace deletion, observe ShuttingDown before native confirmation and prove the withdrawn core stays unavailable after release.",
+      "observed": "Paused Prepare exposed committed Pending and held CPU 0 with Run disabled. Resuming produced Running; browser showed out/err and exit 7, then ready and exit 0, confirmed by workspace read. Additional binary output matched 10,064 stdout / 6,076 stderr bytes. Withdrawing the core preserved its backing and native allocation. Confirmed Terminate remained Shutting down with held mount at the removal barrier, then became authoritative Terminated with ledger/native absence; new Create was denied on the withdrawn core.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-26-resources-instance-lifecycle.md",
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/judge-repair-u03-held-snapshot.md"
+      ]
+    },
+    {
+      "id": "U03",
+      "status": "PASS",
+      "invariants": [
+        "I2",
+        "I4",
+        "I5",
+        "I10"
+      ],
+      "production": [
+        "apps/switchboard/src/resources_page.js",
+        "apps/switchboard/src/machine_control.rs",
+        "crates/machine/src/service.rs"
+      ],
+      "checks": [
+        "machine::resources_browser::two_member_browser_fixture"
+      ],
+      "fixtures": [
+        "browser-vm"
+      ],
+      "required": "Compete on the same offer revision in two tabs and delay Resources/Instance while switching between two real members. Reject stale offer and stale allocations/readiness/phase; reconcile selected details on a newer same-node resource snapshot even if the held row disappears.",
+      "observed": "Two edits at revision 1 produced one revision-2 winner and explicit reload for the loser. Switching from paused first to second cancelled both real pending old-node GETs; selected node retained its own readiness, held resources, revision and phase (no synthetic late success). The Stage 27 repair used newer same-node snapshots to obtain fresh authoritative details for busy Running, blocked ShuttingDown and Terminated with the held row gone, disabling stale Run and confirming independent native cleanup. An offline or unreachable member no longer leaves a stale row actionable: any snapshot discard marks the selected instance unconfirmed — the details block is hidden, the phase is labelled as not confirmed by a current snapshot, and Exec, Terminate and the deletion confirmation stay disabled until a fresh Instance read or a matching fresh snapshot restores it. Reachability is treated as unknown after any failed read that the member did not authoritatively reject: a pre-submission Create rejection withdraws the snapshot, offer, Create, Exec, Terminate and the confirmation and labels the row unconfirmed, and an Inspect-first failure does the same. A detail read newer than the displayed aggregate marks that aggregate stale and hides it, so a sibling's core is never presented as unheld.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-25-resources-inventory-offers.md",
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/stage-27-checkpoint-repair.md",
+        ".loop/archive/judge-repair-u04-stale-instance.md",
+        ".loop/archive/judge-repair-u04-unready-create.md",
+        ".loop/archive/judge-repair-u04-delayed-reads.md",
+        ".loop/archive/stage-29-cross-reads.md",
+        ".loop/archive/judge-repair-u04-save-inspect.md",
+        ".loop/archive/judge-repair-u05-ambiguous-create.md",
+        ".loop/archive/judge-repair-u03-late-create.md",
+        ".loop/archive/judge-repair-u03-held-snapshot.md",
+        ".loop/archive/judge-repair-u03-replay-snapshot.md"
+      ]
+    },
+    {
+      "id": "U04",
+      "status": "PASS",
+      "invariants": [
+        "I2",
+        "I10"
+      ],
+      "production": [
+        "apps/switchboard/src/resources_page.js",
+        "apps/switchboard/src/machine_control/dto.rs",
+        "crates/machine/src/store.rs"
+      ],
+      "checks": [
+        "machine::resources_browser::seed_offer",
+        "machine::resources_browser::two_member_browser_fixture"
+      ],
+      "fixtures": [
+        "browser-vm"
+      ],
+      "required": "Seed revisions above 2^53, use ordinary browser inputs and Save to update the offer above 2^53 without a huge allocation, compare exact input/JSON/SQL and separate configured/effective/held values, then lose connectivity and show unavailable rather than free.",
+      "observed": "Seeded offer revision 9007199254740993 and state revision 9007199254740995. Browser input, HTTP, DOM and SQLite agreed on RAM 9007199254740995, workspace 9007199254740997 and committed offer revision 9007199254740994. Effective ceilings 469762048/402653184 and held allocations stayed distinct. Stopping the second member hid readiness, budgets and editor, returned unknown on Inspect and did not change its offer or the first member's readiness. An offline or unreachable member no longer leaves a stale row actionable: any snapshot discard marks the selected instance unconfirmed — the details block is hidden, the phase is labelled as not confirmed by a current snapshot, and Exec, Terminate and the deletion confirmation stay disabled until a fresh Instance read or a matching fresh snapshot restores it. Reachability is treated as unknown after any failed read that the member did not authoritatively reject: a pre-submission Create rejection withdraws the snapshot, offer, Create, Exec, Terminate and the confirmation and labels the row unconfirmed, and an Inspect-first failure does the same. A detail read newer than the displayed aggregate marks that aggregate stale and hides it, so a sibling's core is never presented as unheld.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-25-resources-inventory-offers.md",
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/judge-repair-u04-stale-instance.md",
+        ".loop/archive/judge-repair-u04-unready-create.md",
+        ".loop/archive/judge-repair-u04-delayed-reads.md",
+        ".loop/archive/stage-29-cross-reads.md",
+        ".loop/archive/judge-repair-u04-save-inspect.md"
+      ]
+    },
+    {
+      "id": "U05",
+      "status": "PASS",
+      "invariants": [
+        "I3",
+        "I4",
+        "I5",
+        "I7",
+        "I8"
+      ],
+      "production": [
+        "apps/switchboard/src/resources_page.js",
+        "apps/switchboard/src/resources_exec.mjs",
+        "apps/switchboard/src/machine_control/exec.rs",
+        "crates/machine/src/service.rs",
+        "crates/machine/src/linux/teardown.rs"
+      ],
+      "checks": [
+        "machine::resources_browser::two_member_browser_fixture"
+      ],
+      "fixtures": [
+        "browser-vm"
+      ],
+      "required": "Observe a true startup failure, busy command, dropped Create acknowledgment, inherited-pipe incomplete output and cleanup held by a busy real mount. Restore prerequisites or explicitly retry; keep the original token, never replay Exec, and show held resources until verified removal.",
+      "observed": "Removing the probed fixture launcher produced a retained startup error with no native leaks. A real 202 body cut preserved the original token across reload and wrong-node selection; explicit original-node resolution found one durable ID/setup. Two tabs witnessed Busy without a rejected-command effect; cancellation released only its lease, inherited output was incomplete at 2000 ms and exit 127 was distinct from failed start. A pinned mount kept CPU, loop and image held while the other member ran new work; explicit retry after unpin completed. In the separate release rollback regression, the browser hid retry while native work was outstanding, then distinguished an unrecorded native completion from a lost worker. It required a new deletion confirmation and issued exactly one retry; SQL settled the original teardown after native absence, and only then did the browser show Terminated.",
+      "gap": "",
+      "evidence": [
+        ".loop/archive/stage-26-resources-instance-lifecycle.md",
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/stage-27-checkpoint-repair.md",
+        ".loop/archive/judge-repair-4.md",
+        ".loop/archive/judge-repair-u04-unready-create.md",
+        ".loop/archive/judge-repair-u05-ambiguous-create.md",
+        ".loop/archive/judge-repair-u05-resolved-status.md",
+        ".loop/archive/judge-repair-u03-replay-snapshot.md",
+        ".loop/archive/judge-repair-u05-rejected-resolve.md",
+        ".loop/archive/judge-repair-u05-workspace-size.md",
+        ".loop/archive/judge-repair-u05-ram-alignment.md",
+        ".loop/archive/judge-repair-u05-terminate-detail.md",
+        ".loop/archive/judge-repair-u05-retry-confirmation.md",
+        ".loop/archive/judge-repair-u05-rollback-fixture.md"
+      ]
+    },
+    {
+      "id": "U06",
+      "status": "BLOCKED",
+      "invariants": [
+        "I1",
+        "I2",
+        "I3",
+        "I4",
+        "I5",
+        "I6",
+        "I7",
+        "I9",
+        "I10"
+      ],
+      "production": [
+        "apps/switchboard/src/resources_page.js",
+        "apps/switchboard/src/machine_control.rs",
+        "apps/switchboard/src/machine/client.rs",
+        "crates/machine/src/linux/member.rs",
+        "crates/machine/src/service.rs",
+        "crates/machine/src/linux/workspace.rs"
+      ],
+      "checks": [
+        "§7 A1–A7 — manual T480 qualification"
+      ],
+      "fixtures": [
+        "t480-manual"
+      ],
+      "required": "Separately authorize A1–A7 on the verified pinned T480 via Switchboard: first-use UI/real topology and workspace, native limits, ordering/token replay, prerequisite recovery, setup/teardown race, caller interruption and member restart. Record actual streams/status, limits, UI and native cleanup; live offer changes require consent.",
+      "observed": "Authorized rollout activated the Machine-capable operator and pinned T480 member with identities and ledgers preserved. A1/A2/A6 passed: real sibling sets [2,6] and [3,7], exact separate Exec streams and status, native CPU/RAM/swap/PID limits, confined OOM and ENOSPC, and browser reload during Create and Exec. A3 passed across two runs: the original run showed a single winner for the last offered core and withdrawal while held with refused admission after release. The manual replay window recorded one fresh launch at Running; an exact same-token POST returned HTTP 200 and the same Running ID with replay=true, without another record or setup row. The original launcher and empty offer were independently verified restored at revision 7. An earlier recorder positive-control run did not replay while recording; its launcher rollback and later empty offer restoration at revision 5 are separate observations. A4 ordinary rejected/corrected requests recovered without restart; A5 normal Terminate released a Running instance. In the A7 recorder window, one fresh instance reached Running with one launch record. An ordinary graceful restart advanced the member epoch from 8 to 9 with the recorder and nonempty offer still active. The same recorder device/inode retained the exact original record, the ledger added only a settled epoch-8 teardown, the same ID became Terminated, and all holds and native instance resources cleared. The original launcher and empty offer were independently verified restored at revision 9.",
+      "gap": "Under the permitted live-work scope, A4 missing delegation, invalid registered rootfs and native workspace allocation failure were not induced; A5 did not capture Terminate during setup, late native success or a forced removal failure. For A7, graceful stop completed cleanup before reopen, so refusal of admission while old native resources were unconfirmed remains unverified. No isolated or graceful-stop result substitutes for the missing live observations.",
+      "evidence": [
+        ".loop/archive/stage-27-application-browser-gate.md",
+        ".loop/archive/stage-28-power-loss-durability.md",
+        ".loop/archive/stage-29-m01-durable-boundaries.md#u06-operational-blocker",
+        ".loop/archive/stage-30-t480-qualification.md",
+        ".loop/archive/stage-30-t480-a7-before.log",
+        ".loop/archive/stage-30-t480-a7-after.log",
+        ".loop/archive/stage-30-a3-launch-recorder.md#t480-positive-control-and-rollback",
+        ".loop/archive/stage-30-a3-launch-recorder/t480-fresh.log",
+        ".loop/archive/stage-30-a3-launch-recorder/t480-restored.log",
+        ".loop/archive/stage-30-a3-launch-recorder/t480-offer-resources.json",
+        ".loop/archive/stage-30-a3-launch-recorder/t480-offer-verified.log",
+        ".loop/archive/stage-30-a3-replay-window.md",
+        ".loop/archive/stage-30-a3-replay-window/browser-replay.json",
+        ".loop/archive/stage-30-a3-replay-window/after-replay.json",
+        ".loop/archive/stage-30-a7-restart-window.md",
+        ".loop/archive/stage-30-a7-restart-window/before-restart.json",
+        ".loop/archive/stage-30-a7-restart-window/after-restart.json",
+        ".loop/archive/stage-30-a7-restart-window/restored.json",
+        ".loop/archive/stage-30-a3-replay-window/restored.json"
+      ]
+    }
+  ]
+}

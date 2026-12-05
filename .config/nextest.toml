@@ -18,6 +18,12 @@ filter = 'package(switchboard) & test(=production_fleet_and_seeded_chaos)'
 # deadline; broad suite timeouts stay unchanged.
 slow-timeout = { period = "960s", terminate-after = 1 }
 
+[[profile.default.overrides]]
+filter = 'package(swactor-machine) & binary(store_contract) & test(/m01_m15_seeded_(strict|faulted)_service_histories$/)'
+# These campaigns each run 1,000 histories against real, synced SQLite WALs.
+# Keep the full campaign and a separate watchdog for host filesystem latency.
+slow-timeout = { period = "600s", terminate-after = 1 }
+
 [profile.sanity]
 # Keep the bounded execution policy explicit: `inherits` requires nextest
 # 0.9.115, and older versions silently ignore it (dropping the thread bound).

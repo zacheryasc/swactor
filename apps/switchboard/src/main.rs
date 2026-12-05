@@ -40,6 +40,8 @@ mod lifecycle;
 mod live_publication;
 #[cfg(any(not(test), unix))]
 mod local_control;
+#[cfg(all(not(test), feature = "machine", target_os = "linux"))]
+mod machine_member;
 mod measurement;
 mod names;
 mod observability;
@@ -134,6 +136,11 @@ Only the holder of the pinned operator private key is the operator; joining gran
 The same identity directory must not be used by multiple running nodes.\n\
 Interactive connect forwards Ctrl-C to the remote shell; Ctrl-] disconnects.";
 
+#[cfg(all(not(test), feature = "machine", target_os = "linux"))]
+const MACHINE_HELP: &str = "\n\nMachine (opt-in):\n\
+  machine-install DIR      Install an empty machine ledger as the unprivileged member\n\
+  --machine-config PATH    Enable the machine backend on a member (absolute path)";
+
 #[cfg(not(test))]
 struct Options {
     identity: bool,
@@ -144,6 +151,8 @@ struct Options {
     peers: Vec<PublicKey>,
     dashboard_port: Option<u16>,
     shell: String,
+    #[cfg(all(feature = "machine", target_os = "linux"))]
+    machine_config: Option<PathBuf>,
 }
 
 #[cfg(not(test))]
@@ -162,10 +171,14 @@ impl Options {
             } else {
                 std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned())
             },
+            #[cfg(all(feature = "machine", target_os = "linux"))]
+            machine_config: None,
         };
         while let Some(arg) = args.next() {
             if arg == "--help" || arg == "-h" {
                 println!("{HELP}");
+                #[cfg(all(feature = "machine", target_os = "linux"))]
+                println!("{MACHINE_HELP}");
                 return Ok(None);
             }
             if arg == "identity" {
@@ -189,6 +202,14 @@ impl Options {
                     options.dashboard_port = Some(value.parse().context("invalid dashboard port")?)
                 }
                 "--shell" => options.shell = value,
+                #[cfg(all(feature = "machine", target_os = "linux"))]
+                "--machine-config" => {
+                    ensure!(
+                        options.machine_config.is_none(),
+                        "--machine-config specified twice"
+                    );
+                    options.machine_config = Some(value.into());
+                }
                 _ => bail!("unknown option {arg}; use --help"),
             }
         }
@@ -600,6 +621,13 @@ fn main() -> Result<()> {
         println!("{}", build_info::VERSION);
         return Ok(());
     }
+    #[cfg(all(feature = "machine", target_os = "linux"))]
+    if first.as_deref() == Some("machine-install") {
+        const USAGE: &str = "usage: switchboard machine-install <absolute-ledger-dir>";
+        let directory = args.next().context(USAGE)?;
+        ensure!(args.next().is_none(), "{USAGE}");
+        return machine_member::install(std::path::Path::new(&directory));
+    }
     if first.as_deref() == Some("trace") {
         let code = trace_cli::run(args.collect(), |spec| {
             let (engine, runtime) = client_engine()?;
@@ -682,6 +710,13 @@ fn main() -> Result<()> {
     let Some(mut options) = Options::parse(first.into_iter().chain(args))? else {
         return Ok(());
     };
+    #[cfg(all(feature = "machine", target_os = "linux"))]
+    if options.machine_config.is_some() {
+        ensure!(
+            !options.identity,
+            "--machine-config requires a running member"
+        );
+    }
     let secret = identity(&options)?;
     if options.identity {
         println!("{}", secret.public());
@@ -691,6 +726,18 @@ fn main() -> Result<()> {
     let relay = options.relay.take().or(bootstrap.relay_url);
     let operator = bootstrap.operator_public_key;
     let is_operator = secret.public() == operator;
+    #[cfg(all(feature = "machine", target_os = "linux"))]
+    ensure!(
+        !is_operator || options.machine_config.is_none(),
+        "--machine-config is available only to members, not the operator"
+    );
+    #[cfg(all(feature = "machine", target_os = "linux"))]
+    let machine_config = options
+        .machine_config
+        .as_deref()
+        .map(machine_member::load)
+        .transpose()
+        .context("load machine member configuration")?;
     let names = if is_operator {
         Some(Arc::new(names::NameBindings::load(
             &options.state,
@@ -730,6 +777,25 @@ fn main() -> Result<()> {
     let engine = Engine::new(parts, TokioBackend::new(tokio_config)?)?;
     let metrics = Arc::clone(engine.metrics());
     let clock = engine.handle();
+    #[cfg(all(feature = "machine", target_os = "linux"))]
+    let machine = machine_config
+        .map(|config| {
+            machine_member::Running::open(&runtime, &clock, engine.task_spawner(), config)
+        })
+        .transpose()
+        .context("start configured machine member")?;
+    let alpns = vec![
+        iroh_driver::TELEMETRY_ALPN.to_vec(),
+        remote_shell::ALPN.to_vec(),
+    ];
+    #[cfg(feature = "machine")]
+    let alpns = if is_operator {
+        alpns
+    } else {
+        let mut alpns = alpns;
+        alpns.push(switchboard::machine::wire::ALPN.to_vec());
+        alpns
+    };
     let mut driver = IrohDriver::with_engine(
         engine.task_spawner().with_label(TaskKind::Transport),
         clock.clone(),
@@ -741,10 +807,7 @@ fn main() -> Result<()> {
             bind_port: None,
             node: Default::default(),
             peer_auth: Some(Arc::new(Mutex::new(allow))),
-            additional_alpns: vec![
-                iroh_driver::TELEMETRY_ALPN.to_vec(),
-                remote_shell::ALPN.to_vec(),
-            ],
+            additional_alpns: alpns,
         },
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -758,6 +821,34 @@ fn main() -> Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("start distribution actors: {error:?}"))?;
     let driver = Arc::new(driver);
+    #[cfg(feature = "machine")]
+    let machine_deadlines = switchboard::machine::Deadlines::new(&runtime, clock.clone())?;
+    #[cfg(feature = "machine")]
+    let machine_client = if is_operator {
+        Some(
+            switchboard::machine::Client::new(
+                driver.endpoint(),
+                operator,
+                machine_deadlines.clone(),
+            )
+            .map_err(|error| anyhow::anyhow!(error.detail))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(feature = "machine")]
+    let machine_transport = switchboard::machine::Server::new(
+        driver.clone(),
+        operator,
+        machine_deadlines.clone(),
+        engine.task_spawner().with_label(TaskKind::Transport),
+    );
+    #[cfg(all(feature = "machine", target_os = "linux"))]
+    let machine_transport = if let Some(member) = &machine {
+        machine_transport.with_member(member.control())
+    } else {
+        machine_transport
+    };
     let peers: Vec<_> = options
         .peers
         .iter()
@@ -787,6 +878,33 @@ fn main() -> Result<()> {
         is_operator,
     );
     let (observability_view, observability_pages, script_url) = observability_view::registration();
+    #[cfg(feature = "machine")]
+    let browser_auth = observability.browser_auth();
+    #[cfg(feature = "machine")]
+    let machine_controls = dashboard::DashboardPlugin::new(switchboard::machine_control::routes(
+        browser_auth.clone(),
+        machine_client,
+        machine_deadlines,
+        relay.clone(),
+    ));
+    #[cfg(feature = "machine")]
+    let resources_page = names.as_ref().map(|names| {
+        let names = Arc::clone(names);
+        let configured_peers = options.peers.clone();
+        switchboard::machine_control::resources_plugin(browser_auth.clone(), move || {
+            let mut members: Vec<_> = names
+                .pinned()
+                .into_iter()
+                .map(|(name, node)| (Some(name), node))
+                .collect();
+            members.extend(configured_peers.iter().copied().map(|node| (None, node)));
+            // Prefer the persisted alias for each ID over its unnamed configured entry.
+            members.sort_by(|a, b| a.1.cmp(&b.1).then(b.0.is_some().cmp(&a.0.is_some())));
+            members.dedup_by_key(|member| member.1);
+            members.sort_unstable();
+            members
+        })
+    });
     let dashboard_bind = std::net::SocketAddr::new(
         bootstrap.dashboard.bind.ip(),
         options
@@ -828,21 +946,32 @@ fn main() -> Result<()> {
             metrics: Arc::clone(&metrics),
         },
     );
-    let server = dashboard.http_server_with_plugins(vec![
-        observability_pages,
-        observability.plugin(dashboard_bind),
-    ]);
+    let plugins = vec![observability_pages, observability.plugin(dashboard_bind)];
+    #[cfg(feature = "machine")]
+    let plugins = {
+        let mut plugins = plugins;
+        plugins.push(machine_controls);
+        plugins.extend(resources_page);
+        plugins
+    };
+    let server = dashboard.http_server_with_plugins(plugins);
     let perf_runtime = runtime.clone();
     let terminal = TerminalObservation {
         runtime: runtime.clone(),
         owner,
         result: None,
     };
+    #[cfg(all(feature = "machine", target_os = "linux"))]
+    let machine_configured = machine.is_some();
     engine.task_spawner().with_label(TaskKind::Node).spawn(async move {
         let mut terminal = terminal;
         tokio::pin!(server);
         let remote_shells = shell_service.run();
         tokio::pin!(remote_shells);
+        #[cfg(feature = "machine")]
+        let machine_sessions = Arc::new(machine_transport).run();
+        #[cfg(feature = "machine")]
+        tokio::pin!(machine_sessions);
         let result = async {
             let address = tokio::select! {
                 address = dashboard.wait_until_ready() => address?,
@@ -851,6 +980,15 @@ fn main() -> Result<()> {
             observability.set_dashboard_address(address);
             println!("Version: {}", build_info::VERSION);
             println!("Node: {}\nRole: {}\nOperator: {operator}\nDashboard: http://{address}/", driver.listen_addr(), if is_operator { "operator (public enrollment)" } else { "member" });
+            #[cfg(all(feature = "machine", target_os = "linux"))]
+            if !is_operator {
+                let machine_status = if machine_configured {
+                    "enabled"
+                } else {
+                    "unsupported (not configured)"
+                };
+                println!("Machine backend: {machine_status}");
+            }
             #[cfg(unix)]
             match local_control::socket_path(operator) {
                 Ok(path) if is_operator => println!("Control: {}", path.display()),
@@ -859,12 +997,22 @@ fn main() -> Result<()> {
                 ),
                 Err(error) => println!("Control: unavailable ({error:#})"),
             }
-            tokio::select! {
-                result = stop_signal() => result,
-                result = drive_peers(&driver, &peers, &runtime, owner, effect_requests, telemetry_wake, &observability) => result,
-                result = &mut remote_shells => result.context("shell session service stopped"),
-                _ = &mut server => bail!("dashboard stopped unexpectedly"),
-            }
+            let node = async {
+                tokio::select! {
+                    result = stop_signal() => result,
+                    result = drive_peers(&driver, &peers, &runtime, owner, effect_requests, telemetry_wake, &observability) => result,
+                    result = &mut remote_shells => result.context("shell session service stopped"),
+                    _ = &mut server => bail!("dashboard stopped unexpectedly"),
+                }
+            };
+            #[cfg(feature = "machine")]
+            let node = async {
+                tokio::select! {
+                    result = node => result,
+                    _ = &mut machine_sessions => bail!("machine transport stopped"),
+                }
+            };
+            node.await
         }.await;
         dashboard.shutdown();
         driver.close().await;
@@ -881,6 +1029,15 @@ fn main() -> Result<()> {
         _ => None,
     };
     let result = completion.wait().map_err(anyhow::Error::msg);
+    #[cfg(all(feature = "machine", target_os = "linux"))]
+    let result = match (
+        result,
+        machine.map(machine_member::Running::shutdown).transpose(),
+    ) {
+        (result, Ok(_)) => result,
+        (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(shutdown)) => Err(error.context(format!("{shutdown:#}"))),
+    };
     drop(engine);
     result
 }

@@ -8,6 +8,9 @@ Docker, provisioning service, or VPN.
 Commands below run from the repository root. See the [behavior contract](SWITCHBOARD_SPEC.md)
 and [testing and platform qualification guide](TESTING.md) for acceptance details.
 
+The experimental [Machine Resources feature](../../tools/swactor-machine/README.md)
+is not included in default Switchboard builds.
+
 ## Connect your first member
 
 Builds require Git and a native SHA-256 checkout, not a source archive or the old
