@@ -176,6 +176,22 @@ pub(crate) struct ProcessThreadHandle {
     join: Option<OwnedIoThread<()>>,
 }
 
+/// An independently owned child. Dropping the handle does not signal the child;
+/// it remains eligible for asynchronous reaping by the process runtime.
+#[cfg(target_os = "linux")]
+pub struct DetachedProcess(tokio::process::Child);
+
+#[cfg(target_os = "linux")]
+impl DetachedProcess {
+    pub fn start(command: Command) -> io::Result<Self> {
+        tokio::process::Command::from(command).spawn().map(Self)
+    }
+
+    pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.0.wait().await
+    }
+}
+
 pub(crate) struct ProcessSupervisorThread;
 
 impl ProcessSupervisorThread {
@@ -402,13 +418,15 @@ fn supervisor_thread_main(
 ) {
     let mut state = SupervisorState::Spawning;
     let mut output_threads = Vec::new();
+    let child_manages_terminal = resources.child_manages_terminal();
     let mut child = ChildOwner {
         child: None,
         input_writer: None,
         #[cfg(target_os = "linux")]
-        terminal_session: input
-            .as_ref()
-            .is_some_and(|input| input.terminal_size.is_some()),
+        terminal_session: !child_manages_terminal
+            && input
+                .as_ref()
+                .is_some_and(|input| input.terminal_size.is_some()),
         events: events.clone(),
     };
     let pid: Option<u32>;
@@ -427,7 +445,7 @@ fn supervisor_thread_main(
     let terminal_io = (|| -> io::Result<_> {
         if let Some(size) = input.as_ref().and_then(|input| input.terminal_size) {
             let terminal = TerminalSession::new(size)?;
-            terminal.configure_command(&mut cmd)?;
+            terminal.configure_command(&mut cmd, !child_manages_terminal)?;
             Ok(Some(terminal.into_io()?))
         } else {
             cmd.stdin(if input.is_some() {

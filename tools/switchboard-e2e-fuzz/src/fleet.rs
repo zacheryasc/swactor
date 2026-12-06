@@ -1,5 +1,6 @@
 //! Private Linux production-binary fixture and independent OS observations.
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -7,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -251,31 +252,95 @@ pub(crate) fn proc_identity(pid: u32) -> Option<(u32, String, char)> {
         fields.first()?.chars().next()?,
     ))
 }
+
+fn proc_ids() -> Result<impl Iterator<Item = u32>> {
+    Ok(fs::read_dir("/proc")
+        .map_err(|e| io_fail("process-observation", e))?
+        .filter_map(std::result::Result::ok)
+        .filter_map(|e| e.file_name().to_str()?.parse().ok()))
+}
+
+pub(crate) fn pid_namespace(pid: u32) -> io::Result<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/ns/pid"))
+}
+
+fn namespace_pid(host: u32, namespace: &OsStr) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{host}/status")).ok()?;
+    let pid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))?
+        .split_ascii_whitespace()
+        .next_back()?
+        .parse()
+        .ok()?;
+    (pid_namespace(host).ok()?.as_os_str() == namespace).then_some(pid)
+}
+
+fn child_below(mut pid: u32, ancestor: u32) -> Option<u32> {
+    while pid > 1 && pid != ancestor {
+        let (parent, _, state) = proc_identity(pid)?;
+        if state == 'Z' {
+            return None;
+        }
+        if parent == ancestor {
+            return Some(pid);
+        }
+        pid = parent;
+    }
+    None
+}
+
+fn is_namespace_guard(pid: u32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|argv| argv.splitn(2, |&b| b == 0).nth(1) == Some(b"__shell_namespace_guard\0"))
+}
+
+pub(crate) const REMOTE_ID_COMMAND: &str =
+    "printf 'E2E_REMOTE:%s:%s\\n' \"$$\" \"$(/usr/bin/readlink /proc/$$/ns/pid)\"";
+
 pub(crate) struct Remote {
     pub pid: u32,
     started: String,
     pidfd: OwnedFd,
 }
 impl Remote {
-    pub fn capture(pid: u32, parent: u32) -> Result<Self> {
-        let (actual, started, state) = proc_identity(pid)
+    pub fn find(owns: impl Fn(u32) -> bool) -> Result<Option<Self>> {
+        let Some(pid) = proc_ids()?.find(|&pid| owns(pid)) else {
+            return Ok(None);
+        };
+        Self::capture(pid, owns).map(Some)
+    }
+
+    pub fn child(&self, pid: u32) -> Result<Self> {
+        let namespace = pid_namespace(self.pid).map_err(|e| io_fail("remote-shell", e))?;
+        Self::find(|host| {
+            proc_identity(host).is_some_and(|(parent, _, state)| parent == self.pid && state != 'Z')
+                && namespace_pid(host, namespace.as_os_str()) == Some(pid)
+        })?
+        .ok_or_else(|| {
+            fail(
+                "owned-process",
+                "remote-shell",
+                "child not found in owned PID namespace",
+            )
+        })
+    }
+
+    fn capture(pid: u32, owns: impl Fn(u32) -> bool) -> Result<Self> {
+        let (_, started, state) = proc_identity(pid)
             .ok_or_else(|| fail("owned-process", "remote-shell", "PID barrier vanished"))?;
-        check(
-            actual == parent && state != 'Z',
-            "owned-process",
-            "remote-shell",
-            "PID does not belong to owned parent",
-        )?;
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if fd < 0 {
             return Err(io_fail("pidfd", io::Error::last_os_error()));
         }
         let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
         check(
-            proc_identity(pid).is_some_and(|(_, s, _)| s == started),
+            state != 'Z'
+                && owns(pid)
+                && proc_identity(pid).is_some_and(|(_, s, state)| s == started && state != 'Z'),
             "owned-process",
             "remote-shell",
-            "PID changed during pidfd capture",
+            "process identity changed during pidfd capture",
         )?;
         Ok(Self {
             pid,
@@ -349,11 +414,24 @@ pub(crate) struct Fleet<'a> {
     required_cursor: Option<(u64, u64)>,
 }
 impl<'a> Fleet<'a> {
+    pub fn supervised(
+        inputs: &Inputs,
+        specs: &[NodeSpec],
+        limits: &Limits,
+        evidence: &'a mut Evidence,
+        serial: u32,
+    ) -> Result<Self> {
+        let base = std::env::var_os("SWITCHBOARD_E2E_ROOT")
+            .ok_or_else(|| io_fail("supervisor", "private root not provided"))?;
+        Self::new(inputs, specs, limits, evidence, Path::new(&base), serial)
+    }
+
     pub fn new(
         inputs: &Inputs,
         specs: &[NodeSpec],
         limits: &Limits,
         evidence: &'a mut Evidence,
+        base: &Path,
         serial: u32,
     ) -> Result<Self> {
         if inputs
@@ -368,11 +446,7 @@ impl<'a> Fleet<'a> {
                 "native recipes currently require /bin/sh",
             ));
         }
-        let base = std::env::var_os("SWITCHBOARD_E2E_ROOT")
-            .ok_or_else(|| io_fail("supervisor", "private root not provided"))?;
-        let root = PathBuf::from(base)
-            .join("private")
-            .join(format!("f{serial}"));
+        let root = base.join("private").join(format!("f{serial}"));
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -458,8 +532,11 @@ impl<'a> Fleet<'a> {
         fs::write(self.root.join("bootstrap.json"), serde_json::to_vec(&serde_json::json!({"relay_url": self.relay_url, "operator_public_key": self.nodes[&0].public})).map_err(|e| io_fail("bootstrap", e))?).map_err(|e| io_fail("bootstrap", e))
     }
     pub fn command(&self, node: u32) -> Command {
+        self.command_with(node, Command::new(&self.binary))
+    }
+
+    pub(crate) fn command_with(&self, node: u32, mut command: Command) -> Command {
         let home = &self.nodes[&node].home;
-        let mut command = Command::new(&self.binary);
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -668,6 +745,15 @@ impl<'a> Fleet<'a> {
         Ok(public)
     }
     pub fn start(&mut self, node: u32) -> Result<()> {
+        self.start_configured(node, self.command(node), Path::new("/bin/sh"))
+    }
+
+    pub(crate) fn start_configured(
+        &mut self,
+        node: u32,
+        mut command: Command,
+        shell: &Path,
+    ) -> Result<()> {
         check(
             self.nodes[&node].process.is_none(),
             "node-stopped",
@@ -676,13 +762,13 @@ impl<'a> Fleet<'a> {
         )?;
         self.freshness_barrier()?;
         let n = &self.nodes[&node];
-        let mut command = self.command(node);
         command
             .arg("--state")
             .arg(&n.state)
             .arg("--name")
             .arg(&n.name)
-            .args(["--dashboard-port", "0", "--shell", "/bin/sh"]);
+            .args(["--dashboard-port", "0", "--shell"])
+            .arg(shell);
         let id = self.spawn(command, "daemon")?;
         self.nodes.get_mut(&node).unwrap().process = Some(id);
         self.nodes.get_mut(&node).unwrap().starts += 1;
@@ -756,7 +842,7 @@ impl<'a> Fleet<'a> {
         }
         Ok(())
     }
-    fn snapshot(&mut self, view: &str) -> Result<Option<serde_json::Value>> {
+    pub(super) fn snapshot(&mut self, view: &str) -> Result<Option<serde_json::Value>> {
         self.pump()?;
         let Some(id) = self.nodes[&0].process else {
             return Ok(None);
@@ -932,29 +1018,60 @@ impl<'a> Fleet<'a> {
         self.probe(&self.nodes[&node].public.clone(), 0)
     }
     pub fn remote_barrier(&mut self, process: u64, node: u32) -> Result<Remote> {
-        self.send(process, b"printf 'E2E_REMOTE:%s\\n' \"$$\" >&2\n", 4096)?;
-        self.marker(process, b"E2E_REMOTE:", true)?;
+        self.send(
+            process,
+            format!("{REMOTE_ID_COMMAND} >&2\n").as_bytes(),
+            4096,
+        )?;
+        let remote = self.observe_remote(process, node, true)?;
+        // The harness barrier is saved raw but excluded from user recipe expectations.
+        self.processes.get_mut(&process).unwrap().err.clear();
+        Ok(remote)
+    }
+
+    pub(crate) fn observe_remote(
+        &mut self,
+        process: u64,
+        node: u32,
+        stderr: bool,
+    ) -> Result<Remote> {
+        self.marker(process, b"E2E_REMOTE:", stderr)?;
         let end = self.limit();
-        let pid = loop {
+        let (pid, namespace) = loop {
             let p = &self.processes[&process];
-            if let Some(pid) = String::from_utf8_lossy(&p.err)
-                .lines()
-                .find_map(|l| l.strip_prefix("E2E_REMOTE:")?.parse::<u32>().ok())
+            let stream = if stderr { &p.err } else { &p.out };
+            if let Some((pid, namespace)) = String::from_utf8_lossy(stream)
+                .split_inclusive('\n')
+                .find_map(|line| {
+                    let line = line.strip_suffix('\n')?.trim_end_matches('\r');
+                    let (_, identity) = line.split_once("E2E_REMOTE:")?;
+                    let (pid, namespace) = identity.split_once(':')?;
+                    Some((pid.parse::<u32>().ok()?, namespace.to_owned()))
+                })
             {
-                break pid;
+                break (pid, namespace);
             }
             self.wait(end, "remote-pid", "remote-shell")?;
         };
         let daemon = self.nodes[&node]
             .process
             .ok_or_else(|| fail("node-running", "daemon", "remote has no daemon"))?;
-        let remote = Remote::capture(pid, self.processes[&daemon].child.id())?;
+        let daemon = self.processes[&daemon].child.id();
+        let remote = Remote::find(|host| {
+            child_below(host, daemon).is_some()
+                && namespace_pid(host, OsStr::new(&namespace)) == Some(pid)
+        })?
+        .ok_or_else(|| {
+            fail(
+                "owned-process",
+                "remote-shell",
+                format!("PID {pid} in {namespace} is not a descendant of daemon {daemon}"),
+            )
+        })?;
         self.evidence.record(
             "remote-process",
-            serde_json::json!({"pid":pid,"birth":remote.started,"node":node,"process":process}),
+            serde_json::json!({"pid":remote.pid,"namespace_pid":pid,"birth":remote.started,"node":node,"process":process}),
         )?;
-        // The harness barrier is saved raw but excluded from user recipe expectations.
-        self.processes.get_mut(&process).unwrap().err.clear();
         Ok(remote)
     }
     pub fn open(&mut self, session: u32, node: u32, target: &str, named: bool) -> Result<()> {
@@ -1201,23 +1318,47 @@ impl<'a> Fleet<'a> {
             .filter_map(|n| n.process)
             .map(|id| self.processes[&id].child.id())
             .collect();
-        let retained_pids: BTreeSet<_> = retained
-            .iter()
-            .map(|id| self.sessions[id].remote.pid)
-            .collect();
+        // Each retained shell must own a distinct host-side launcher lineage.
+        // The daemon also holds one independent watchdog per such launcher.
+        let mut launchers = BTreeSet::new();
+        let mut guards = BTreeMap::<u32, usize>::new();
+        for id in retained {
+            let session = &self.sessions[id];
+            let daemon = self.processes[&self.nodes[&session.node].process.unwrap()]
+                .child
+                .id();
+            let launcher = child_below(session.remote.pid, daemon).ok_or_else(|| {
+                fail(
+                    "retained-session",
+                    "restoration",
+                    format!("session {id} lost its launcher"),
+                )
+            })?;
+            check(
+                launchers.insert(launcher),
+                "distinct-launchers",
+                "restoration",
+                format!("session {id} shares launcher {launcher}"),
+            )?;
+            *guards.entry(daemon).or_default() += 1;
+        }
         let end = self.limit();
         loop {
-            let children: BTreeSet<_> = fs::read_dir("/proc")
-                .map_err(|e| io_fail("restoration", e))?
-                .filter_map(std::result::Result::ok)
-                .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-                .filter(|pid| {
-                    proc_identity(*pid).is_some_and(|(parent, _, state)| {
-                        daemon_pids.contains(&parent) && state != 'Z'
-                    })
-                })
-                .collect();
-            if children == retained_pids {
+            let mut observed_launchers = BTreeSet::new();
+            let mut observed_guards = BTreeMap::<u32, usize>::new();
+            for pid in proc_ids()? {
+                if let Some((parent, _, state)) = proc_identity(pid)
+                    && daemon_pids.contains(&parent)
+                    && state != 'Z'
+                {
+                    if is_namespace_guard(pid) {
+                        *observed_guards.entry(parent).or_default() += 1;
+                    } else {
+                        observed_launchers.insert(pid);
+                    }
+                }
+            }
+            if observed_launchers == launchers && observed_guards == guards {
                 break;
             }
             self.wait(end, "undeclared-remote-process", "restoration")?;

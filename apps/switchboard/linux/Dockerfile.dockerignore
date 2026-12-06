@@ -1,5 +1,5 @@
 **
 !target/
-!target/debug/
-!target/debug/switchboard
-!target/debug/bootstrap.json
+!target/switchboard-dist/
+!target/switchboard-dist/switchboard
+!target/switchboard-dist/bootstrap.json

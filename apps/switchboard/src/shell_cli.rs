@@ -18,7 +18,7 @@ use crate::cli_terminal::Event;
 use crate::cli_terminal::Terminal;
 #[cfg(not(test))]
 use crate::local_control;
-use crate::protocol::{Frame, MAX_DATA, read_frame, write_frame};
+use crate::protocol::{Frame, MAX_DATA, read_frame, read_frame_reusing, write_frame};
 
 use crate::trace::{self, Kind, Sink, Stream};
 
@@ -482,10 +482,11 @@ pub(crate) async fn forward_output<
     error: &mut E,
     sink: Option<&Sink>,
 ) -> Result<i32> {
+    let mut storage = Vec::new();
     loop {
         // This future remains inside the independent output pump across input
         // progress; a partially received frame is never restarted.
-        match read_frame(reader)
+        match read_frame_reusing(reader, &mut storage)
             .await?
             .context("operator daemon disconnected before the shell exited")?
         {
@@ -501,6 +502,7 @@ pub(crate) async fn forward_output<
                     bytes.len(),
                     Some(chunk),
                 );
+                storage = bytes;
             }
             Frame::Stderr(bytes) => {
                 let chunk = trace::record(sink, Kind::Recv, Stream::Stderr, bytes.len(), None);
@@ -513,6 +515,7 @@ pub(crate) async fn forward_output<
                     bytes.len(),
                     Some(chunk),
                 );
+                storage = bytes;
             }
             Frame::Exit(status) => {
                 if let Some(sink) = sink {

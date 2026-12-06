@@ -616,6 +616,10 @@ fn run_forget_name(engine: Engine, tasks: TaskSpawner, name: String) -> Result<i
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
+    #[cfg(target_os = "linux")]
+    if let Some(mode @ ("__shell_namespace_init" | "__shell_namespace_guard")) = first.as_deref() {
+        return remote_shell::run_containment_helper(mode, args);
+    }
     if matches!(first.as_deref(), Some("--version" | "-V")) {
         ensure!(args.next().is_none(), "usage: switchboard --version");
         println!("{}", build_info::VERSION);
@@ -785,6 +789,8 @@ fn main() -> Result<()> {
         .transpose()
         .context("start configured machine member")?;
     let alpns = vec![
+        #[cfg(target_os = "linux")]
+        remote_shell::REUSABLE_ALPN.to_vec(),
         iroh_driver::TELEMETRY_ALPN.to_vec(),
         remote_shell::ALPN.to_vec(),
     ];
@@ -920,6 +926,10 @@ fn main() -> Result<()> {
     dashboard.register_view(observability_view);
     let shell_service = Arc::new(remote_shell::Service {
         tasks: engine.task_spawner().with_label(TaskKind::ShellSession),
+        #[cfg(target_os = "linux")]
+        runtime: runtime.clone(),
+        #[cfg(target_os = "linux")]
+        next_lease: std::sync::atomic::AtomicU64::new(0),
         clock: clock.clone(),
         driver: driver.clone(),
         relay: relay.clone(),
@@ -931,6 +941,7 @@ fn main() -> Result<()> {
         observability: observability.clone(),
         measurement: measurement::Source::new(runtime.clone(), &engine),
         measurement_lease: measurement::LeaseSlot::default(),
+        connections: remote_shell::Connections::default(),
     });
     let telemetry_tasks = engine.task_spawner().with_label(TaskKind::Telemetry);
     let telemetry_wake = telemetry.spawn(

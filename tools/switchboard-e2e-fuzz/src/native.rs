@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::case::*;
 use crate::evidence::Evidence;
 use crate::fleet::{
-    Fleet, Remote, Result, check, fail, invalid_frames, io_fail, recipe, wire_frame,
+    Fleet, REMOTE_ID_COMMAND, Result, check, fail, invalid_frames, io_fail, recipe, wire_frame,
 };
 
 pub fn execute(plan: &Plan, inputs: &Inputs, evidence: &mut Evidence) -> Result<()> {
@@ -19,7 +19,7 @@ pub fn execute(plan: &Plan, inputs: &Inputs, evidence: &mut Evidence) -> Result<
             .cases
             .first()
             .ok_or_else(|| fail("nonempty-plan", "harness", "empty retained history"))?;
-        let mut fleet = Fleet::new(inputs, &first.nodes, &plan.limits, evidence, 0)
+        let mut fleet = Fleet::supervised(inputs, &first.nodes, &plan.limits, evidence, 0)
             .map_err(|e| e.at(first.id, first.steps.first().map_or(0, |s| s.id)))?;
         for case in &plan.cases {
             run_case(
@@ -34,7 +34,7 @@ pub fn execute(plan: &Plan, inputs: &Inputs, evidence: &mut Evidence) -> Result<
         fleet.shutdown()?;
     } else {
         for case in &plan.cases {
-            let mut fleet = Fleet::new(inputs, &case.nodes, &plan.limits, evidence, case.id)
+            let mut fleet = Fleet::supervised(inputs, &case.nodes, &plan.limits, evidence, case.id)
                 .map_err(|e| e.at(case.id, case.steps.first().map_or(0, |s| s.id)))?;
             run_case(
                 &mut fleet,
@@ -771,19 +771,22 @@ fn child_tree(f: &mut Fleet<'_>) -> Result<()> {
     let end = f.limit();
     let (branch, child) = loop {
         let text = String::from_utf8_lossy(&f.processes[&f.sessions[&FIRST].process].out);
-        let branch = text
-            .lines()
-            .find_map(|l| l.strip_prefix("BRANCH:")?.parse::<u32>().ok());
-        let child = text
-            .lines()
-            .find_map(|l| l.strip_prefix("CHILD:")?.parse::<u32>().ok());
+        let pid = |prefix| {
+            text.split_inclusive('\n').find_map(|line| {
+                line.strip_suffix('\n')?
+                    .strip_prefix(prefix)?
+                    .parse::<u32>()
+                    .ok()
+            })
+        };
+        let (branch, child) = (pid("BRANCH:"), pid("CHILD:"));
         if let (Some(branch), Some(child)) = (branch, child) {
             break (branch, child);
         }
         f.wait(end, "child-tree-barrier", "remote-shell")?;
     };
-    let branch = Remote::capture(branch, f.sessions[&FIRST].remote.pid)?;
-    let child = Remote::capture(child, branch.pid)?;
+    let branch = f.sessions[&FIRST].remote.child(branch)?;
+    let child = branch.child(child)?;
     f.cancel(FIRST, false)?;
     retire(f, FIRST)?;
     f.gone(&child)?;
@@ -814,24 +817,9 @@ fn terminal(f: &mut Fleet<'_>) -> Result<()> {
     f.marker(id, b"SIGNAL_READY\r\n", false)?;
     f.send(id, &[3], 1)?;
     f.marker(id, b"INTERRUPTED", false)?;
-    f.send(
-        id,
-        b"printf 'CLI_REMOTE:%s\\n' \"$$\"; exec /bin/sleep 120\n",
-        4096,
-    )?;
-    f.marker(id, b"CLI_REMOTE:", false)?;
-    let end = f.limit();
-    let pid = loop {
-        if let Some(pid) = String::from_utf8_lossy(&f.processes[&id].out)
-            .lines()
-            .find_map(|l| l.split("CLI_REMOTE:").nth(1)?.trim().parse::<u32>().ok())
-        {
-            break pid;
-        }
-        f.wait(end, "terminal-remote-pid", "console")?;
-    };
-    let daemon = f.nodes[&1].process.unwrap();
-    let remote = Remote::capture(pid, f.processes[&daemon].child.id())?;
+    let identify = format!("{REMOTE_ID_COMMAND}; exec /bin/sleep 120\n");
+    f.send(id, identify.as_bytes(), 4096)?;
+    let remote = f.observe_remote(id, 1, false)?;
     f.send(id, &[0x1d], 1)?;
     f.terminal_restored(id, &slave, &before, 0)?;
     f.gone(&remote)

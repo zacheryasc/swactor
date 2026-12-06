@@ -1,3 +1,5 @@
+use std::io::{ErrorKind, IoSlice};
+
 use anyhow::{Result, bail, ensure};
 use swactor_process::TerminalSize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -62,13 +64,26 @@ pub enum Frame {
 }
 
 pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<Frame>> {
-    let mut tag = [0];
-    if reader.read(&mut tag).await? == 0 {
+    read_frame_reusing(reader, &mut Vec::new()).await
+}
+
+/// Read one frame, taking the supplied storage only for a byte payload.
+pub(crate) async fn read_frame_reusing(
+    reader: &mut (impl AsyncRead + Unpin),
+    storage: &mut Vec<u8>,
+) -> Result<Option<Frame>> {
+    let mut header = [0; 5];
+    let read = reader.read(&mut header).await?;
+    if read == 0 {
         return Ok(None);
     }
-    let len = reader.read_u32().await? as usize;
+    if read < header.len() {
+        reader.read_exact(&mut header[read..]).await?;
+    }
+    let [tag, a, b, c, d] = header;
+    let len = u32::from_be_bytes([a, b, c, d]) as usize;
     ensure!(len <= MAX_DATA, "shell frame exceeds {MAX_DATA} bytes");
-    let frame = match tag[0] {
+    let frame = match tag {
         0 => {
             ensure!((1..=256).contains(&len), "invalid shell open frame");
             Frame::Open {
@@ -88,9 +103,10 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<
             Frame::Ready
         }
         4..=6 => {
-            let mut data = vec![0; len];
-            reader.read_exact(&mut data).await?;
-            match tag[0] {
+            storage.resize(len, 0);
+            reader.read_exact(storage).await?;
+            let data = std::mem::take(storage);
+            match tag {
                 4 => Frame::Stdin(data),
                 5 => Frame::Stdout(data),
                 _ => Frame::Stderr(data),
@@ -163,7 +179,7 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<
         16 | 17 | 22 => {
             ensure!(len == 8, "invalid correlation frame");
             let token = reader.read_u64().await?;
-            match tag[0] {
+            match tag {
                 16 => Frame::Echo(token),
                 17 => Frame::EchoReply(token),
                 _ => Frame::SessionId(token),
@@ -189,7 +205,7 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<
             Frame::SampleDone(reader.read_u32().await?)
         }
         // Retired dashboard bootstrap tags remain reserved, never reinterpreted.
-        20 | 21 => bail!("reserved shell frame tag {}", tag[0]),
+        20 | 21 => bail!("reserved shell frame tag {tag}"),
         15 => {
             ensure!((1..=256).contains(&len), "invalid daemon version");
             Frame::Version(read_text(reader, len).await?)
@@ -227,7 +243,7 @@ pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<
             ensure!(len == 16, "invalid measurement release");
             let mut run_id = [0; 16];
             reader.read_exact(&mut run_id).await?;
-            if tag[0] == 25 {
+            if tag == 25 {
                 Frame::MeasureEnd { run_id }
             } else {
                 Frame::MeasureReleased { run_id }
@@ -388,10 +404,35 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) 
         Frame::MeasureReleased { .. } => (26, 16),
     };
     ensure!(len <= MAX_DATA, "shell frame exceeds {MAX_DATA} bytes");
-    let length = (len as u32).to_be_bytes();
-    writer
-        .write_all(&[tag, length[0], length[1], length[2], length[3]])
-        .await?;
+    let [a, b, c, d] = (len as u32).to_be_bytes();
+    let header = [tag, a, b, c, d];
+    if let Frame::Stdin(data) | Frame::Stdout(data) | Frame::Stderr(data) = frame
+        && !data.is_empty()
+        && writer.is_write_vectored()
+    {
+        // Local sockets can send the header and borrowed payload together.
+        // Complete short writes in order without gathering into a new buffer.
+        let written = writer
+            .write_vectored(&[IoSlice::new(&header), IoSlice::new(data)])
+            .await?;
+        if written == 0 {
+            return Err(std::io::Error::from(ErrorKind::WriteZero).into());
+        }
+        if written < header.len() {
+            writer.write_all(&header[written..]).await?;
+        }
+        writer
+            .write_all(&data[written.saturating_sub(header.len())..])
+            .await?;
+    } else {
+        writer.write_all(&header).await?;
+        write_body(writer, frame).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn write_body(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) -> Result<()> {
     match frame {
         Frame::Open { target } | Frame::ForgetName { name: target } => {
             writer.write_all(target.as_bytes()).await?
@@ -457,7 +498,6 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) 
         }
         Frame::Describe | Frame::Ready | Frame::StdinClosed | Frame::Ping => {}
     }
-    writer.flush().await?;
     Ok(())
 }
 
@@ -529,6 +569,73 @@ mod tests {
                 assert_eq!(read_frame(&mut reader).await.unwrap(), None);
             };
             tokio::join!(send, receive);
+        });
+    }
+
+    #[test]
+    fn short_vectored_writes_preserve_data_frame_and_following_status() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct ShortWriter {
+            bytes: Vec<u8>,
+            first: usize,
+        }
+
+        impl AsyncWrite for ShortWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.bytes.extend_from_slice(bytes);
+                Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                slices: &[IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut left = self.first;
+                for slice in slices {
+                    let count = left.min(slice.len());
+                    self.bytes.extend_from_slice(&slice[..count]);
+                    left -= count;
+                }
+                Poll::Ready(Ok(self.first - left))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        engine_test!({
+            for first in [2, 5, 7, 8] {
+                let mut writer = ShortWriter {
+                    bytes: Vec::new(),
+                    first,
+                };
+                let data = Frame::Stderr(vec![255, 0, 128]);
+                write_frame(&mut writer, &data).await.unwrap();
+                write_frame(&mut writer, &Frame::Exit(-7)).await.unwrap();
+                let mut wire = writer.bytes.as_slice();
+                assert_eq!(read_frame(&mut wire).await.unwrap(), Some(data));
+                assert_eq!(read_frame(&mut wire).await.unwrap(), Some(Frame::Exit(-7)));
+                assert!(wire.is_empty());
+            }
         });
     }
 

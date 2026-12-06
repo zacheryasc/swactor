@@ -12,6 +12,7 @@ use std::process::Command;
 #[derive(Debug, Default)]
 pub struct ProcessSpawnResources {
     descriptors: Vec<DescriptorMapping>,
+    child_manages_terminal: bool,
 }
 
 #[derive(Debug)]
@@ -88,6 +89,17 @@ impl ProcessSpawnResources {
     ) -> Result<Self, ProcessResourceError> {
         self.add_descriptor(source, child_fd)?;
         Ok(self)
+    }
+
+    /// Attach the PTY slave as stdio without making it controlling. The child
+    /// must establish its own terminal session and contain that session itself.
+    pub fn with_child_managed_terminal(mut self) -> Self {
+        self.child_manages_terminal = true;
+        self
+    }
+
+    pub(crate) fn child_manages_terminal(&self) -> bool {
+        self.child_manages_terminal
     }
 
     pub fn is_empty(&self) -> bool {
