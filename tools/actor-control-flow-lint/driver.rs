@@ -402,13 +402,19 @@ impl CapabilityVisitor<'_, '_> {
             );
             return;
         }
-        if GUARDED_TIMING_ITEMS.contains(&item_name.as_str()) {
-            let occurrence = self.next_timing_occurrence(&normalized_path);
-            let allowance = TIMING_ALLOWANCES.iter().find(|allowance| {
+        let guarded_timing = GUARDED_TIMING_ITEMS.contains(&item_name.as_str());
+        let allowance = if guarded_timing || normalized_path == "swactor_engine::EngineHandle::timer"
+        {
+            TIMING_ALLOWANCES.iter().find(|allowance| {
                 allowance.package == self.package
                     && allowance.caller == self.caller
                     && allowance.callee == normalized_path
-            });
+            })
+        } else {
+            None
+        };
+        if guarded_timing || allowance.is_some() {
+            let occurrence = self.next_timing_occurrence(&normalized_path);
             match allowance {
                 Some(allowance) if occurrence <= allowance.calls => return,
                 Some(allowance) => {

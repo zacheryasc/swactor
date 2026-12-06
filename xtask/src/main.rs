@@ -4,7 +4,9 @@ use std::process::ExitCode;
 use swactor::config::RuntimeConfig;
 use swactor::runtime::RuntimeParts;
 use swactor_engine::{Engine, TokioBackend, TokioConfig};
-use xtask::{check_telemetry_isolation, demo, print_usage, run_ci, run_lint, run_tests};
+use xtask::{
+    check_telemetry_isolation, demo, print_usage, run_ci, run_lint, run_session_model, run_tests,
+};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -16,6 +18,7 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+        Some("check-switchboard-session") if args.next().is_none() => run_session_model(),
         Some("lint") if args.next().is_none() => run_lint(),
         Some("test") => match (args.next(), args.next()) {
             (None, None) => run_tests(false),

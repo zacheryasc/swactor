@@ -8,6 +8,7 @@ not live operator keys or fleet state. Cross-compilation is not runtime proof.
 ## Reliability and isolated fleet tests
 
 ```sh
+cargo test --locked -p switchboard --test session_containment
 cargo nextest run --locked -p swactor-process -p switchboard
 SWITCHBOARD_FLEET_SEED=123 SWITCHBOARD_FLEET_STEPS=12 \
   cargo test --locked -p switchboard --test fleet -- --nocapture
@@ -30,6 +31,25 @@ cover exact bytes/exit status, native CLI disconnect/terminal restoration, name
 substitution, pauses, crashes, restarts, overload, invalid ingress and child-tree
 ownership. Generated programs add overlapping sessions and buffer-boundary payloads.
 
+Default `cargo xtask ci` runs one generated fleet case with a 90-second
+campaign budget and the separate native containment test below.
+`cargo xtask ci --heavy` and the direct fleet test run the full fixed campaign
+and seeded tail.
+
+`session_containment` runs a short Linux production-path check. It checks the
+normal and daemon-death cleanup paths against host process identities,
+checks cancellation under backpressure with a live sibling on the same QUIC
+connection, and verifies that an unavailable launcher runs no command.
+
+To qualify the exact stripped distribution artifact rather than Cargo's test
+build:
+
+```sh
+cargo build --locked --profile switchboard-dist -p switchboard --bin switchboard
+SWITCHBOARD_CONTAINMENT_BINARY="$PWD/target/switchboard-dist/switchboard" \
+  cargo test --locked -p switchboard --test session_containment
+```
+
 `plan` supports `regression`, `generated`, and `soak`; generated campaigns accept
 1–64 cases. Typed plans precede execution and each action has durable intent/result
 evidence. `run`/`replay` require fresh artifact directories and publish `plan.json`,
@@ -42,7 +62,8 @@ cases fresh fixtures. It selects fixture lifetime from saved history, not profil
 labels. Journals reference a bounded hash-bound plan; writer and recovery enforce
 the budget. Expected executable identity is checked after freezing inputs.
 
-Linux requires `/proc`, pidfds (Linux 5.3+), `/bin/sh`, `stty`, `sleep`, and `yes`.
+Linux requires Bubblewrap at `/usr/bin/bwrap`, enabled user and PID namespaces,
+`/proc`, pidfds, `/bin/sh`, `stty`, `sleep`, and `yes`.
 Docker/Wine are needed only for the Wine lane. A short `TMPDIR` can select another
 volume; Unix socket paths must fit 108 bytes. Cleanup accepts only a same-user
 private ownership root, checks process birth identities and the run environment
@@ -64,9 +85,9 @@ The one-byte-input finding led to the pinned upstream noq compaction fix rather
 than relaxed payload ranges or buffer caps. Current replay dispositions and
 implementation evidence belong in the
 [evidence ledger](../../docs/specs/drafts/SWITCHBOARD_COMPONENT_FUZZ_LEDGER.md).
-Linux hard-crash protection kills the directly owned child; arbitrary descendants
-after daemon death require installation-level cgroups/service containment. Windows
-uses kill-on-close Jobs. This is not a sandbox.
+Linux shell containment uses the session's PID namespace. Fault tests use host
+process identities rather than interpreting a remote shell's `$$` as a host PID.
+Windows uses kill-on-close Jobs. Neither is a filesystem or network sandbox.
 
 ## Linux Docker member
 
@@ -80,19 +101,22 @@ operations guide's bootstrap setup first; refresh the public deployment copy bef
 every image build:
 
 ```sh
-cargo build -p switchboard
-cp .config/switchboard/bootstrap.json target/debug/bootstrap.json
+cargo build --locked --profile switchboard-dist -p switchboard --bin switchboard
+cp .config/switchboard/bootstrap.json target/switchboard-dist/bootstrap.json
 docker build -f apps/switchboard/linux/Dockerfile -t switchboard-linux:local .
 docker run -d --init --name switchboard-linux \
   --label swactor.fixture=switchboard-linux-live \
   --mount type=volume,src=switchboard-linux-state,dst=/var/lib/switchboard/state \
   switchboard-linux:local
-target/debug/switchboard connect linux-demo
+target/switchboard-dist/switchboard connect linux-demo
 ```
 
 The image contains the configured bootstrap, never the operator's private key.
 The named volume preserves member identity across container replacement.
 `docker stop switchboard-linux` stops it; `docker start switchboard-linux` resumes it.
+The Docker host must allow Bubblewrap to create user and PID namespaces in the
+container. A runtime or seccomp profile that denies those operations makes shell
+startup fail closed; use the native Linux fixture instead of granting `--privileged`.
 
 ## Docker/Wine PowerShell qualification
 

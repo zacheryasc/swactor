@@ -649,6 +649,7 @@ impl Observability {
                 if snapshot.connected
                     && snapshot.peer.0 == *self.0.pinned_operator.as_bytes()
                     && snapshot.service_alpn != SHELL_ALPN
+                    && snapshot.service_alpn != crate::remote_shell::REUSABLE_ALPN
                     && snapshot.service_alpn != iroh_driver::TELEMETRY_ALPN
                     && !served.contains(&snapshot.generation)
                     && let Some(connection) = observer.connection(snapshot.generation)

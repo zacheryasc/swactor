@@ -56,11 +56,19 @@ impl TerminalSession {
         Ok(Self { master, slave })
     }
 
-    pub(crate) fn configure_command(&self, command: &mut Command) -> io::Result<()> {
+    pub(crate) fn configure_command(
+        &self,
+        command: &mut Command,
+        acquire_terminal: bool,
+    ) -> io::Result<()> {
         command
             .stdin(Stdio::from(self.slave.try_clone()?))
             .stdout(Stdio::from(self.slave.try_clone()?))
             .stderr(Stdio::from(self.slave.try_clone()?));
+        if !acquire_terminal {
+            command.process_group(0);
+            return Ok(());
+        }
         // Only async-signal-safe syscalls are used between fork and exec. Do not
         // also use Command::process_group: its setpgid would make setsid fail.
         unsafe {

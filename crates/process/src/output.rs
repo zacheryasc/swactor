@@ -8,6 +8,8 @@ use swactor_engine::BlockingWorkSender;
 use tokio::sync::Notify;
 
 use crate::message::ProcessOutput;
+#[cfg(unix)]
+use crate::resources::ProcessSpawnResources;
 use crate::stdin::{ProcessInput, ProcessStdin, process_input_channel, terminal_input_channel};
 use crate::supervisor::{ProcessSupervisorThread, ProcessThreadHandle};
 use crate::supervisor_common::{ThreadEvent, ThreadEventSink};
@@ -208,8 +210,38 @@ pub fn spawn_process_stream(
     blocking: &BlockingWorkSender,
     spec: ProcessSpec,
 ) -> Result<(ProcessOutputStream, ProcessStdin), swactor::Error> {
+    spawn_pipe_stream(
+        blocking,
+        spec,
+        #[cfg(unix)]
+        ProcessSpawnResources::new(),
+    )
+}
+
+/// Start an owned pipe session with additional child descriptors.
+#[cfg(unix)]
+pub fn spawn_process_stream_with_resources(
+    blocking: &BlockingWorkSender,
+    spec: ProcessSpec,
+    resources: ProcessSpawnResources,
+) -> Result<(ProcessOutputStream, ProcessStdin), swactor::Error> {
+    spawn_pipe_stream(blocking, spec, resources)
+}
+
+fn spawn_pipe_stream(
+    blocking: &BlockingWorkSender,
+    spec: ProcessSpec,
+    #[cfg(unix)] resources: ProcessSpawnResources,
+) -> Result<(ProcessOutputStream, ProcessStdin), swactor::Error> {
     let (stdin, input) = process_input_channel();
-    Ok((spawn_stream(blocking, spec, input)?, stdin))
+    let stream = spawn_stream(
+        blocking,
+        spec,
+        input,
+        #[cfg(unix)]
+        resources,
+    )?;
+    Ok((stream, stdin))
 }
 
 /// Start an owned native terminal session with bounded merged output.
@@ -218,23 +250,57 @@ pub fn spawn_terminal_stream(
     spec: ProcessSpec,
     size: TerminalSize,
 ) -> Result<(ProcessOutputStream, TerminalInput), swactor::Error> {
+    spawn_pty_stream(
+        blocking,
+        spec,
+        size,
+        #[cfg(unix)]
+        ProcessSpawnResources::new(),
+    )
+}
+
+/// Start an owned terminal session with additional child descriptors.
+#[cfg(unix)]
+pub fn spawn_terminal_stream_with_resources(
+    blocking: &BlockingWorkSender,
+    spec: ProcessSpec,
+    size: TerminalSize,
+    resources: ProcessSpawnResources,
+) -> Result<(ProcessOutputStream, TerminalInput), swactor::Error> {
+    spawn_pty_stream(blocking, spec, size, resources)
+}
+
+fn spawn_pty_stream(
+    blocking: &BlockingWorkSender,
+    spec: ProcessSpec,
+    size: TerminalSize,
+    #[cfg(unix)] resources: ProcessSpawnResources,
+) -> Result<(ProcessOutputStream, TerminalInput), swactor::Error> {
     size.validate()
         .map_err(|error| swactor::Error::from(error.to_string()))?;
     let (terminal, input) = terminal_input_channel(size);
-    Ok((spawn_stream(blocking, spec, input)?, terminal))
+    let stream = spawn_stream(
+        blocking,
+        spec,
+        input,
+        #[cfg(unix)]
+        resources,
+    )?;
+    Ok((stream, terminal))
 }
 
 fn spawn_stream(
     blocking: &BlockingWorkSender,
     spec: ProcessSpec,
     input: ProcessInput,
+    #[cfg(unix)] resources: ProcessSpawnResources,
 ) -> Result<ProcessOutputStream, swactor::Error> {
     let buffer = Arc::new(OutputBuffer::new());
     let supervisor = ProcessSupervisorThread::start(
         blocking,
         spec,
         #[cfg(unix)]
-        crate::resources::ProcessSpawnResources::new(),
+        resources,
         Some(input),
         ThreadEventSink::stream(Arc::clone(&buffer)),
     )?;

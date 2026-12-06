@@ -32,6 +32,6 @@ slow-timeout = { period = "180s", terminate-after = 1 }
 
 [[profile.sanity.overrides]]
 filter = 'package(switchboard) & test(=production_fleet_and_seeded_chaos)'
-# The sanity gate caps the campaign at 300s in the tool; the watchdog only
-# catches a fixture that hangs outside that deadline after cleanup headroom.
-slow-timeout = { period = "365s", terminate-after = 1 }
+# Sanity runs one generated case on a 90s campaign budget. Leave time for
+# bounded cleanup and the final accounting before the runner kills the test.
+slow-timeout = { period = "120s", terminate-after = 1 }

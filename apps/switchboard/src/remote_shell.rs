@@ -8,15 +8,19 @@ use distribution::types::MemberState;
 #[cfg(not(test))]
 use iroh::PublicKey;
 #[cfg(not(test))]
-use iroh::endpoint::Connection;
+use iroh::endpoint::{ConnectOptions, Connection, RecvStream, SendStream};
 #[cfg(not(test))]
 use iroh::{EndpointAddr, RelayUrl};
 use iroh_driver::IrohDriver;
-use swactor_engine::{BlockingWorkSender, EngineHandle, TaskSpawner};
+#[cfg(any(test, not(target_os = "linux")))]
+use swactor_engine::BlockingWorkSender;
+use swactor_engine::{EngineHandle, TaskSpawner};
 use swactor_process::{
     ExitStatus, ProcessOutput, ProcessOutputStream, ProcessSpec, ProcessStdin, TerminalInput,
-    TerminalSize, spawn_process_stream, spawn_terminal_stream,
+    TerminalSize,
 };
+#[cfg(any(test, not(target_os = "linux")))]
+use swactor_process::{spawn_process_stream, spawn_terminal_stream};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(not(test))]
@@ -26,12 +30,34 @@ use crate::cluster::Membership;
 #[cfg(not(test))]
 use crate::local_control::{self, Listener, LocalStream};
 use crate::observability::{Observability, SessionGuard};
-use crate::protocol::{Frame, read_frame, write_frame};
+use crate::protocol::{Frame, read_frame, read_frame_reusing, write_frame};
+
+#[cfg(not(test))]
+use timing::{Role, StartupSpan, Timings, selected_path};
+use timing::{Span, Stage, Stages, measure};
+
+#[cfg(all(not(test), target_os = "linux"))]
+mod contained;
+#[cfg(all(not(test), target_os = "linux"))]
+mod linux;
+mod timing;
+#[cfg(not(test))]
+mod transport;
+#[cfg(all(not(test), target_os = "linux"))]
+pub(crate) use linux::run_helper as run_containment_helper;
 
 #[cfg(not(test))]
 pub const ALPN: &[u8] = b"swactor/shell/1";
+pub(crate) const REUSABLE_ALPN: &[u8] = b"swactor/shell/2";
+
+#[cfg(not(test))]
+pub(crate) use transport::Connections;
 
 pub struct Service {
+    #[cfg(all(not(test), target_os = "linux"))]
+    pub runtime: swactor::runtime::Runtime,
+    #[cfg(all(not(test), target_os = "linux"))]
+    pub next_lease: std::sync::atomic::AtomicU64,
     #[cfg(not(test))]
     pub tasks: TaskSpawner,
     pub clock: EngineHandle,
@@ -51,6 +77,8 @@ pub struct Service {
     pub measurement: crate::measurement::Source,
     #[cfg(not(test))]
     pub measurement_lease: crate::measurement::LeaseSlot,
+    #[cfg(not(test))]
+    pub connections: Connections,
 }
 
 impl Service {
@@ -67,7 +95,10 @@ impl Service {
         };
         let mut ingress = self.driver.ingress_changed();
         loop {
-            for (peer, connection) in self.driver.drain_accepted_for_alpn(ALPN) {
+            let accepted = [ALPN, REUSABLE_ALPN]
+                .into_iter()
+                .flat_map(|alpn| self.driver.drain_accepted_for_alpn(alpn));
+            for (peer, connection) in accepted {
                 // Gate Describe and process creation on authenticated TLS identity,
                 // never enrollment, advertised names, or a request payload.
                 if peer.0 != *self.operator.as_bytes() {
@@ -82,8 +113,11 @@ impl Service {
                         let service = service.clone();
                         let connection = connection.clone();
                         service.tasks.clone().spawn(async move {
+                            #[cfg(target_os = "linux")]
+                            let result = service.request(&connection, &mut recv, &mut send).await;
+                            #[cfg(not(target_os = "linux"))]
                             let result = tokio::select! {
-                                result = service.request(&mut recv, &mut send) => result,
+                                result = service.request(&connection, &mut recv, &mut send) => result,
                                 _ = connection.closed() => return,
                             };
                             if let Err(error) = result {
@@ -112,8 +146,11 @@ impl Service {
 
     pub(crate) async fn request(
         &self,
-        recv: &mut (impl AsyncRead + Unpin),
-        send: &mut (impl AsyncWrite + Unpin),
+        #[cfg(not(test))] connection: &Connection,
+        #[cfg(not(test))] recv: &mut RecvStream,
+        #[cfg(not(test))] send: &mut SendStream,
+        #[cfg(test)] recv: &mut (impl AsyncRead + Unpin),
+        #[cfg(test)] send: &mut (impl AsyncWrite + Unpin),
     ) -> Result<()> {
         let mut request = self
             .clock
@@ -121,7 +158,13 @@ impl Service {
             .await
             .map_err(|_| anyhow::anyhow!("shell request timed out"))??
             .context("shell request closed")?;
+        #[cfg(not(test))]
+        let mut session_id = None;
         if let Frame::SessionId(id) = request {
+            #[cfg(not(test))]
+            {
+                session_id = Some(id);
+            }
             write_frame(send, &Frame::SessionId(id)).await?;
             request = self
                 .clock
@@ -161,47 +204,102 @@ impl Service {
             },
             None => shell_spec(&self.shell, size.is_some()),
         };
-        let mut session = start_session(self.clock.blocking_work_sender(), spec, size)?;
-        match session
-            .events
-            .recv()
-            .await
-            .context("remote shell ended before starting")?
-        {
-            ProcessOutput::Started { .. } => {}
-            ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error } => {
-                bail!("{error}")
+        #[cfg(not(test))]
+        let mut timings = Timings::enabled(Role::Member, session_id);
+        #[cfg(all(not(test), target_os = "linux"))]
+        let result = self
+            .serve_contained(
+                connection,
+                target.parse()?,
+                (recv, send),
+                spec,
+                size,
+                timings.as_mut(),
+            )
+            .await;
+        #[cfg(any(test, not(target_os = "linux")))]
+        let result = {
+            let mut session = {
+                #[cfg(not(test))]
+                let _submit = StartupSpan::start(
+                    timings
+                        .as_mut()
+                        .map(|timings| &mut timings.launch_submit_us),
+                );
+                start_session(self.clock.blocking_work_sender(), spec, size)?
+            };
+            {
+                #[cfg(not(test))]
+                let _confirm = StartupSpan::start(
+                    timings
+                        .as_mut()
+                        .map(|timings| &mut timings.launch_confirm_us),
+                );
+                match session
+                    .events
+                    .recv()
+                    .await
+                    .context("remote shell ended before starting")?
+                {
+                    ProcessOutput::Started { .. } => {}
+                    ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error } => {
+                        bail!("{error}")
+                    }
+                    _ => bail!("remote shell ended before starting"),
+                }
             }
-            _ => bail!("remote shell ended before starting"),
+            write_frame(send, &Frame::Ready).await?;
+            #[cfg(not(test))]
+            if let Some(timings) = timings.as_mut() {
+                timings.path_at_ready = Some(selected_path(connection));
+            }
+            tokio::select! {
+                result = receive_input(recv, &mut session.input) => result,
+                result = session_output(
+                    send,
+                    &mut session.events,
+                    #[cfg(not(test))]
+                    timings.as_mut(),
+                ) => result,
+            }
+        };
+        #[cfg(not(test))]
+        if let Some(timings) = timings.as_mut() {
+            timings.path_at_end = Some(selected_path(connection));
         }
-        write_frame(send, &Frame::Ready).await?;
-        // Neither a backpressured pipe write nor ordered stdin EOF may stop the
-        // independent output pump. Dropping either request cancels its child.
-        tokio::select! {
-            result = receive_input(recv, &mut session.input) => result,
-            result = session_output(send, &mut session.events) => result,
-        }
+        result
     }
 
     #[cfg(not(test))]
-    async fn dial(&self, peer: PublicKey) -> Result<Connection> {
+    async fn dial(&self, peer: PublicKey, reusable: bool) -> Result<Connection> {
         let mut address = EndpointAddr::new(peer);
         if let Some(relay) = &self.relay {
             address = address.with_relay_url(relay.clone());
         }
-        Ok(self
-            .clock
-            .timeout(
-                Duration::from_secs(10),
-                self.driver.endpoint().connect(address, ALPN),
+        let (alpn, options) = if reusable {
+            (
+                REUSABLE_ALPN,
+                ConnectOptions::new().with_additional_alpns(vec![ALPN.to_vec()]),
             )
+        } else {
+            (ALPN, ConnectOptions::new())
+        };
+        self.clock
+            .timeout(Duration::from_secs(10), async {
+                let connecting = self
+                    .driver
+                    .endpoint()
+                    .connect_with_opts(address, alpn, options)
+                    .await?;
+                Ok::<_, anyhow::Error>(connecting.await?)
+            })
             .await
-            .map_err(|_| anyhow::anyhow!("remote node connection timed out"))??)
+            .map_err(|_| anyhow::anyhow!("remote node connection timed out"))?
     }
 
     #[cfg(not(test))]
     async fn describe(&self, peer: PublicKey) -> Result<String> {
-        let connection = ConnectionGuard(self.dial(peer).await?);
+        let connection = ConnectionGuard(self.dial(peer, false).await?);
         let _registration = self.observability.register_connection(&connection.0);
         self.clock
             .timeout(Duration::from_secs(3), async {
@@ -327,29 +425,67 @@ impl Service {
             let peer = self.resolve(target).await?;
             *target = peer.to_string();
             let observation = self.observability.session(peer.to_string(), exec);
-            // Install before open_bi or any fallible/async startup handoff.
-            let connection = ConnectionGuard(self.dial(peer).await?);
-            let _registration = self.driver.transport_observer().register(&connection.0);
-            let (mut send, mut recv) = connection.0.open_bi().await?;
-            write_frame(&mut send, &Frame::SessionId(observation.id())).await?;
-            write_frame(&mut send, &request).await?;
-            let correlation = self.clock.timeout(Duration::from_secs(10), read_frame(&mut recv)).await
-                .map_err(|_| anyhow::anyhow!("session correlation timed out"))??;
-            ensure!(matches!(correlation, Some(Frame::SessionId(id)) if id == observation.id()), "session correlation mismatch");
-            self.await_startup(&mut recv, &mut stream).await?;
+            let mut timings = Timings::enabled(Role::Operator, Some(observation.id()));
+            let (transport, mut wire) = {
+                let _dial = StartupSpan::start(timings.as_mut().map(|timings| &mut timings.dial_us));
+                self.open_session(peer).await?
+            };
+            let connection = transport.transport();
+            if let Some(timings) = timings.as_mut() {
+                timings.path_at_dial = Some(selected_path(connection));
+            }
+            let startup = {
+                let _ready = StartupSpan::start(timings.as_mut().map(|timings| &mut timings.ready_us));
+                self.start_remote(&mut wire, &mut stream, observation.id(), &request).await
+            };
+            if let Err(error) = startup {
+                // A later explicit request can redial. Never replay this request
+                // or close the transport out from under an active sibling.
+                self.connections.forget(&transport);
+                return Err(error);
+            }
+            if let Some(timings) = timings.as_mut() {
+                timings.path_at_ready = Some(selected_path(connection));
+            }
             observation.ready();
             write_frame(&mut stream, &Frame::Ready).await?;
             let (mut local_read, mut local_write) = tokio::io::split(&mut stream);
-            tokio::select! {
-                result = forward_input(&mut local_read, &mut send, terminal, Some(&observation)) => result,
-                result = self.forward_output(&mut recv, &mut local_write, Some(&observation)) => result,
+            let result = tokio::select! {
+                result = forward_input(&mut local_read, &mut wire.send, terminal, Some(&observation)) => result,
+                result = self.forward_output(&mut wire.recv, &mut local_write, Some(&observation), timings.as_mut()) => result,
+            };
+            if let Some(timings) = timings.as_mut() {
+                timings.path_at_end = Some(selected_path(connection));
             }
+            result
         }
         .await;
         if let Err(error) = result {
             write_frame(&mut stream, &error_frame(error)).await?;
         }
         Ok(())
+    }
+
+    #[cfg(not(test))]
+    async fn start_remote(
+        &self,
+        wire: &mut transport::ShellStream,
+        local: &mut LocalStream,
+        id: u64,
+        request: &Frame,
+    ) -> Result<()> {
+        write_frame(&mut wire.send, &Frame::SessionId(id)).await?;
+        write_frame(&mut wire.send, request).await?;
+        let correlation = self
+            .clock
+            .timeout(Duration::from_secs(10), read_frame(&mut wire.recv))
+            .await
+            .map_err(|_| anyhow::anyhow!("session correlation timed out"))??;
+        ensure!(
+            correlation == Some(Frame::SessionId(id)),
+            "session correlation mismatch"
+        );
+        self.await_startup(&mut wire.recv, local).await
     }
 
     pub(crate) async fn await_startup<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -389,20 +525,66 @@ impl Service {
         remote: &mut R,
         local: &mut W,
         observation: Option<&SessionGuard>,
+        #[cfg(not(test))] timings: Option<&mut Timings>,
     ) -> Result<()> {
+        #[cfg(not(test))]
+        if let Some(timings) = timings {
+            return self
+                .forward_output_inner(remote, local, observation, &mut timings.output)
+                .await;
+        }
+        self.forward_output_inner(remote, local, observation, &mut Stages::<()>::default())
+            .await
+    }
+
+    async fn forward_output_inner<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &self,
+        remote: &mut R,
+        local: &mut W,
+        observation: Option<&SessionGuard>,
+        stages: &mut Stages<impl Stage>,
+    ) -> Result<()> {
+        let idle = Duration::from_secs(1);
+        let mut deadline = self.clock.now() + idle;
+        let mut watchdog = self.clock.timer(idle);
+        let mut storage = Vec::new();
         loop {
-            let incoming = read_frame(remote);
-            tokio::pin!(incoming);
-            let frame = loop {
-                match self
-                    .clock
-                    .timeout(Duration::from_secs(1), &mut incoming)
-                    .await
-                {
-                    Ok(result) => break result?.context("remote shell disconnected")?,
-                    Err(_) => write_frame(local, &Frame::Ping).await?,
-                }
+            let result = {
+                let incoming = read_frame_reusing(remote, &mut storage);
+                tokio::pin!(incoming);
+                let mut waiting = stages.read.start();
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut watchdog => {
+                            // Progress moves the deadline, not the timer registration.
+                            // Recheck only when the outstanding timer fires.
+                            let remaining = deadline
+                                .to_instant()
+                                .saturating_duration_since(self.clock.now().to_instant());
+                            let delay = if remaining.is_zero() {
+                                // The read remains pinned, but this wait belongs to local IPC.
+                                waiting.pause();
+                                measure(
+                                    &mut stages.watchdog_write,
+                                    write_frame(local, &Frame::Ping),
+                                )
+                                .await?;
+                                waiting.resume();
+                                deadline = self.clock.now() + idle;
+                                idle
+                            } else {
+                                remaining
+                            };
+                            watchdog = self.clock.timer(delay);
+                        }
+                        result = &mut incoming => break result,
+                    }
+                };
+                waiting.finish();
+                result
             };
+            let frame = result?.context("remote shell disconnected")?;
             let done = matches!(frame, Frame::Exit(_) | Frame::Error(_));
             ensure!(
                 matches!(
@@ -411,13 +593,17 @@ impl Service {
                 ),
                 "invalid remote shell output"
             );
-            write_frame(local, &frame).await?;
+            measure(&mut stages.write, write_frame(local, &frame)).await?;
             if let Some(observation) = observation {
                 observation.forwarded(&frame);
             }
             if done {
                 return Ok(());
             }
+            if let Frame::Stdout(bytes) | Frame::Stderr(bytes) = frame {
+                storage = bytes;
+            }
+            deadline = self.clock.now() + idle;
         }
     }
 }
@@ -503,6 +689,7 @@ pub(crate) struct ShellSession {
     pub(crate) events: ProcessOutputStream,
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 pub(crate) fn start_session(
     blocking: BlockingWorkSender,
     spec: ProcessSpec,
@@ -546,7 +733,7 @@ pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                 // The real process exit (possibly nonzero) is authoritative.
-                // Connection loss still cancels the enclosing request.
+                // The enclosing request still observes transport cancellation.
                 return std::future::pending().await;
             }
             Err(error) => return Err(error).context("write remote shell input"),
@@ -554,33 +741,54 @@ pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
     }
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 pub(crate) async fn session_output<W: AsyncWrite + Unpin>(
     writer: &mut W,
     events: &mut ProcessOutputStream,
+    #[cfg(not(test))] timings: Option<&mut Timings>,
 ) -> Result<()> {
+    #[cfg(not(test))]
+    if let Some(timings) = timings {
+        return session_output_inner(writer, events, &mut timings.output).await;
+    }
+    session_output_inner(writer, events, &mut Stages::<()>::default()).await
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+async fn session_output_inner<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    events: &mut ProcessOutputStream,
+    stages: &mut Stages<impl Stage>,
+) -> Result<()> {
+    let code = drain_output(writer, events, stages).await?;
+    measure(&mut stages.write, write_frame(writer, &Frame::Exit(code))).await
+}
+
+async fn drain_output<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    events: &mut ProcessOutputStream,
+    stages: &mut Stages<impl Stage>,
+) -> Result<i32> {
     loop {
-        let frame = match events
-            .recv()
+        let frame = match measure(&mut stages.read, events.recv())
             .await
             .context("remote shell ended without an exit status")?
         {
             ProcessOutput::Stdout(bytes) => Frame::Stdout(bytes),
             ProcessOutput::Stderr(bytes) => Frame::Stderr(bytes),
             ProcessOutput::Exited { status } => {
-                let code = match status {
+                return Ok(match status {
                     ExitStatus::Code(code) => code,
                     ExitStatus::Signal(signal) => 128 + signal,
                     ExitStatus::Unknown => 1,
-                };
-                write_frame(writer, &Frame::Exit(code)).await?;
-                return Ok(());
+                });
             }
             ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error } => {
                 bail!("{error}")
             }
             ProcessOutput::Started { .. } => bail!("duplicate shell start"),
         };
-        write_frame(writer, &frame).await?;
+        measure(&mut stages.write, write_frame(writer, &frame)).await?;
     }
 }
 

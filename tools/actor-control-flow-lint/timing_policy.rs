@@ -270,10 +270,24 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
     ),
     timing(
         "switchboard",
+        "remote_shell::contained::<impl remote_shell::Service>::serve_contained::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "bounded Linux namespace setup and native exec acknowledgment before shell Ready",
+    ),
+    timing(
+        "switchboard",
         "remote_shell::Service::dial::{closure#0}",
         "swactor_engine::EngineHandle::timeout",
         1,
         "shell iroh connection establishment deadline",
+    ),
+    timing(
+        "switchboard",
+        "remote_shell::transport::<impl remote_shell::Service>::open_shell_stream::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "bound waiting for QUIC stream credit on the selected shell transport before sending a request",
     ),
     timing(
         "switchboard",
@@ -286,8 +300,15 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "switchboard",
         "remote_shell::Service::local_session::{closure#0}::{closure#0}",
         "swactor_engine::EngineHandle::timeout",
-        2,
-        "private operator IPC opening request and remote session-ID acknowledgment read deadlines",
+        1,
+        "private operator IPC opening request read deadline",
+    ),
+    timing(
+        "switchboard",
+        "remote_shell::Service::start_remote::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "remote shell session-ID acknowledgment read deadline",
     ),
     timing(
         "switchboard",
@@ -298,10 +319,10 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
     ),
     timing(
         "switchboard",
-        "remote_shell::Service::forward_output::{closure#0}",
-        "swactor_engine::EngineHandle::timeout",
-        1,
-        "watchdog of each pinned external output read for local IPC liveness",
+        "remote_shell::Service::forward_output_inner::{closure#0}",
+        "swactor_engine::EngineHandle::timer",
+        2,
+        "reuse an idle watchdog across output frames; rearm after expiry or IPC liveness ping",
     ),
     timing(
         "switchboard",

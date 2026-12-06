@@ -47,6 +47,8 @@ pub use operations::{cancel_process_group, terminate_process_group};
 pub use operations::{command_output_owned, command_output_until, command_status_observed};
 pub use output::{ProcessOutputStream, spawn_process_stream, spawn_terminal_stream};
 #[cfg(unix)]
+pub use output::{spawn_process_stream_with_resources, spawn_terminal_stream_with_resources};
+#[cfg(unix)]
 pub use resources::{ProcessResourceError, ProcessSpawnResources};
 #[cfg(unix)]
 pub use spawn::spawn_local_process_with_resources;
@@ -54,5 +56,7 @@ pub use spawn::{
     send_process_command, spawn_local_process, spawn_local_process_with_stdin, spawn_local_terminal,
 };
 pub use stdin::ProcessStdin;
+#[cfg(target_os = "linux")]
+pub use supervisor::DetachedProcess;
 pub use terminal::{TerminalInput, TerminalSize};
 pub use types::{ExitStatus, ProcessSpec};

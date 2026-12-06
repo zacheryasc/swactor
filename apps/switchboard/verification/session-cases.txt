@@ -1,0 +1,7 @@
+# Each step is input=ordered effects; other: tags a different lease.
+cancel_during_launch begin=launch cancel=seal started= exit:13= other:empty= empty=cancelled drained=
+exit_before_start begin=launch exit:23=ready,seal started= empty= drained=exit:23
+cancel_during_drain begin=launch started=ready exit:0=seal empty= cancel=cancelled drained=
+drain_before_exit begin=launch drained= started=ready exit:-9=seal empty=exit:-9
+startup_failure begin=launch begin= failed=seal other:empty= cancel= empty=failed
+stale_and_duplicate_receipts begin=launch other:started= started=ready started= other:cancel= exit:5=seal other:drained= empty= exit:3= drained=exit:5 empty=

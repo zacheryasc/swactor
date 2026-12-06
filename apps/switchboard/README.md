@@ -44,6 +44,17 @@ and the configured `bootstrap.json` in one directory. Copy only those two files,
 not the operator's state or private key. Switchboard always reads bootstrap
 beside the executable, regardless of the working directory.
 
+For distribution, build with
+`cargo build --locked --profile switchboard-dist -p switchboard --bin switchboard`
+and copy `target/switchboard-dist/switchboard` (or `switchboard.exe`). It uses
+the regular release optimization settings and strips symbols. The regular
+`--release` build keeps symbols for profiling.
+
+To reduce transfer size without changing the installed executable, compress it
+with `zstd -9 -k target/switchboard-dist/switchboard`. Transfer the `.zst` and
+decompress it once with `zstd -d switchboard.zst`, then set the executable bit
+if needed. Switchboard runs the extracted executable, not the archive.
+
 On a Unix member, from that directory:
 
 ```sh
@@ -144,6 +155,23 @@ streams and the program's exit status. Programs inherit the member service accou
 environment, working directory and PATH. Text arguments must be UTF-8 without NUL;
 empty arguments are preserved; the opening payload is limited to 16 KiB. Upgrade
 both operator and member before using `exec`; older nodes reject it.
+
+On Linux, both commands require `/usr/bin/bwrap` (Bubblewrap) and a host that
+allows the member account to create user and PID namespaces. Install Bubblewrap
+on the member, not the operator. If containment cannot start, the request fails
+without running the command. Container installations also need the host policy
+to permit those namespaces; installing the package alone is not enough.
+
+Each Linux shell or exec has its own PID namespace and `/proc`. Its descendants
+are stopped on cleanup, including when the member daemon is killed. PIDs printed
+by commands are namespace-local. This is process-lifetime containment, not file,
+network, CPU, or memory isolation: commands retain the member account's file and
+network permissions, and Switchboard does not set per-session resource quotas.
+
+Repeated sessions can reuse an authenticated connection to an upgraded Linux
+member. Each command still starts a new session; cancelling it does not close
+neighboring sessions or replay a command. Older members use a separate
+connection per session.
 
 ### Latency and transfer tracing
 
@@ -261,6 +289,16 @@ runqueue is unavailable because per-thread snapshots lose exited-thread cost.
 Hardware/member capture and knob sweeps are outside this pipeline. Prior native
 verification was Linux-only, not a guarantee of native non-Linux recording support.
 
+For stage-level stall diagnosis, start the operator and Linux member with
+`SWITCHBOARD_SHELL_TIMINGS=1`. The daemons write one `switchboard_shell_timing`
+JSON record per session to stderr. Match records by session ID within the same
+operator run. The operator reports dial and Ready timings, QUIC frame read
+and local socket write durations; the member reports contained launch timings,
+process output waits, and QUIC writes. Path snapshots distinguish direct and
+relay transport where available. Durations are local monotonic measurements:
+read waits include upstream work and scheduling, not just network delay. These
+histograms are diagnostic; leave them off for ordinary runs.
+
 `workload` uses POSIX `sh`, `yes`, `head`, `wc`, `sleep`, and `cat` on the remote host.
 The download sources are a generated text file, `/dev/zero`, a generator pipe,
 or a paced zero stream. Upload sends a deterministic local pattern and has the
@@ -293,9 +331,9 @@ process tree, not either node; commands are never automatically replayed. Slow
 readers backpressure children; cancellation remains independent of full buffers.
 No authenticated transport traffic for 30–35 seconds closes the connection under
 normal scheduling; keepalive replies preserve quiet commands, so this is not an
-output-idle timeout. Linux arbitrary-descendant containment after daemon death
-requires installation-level cgroups; Windows uses kill-on-close Jobs. Neither is
-a sandbox. Uploads may overwrite destinations and leave partial files on failure;
+output-idle timeout. Linux uses a private PID namespace; Windows uses kill-on-close
+Jobs. Neither is a filesystem or network sandbox. Uploads may overwrite destinations
+and leave partial files on failure;
 there is no resume, metadata preservation, directory protocol, or shell port forwarding.
 
 ## Matrix-only guest access

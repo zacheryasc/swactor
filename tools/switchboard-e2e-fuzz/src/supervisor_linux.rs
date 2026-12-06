@@ -36,7 +36,7 @@ impl Owned {
             return None;
         }
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        if stat(identity.pid).is_none_or(|(birth, _)| birth != identity.birth) {
+        if stat(identity.pid).is_none_or(|(birth, state)| birth != identity.birth || state == 'Z') {
             return None;
         }
         Some(Self { identity, fd })
@@ -67,6 +67,32 @@ impl Owned {
     }
 }
 
+fn for_each_child(pid: u32, mut visit: impl FnMut(u32)) {
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return;
+    };
+    for task in tasks.flatten() {
+        if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+            for child in children
+                .split_whitespace()
+                .filter_map(|value| value.parse().ok())
+            {
+                visit(child);
+            }
+        }
+    }
+}
+
+fn reap_adopted(worker: u32) {
+    for_each_child(std::process::id(), |pid| {
+        if pid != worker {
+            // The worker keeps its own Child handle. Other direct children of
+            // the subreaper are adopted fixture processes.
+            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+        }
+    });
+}
+
 fn descendants() -> Vec<u32> {
     let mut queue = vec![std::process::id()];
     let mut seen = BTreeSet::new();
@@ -74,20 +100,11 @@ fn descendants() -> Vec<u32> {
     while index < queue.len() {
         let pid = queue[index];
         index += 1;
-        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
-            for task in tasks.flatten() {
-                if let Ok(children) = fs::read_to_string(task.path().join("children")) {
-                    for child in children
-                        .split_whitespace()
-                        .filter_map(|value| value.parse::<u32>().ok())
-                    {
-                        if seen.insert(child) {
-                            queue.push(child);
-                        }
-                    }
-                }
+        for_each_child(pid, |child| {
+            if seen.insert(child) {
+                queue.push(child);
             }
-        }
+        });
     }
     queue.into_iter().skip(1).collect()
 }
@@ -179,6 +196,7 @@ pub(super) fn supervise(config: &Config) -> Result<(), Failure> {
     let deadline = Instant::now() + Duration::from_secs(config.plan.limits.campaign_seconds);
     let mut worker_exited = false;
     let mut failure: Option<Failure> = loop {
+        reap_adopted(worker.id());
         if discover(&mut owned)
             && let Err(error) = persist(config, &owned)
         {

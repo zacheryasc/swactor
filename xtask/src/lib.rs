@@ -18,8 +18,9 @@ const SANITY_TEST_ENV: &[(&str, &str)] = &[
     ("SWITCHBOARD_COMPONENT_FUZZ_CASES", "1"),
     ("PROCESS_FUZZ_CASES", "1"),
     ("SWACTOR_MACHINE_HISTORY_CASES", "8"),
-    ("SWITCHBOARD_FLEET_STEPS", "2"),
-    ("SWITCHBOARD_FLEET_SECONDS", "300"),
+    ("SWITCHBOARD_FLEET_PROFILE", "generated"),
+    ("SWITCHBOARD_FLEET_STEPS", "1"),
+    ("SWITCHBOARD_FLEET_SECONDS", "90"),
 ];
 
 struct TestStep {
@@ -113,6 +114,8 @@ COMMANDS:
                       Run the visual provisioning-reconciler demo.
   check-telemetry-isolation
                       Verify no frame types appear in control-plane modules.
+  check-switchboard-session
+                      Check the Lean session proof and shared lifecycle histories.
   lint                Run compiler contracts, Python timeout policy, and Clippy.
   test [--heavy]      Run native Rust tests/doctests, compiler contracts, embedded
                       Python tests, and extension actor tests using the Python .venv.
@@ -120,7 +123,7 @@ COMMANDS:
                       --heavy: normal fuzz counts and the full fleet deadline.
                       Run `cargo lint` separately for strict Clippy checks.
   ci [--allow-dirty] [--heavy]
-                      Run format check, lint, and test as one gate; write
+                      Run format, Lean session verification, lint, and test; write
                       target/ci/<commit>.json. --allow-dirty records a stamp the
                       pre-push hook will reject. --heavy records the full fuzz run.
   ci --install-hook   Install the pre-push hook that verifies a clean, green
@@ -144,7 +147,7 @@ fn run_step(step: &TestStep, sanity: bool) -> bool {
     if sanity && step.args.first() == Some(&"nextest") {
         command.envs(SANITY_TEST_ENV.iter().copied());
         println!(
-            "    sanity budget: one fuzz case per language, eight Machine histories per campaign, fleet <= 300s"
+            "    sanity budget: one fuzz case per language, eight Machine histories per campaign, one generated fleet case (<= 90s)"
         );
     }
     match swactor_process::command_status(&mut command) {
@@ -225,6 +228,23 @@ fn check_python_timing_policy() -> bool {
     let policy = workspace_root().join("tools/timeout-policy.py");
     swactor_process::command_status(Command::new("python3").arg(policy))
         .is_ok_and(|status| status.success())
+}
+
+pub fn run_session_model() -> ExitCode {
+    exit_code(check_session_model())
+}
+
+fn check_session_model() -> bool {
+    let mut lean = Command::new("lean");
+    lean.current_dir(workspace_root().join("apps/switchboard/verification"))
+        .args(["-DwarningAsError=true", "--run", "SessionAuthority.lean"]);
+    match swactor_process::command_status(&mut lean) {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!("Switchboard session model: install Lean via elan, then retry: {error}");
+            false
+        }
+    }
 }
 
 pub fn run_lint() -> ExitCode {
@@ -325,9 +345,10 @@ fn run_ci_gate(allow_dirty: bool, heavy: bool) -> ExitCode {
         swactor_process::command_status(cargo_command().args(["fmt", "--all", "--", "--check"]))
             .is_ok_and(|status| status.success())
     });
-    let lint_ok = format_ok && ci_step("lint", &mut steps, lint_ok);
+    let model_ok = format_ok && ci_step("switchboard-session", &mut steps, check_session_model);
+    let lint_ok = model_ok && ci_step("lint", &mut steps, lint_ok);
     let test_ok = lint_ok && ci_step("test", &mut steps, || tests_ok(!heavy));
-    let ok = format_ok && lint_ok && test_ok;
+    let ok = format_ok && model_ok && lint_ok && test_ok;
 
     let stamp = serde_json::json!({
         "schema": CI_STAMP_SCHEMA,

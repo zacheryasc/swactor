@@ -9,6 +9,8 @@ pub mod generate;
 mod native;
 #[cfg(any(target_os = "linux", windows))]
 mod platform;
+#[cfg(target_os = "linux")]
+mod session_containment;
 pub mod shrink;
 pub mod supervisor;
 #[cfg(windows)]
@@ -19,6 +21,9 @@ mod wine;
 use std::path::{Path, PathBuf};
 
 use case::{Failure, FailureClass, Inputs, Lane, Profile};
+
+#[cfg(target_os = "linux")]
+pub use session_containment::run as session_containment;
 
 pub(crate) fn worker(config: &supervisor::Config) -> Result<(), Failure> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -86,9 +91,13 @@ pub fn integration(binary: &str) {
     let steps = std::env::var("SWITCHBOARD_FLEET_STEPS")
         .map(|value| value.parse().expect("integer campaign length"))
         .unwrap_or(12);
-    let plan = generate::plan(seed, steps, Profile::Regression, Lane::Linux)
-        .expect("admit bounded regression plan");
-    let mut plan = plan;
+    let profile = match std::env::var("SWITCHBOARD_FLEET_PROFILE").as_deref() {
+        Ok("generated") => Profile::Generated,
+        Ok("regression") | Err(std::env::VarError::NotPresent) => Profile::Regression,
+        _ => panic!("SWITCHBOARD_FLEET_PROFILE must be generated or regression"),
+    };
+    let mut plan =
+        generate::plan(seed, steps, profile, Lane::Linux).expect("admit bounded fleet plan");
     if let Ok(value) = std::env::var("SWITCHBOARD_FLEET_SECONDS") {
         let seconds = value.parse::<u64>().expect("integer campaign deadline");
         assert!(

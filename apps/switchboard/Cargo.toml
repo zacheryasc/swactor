@@ -7,7 +7,7 @@ publish = false
 default-run = "switchboard"
 
 [features]
-machine = ["dep:rusqlite", "dep:rustix", "dep:swactor-machine"]
+machine = ["dep:rusqlite", "dep:swactor-machine"]
 
 [[test]]
 name = "machine"
@@ -39,7 +39,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
-rustix = { version = "1", features = ["fs", "process"], optional = true }
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 swactor-machine = { path = "../../crates/machine", optional = true }
 
 [target.'cfg(windows)'.dependencies]

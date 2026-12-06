@@ -93,8 +93,14 @@ Revisions are assigned where connection changes are observed, before actor deliv
 
 ## 5. Process streams and shell sessions
 
-Each connection owns one process session. Reconnection starts a fresh session;
-there is no reattachment or retained-output feature.
+Each bidirectional QUIC stream owns one process session. `swactor/shell/2`
+negotiates independent stream cancellation and permits an operator to reuse the
+authenticated connection for new sessions to the same pinned member. The
+operator retains at most 16 such connections for reuse; eviction does not stop
+active sessions. `swactor/shell/1` still uses a dedicated connection per session.
+Reconnection starts a fresh session; there is no reattachment or retained output.
+Before a request is sent, a closed cached connection may be replaced. After any
+request write is attempted, transport failure MUST NOT trigger an automatic retry.
 
 - Switchboard obtains process events and bytes from an explicitly ordered,
   resource-owned output stream, not ordinary `ProcessOutput` actor delivery.
@@ -151,6 +157,136 @@ Process adapter stream ownership and platform details are defined in
 The generic actor-output API is unordered; clients needing stream order must use
 an explicit stream rather than assume the actor API provides it.
 
+### Verified authority and containment target
+
+The [Lean session model](verification/SessionAuthority.lean) applies to both
+`connect` and `exec`. `cargo xtask check-switchboard-session` checks the proofs
+and runs the shared lifecycle histories with the pinned Lean toolchain. The
+same check runs in `cargo xtask ci`; the Rust tests use the same history file.
+
+- Start and remote control require the pinned authenticated operator, the
+  intended member, and the logical session the request belongs to. A reconnect
+  cannot start the same logical request again. A compromised operator account
+  or key is outside this guarantee; the key does not authenticate a human.
+- Start requires a session-owned OS boundary already enforcing the requested
+  containment policy, including configured limits. User code must not run
+  before attachment. If enforcement cannot be established, reject the start.
+- Cleanup may report release only after admission is sealed and the entire
+  owned boundary is empty, not merely after the shell exits. Session boundaries
+  use distinct logical identities, including across OS handle reuse.
+
+Lean proves these safety properties for histories of arbitrary length and any
+number of sessions under the abstract observations in `Policy`. It does not
+verify the Rust callers, kernel, or eventual teardown. Native conformance must
+establish authenticated session binding, confinement before user code, and
+sealed emptiness; fault tests must show that disconnect, normal exit, and
+member death drive teardown even with descendants or blocked I/O. Linux
+`connect` and `exec` require a private PID namespace and an independent
+cleanup owner armed before launching the command. The backend accepts
+release only after observing namespace init exit through its pidfd.
+Process containment does not restrict filesystem or network
+effects beyond the workload's OS permissions and does not enforce resource
+quotas. Windows retains its native Job Object path.
+
+The adapter contract is semantic: transport produces authenticated control;
+the process backend produces confined-start and sealed-empty observations.
+An optimization may map its internal steps to unchanged state or group
+multiple legal transitions. Only changes that affect these observations or
+their ordering reopen the corresponding adapter obligation.
+
+### Session lifecycle actor design
+
+`remote_shell::Service::request` admits one session actor after authenticating
+the peer and validating the target. `Open`, `OpenTerminal`, and `Exec` use the
+same lifecycle. The actor's `handle` applies a pure transition function and
+dispatches effects; it does not do native process operations or pump bytes.
+Its private address and session-scoped handles are not chosen by wire IDs.
+
+| State | Event | Transition and effect |
+| --- | --- | --- |
+| `Starting` | Enter with authenticated admission | Issue one `Launch` for the owned lease. No input or `Ready` yet. |
+| `Starting` | Confined start confirmed | Enter `Running`; expose the session handles and allow `Ready`. |
+| `Starting` or `Running` | Cancel, disconnect, or startup failure | Enter `Closing`; revoke further control and issue `SealAndStop` for the same lease, even if launch has not answered. |
+| `Starting` or `Running` | Child exit observed | Enter `Closing`; retain the child status, issue `SealAndStop`, and allow output to drain. If exit arrives first, retain the verified startup fact and publish the normal startup response before output or status; do not reopen input. |
+| `Closing` | Cancel or disconnect during normal drain | Abandon the pending normal outcome and stop waiting for the output consumer; cleanup still requires sealed-empty confirmation. |
+| `Closing` | Late startup or duplicate notification | Never reopen input or issue another launch. After cancellation, never publish `Ready`; on normal exit, send the startup response only once. |
+| `Closing` | Sealed-empty confirmed or output drained | Record the corresponding fact for that lease. Enter `Finished` on confirmed cleanup plus child status and drain for normal completion, or on confirmed cleanup alone for cancellation. An error can be reported without claiming release. |
+| `Finished` | Any late message | No new effects and no second outcome. |
+
+Assign the lease identity before dispatching launch so shutdown can name it
+even during setup. Effect results carry that identity. Actor delivery is not
+FIFO: use cumulative backend observations or merge monotonic facts so an
+exit observed before a start notification cannot be lost. Once closing has
+begun, no notification can re-enable the session. Cleanup errors do not
+count as release.
+
+The effect backend must fence launch against sealing for the same lease:
+either the child starts confined and is then stopped, or sealing wins and
+no child starts. An actor ignoring a late startup notification does not
+enforce this OS guarantee. The backend retains cleanup ownership if the
+member process dies; it cannot depend on that member's mailbox or `Drop`.
+The request to close and the backend's seal are distinct: the latter orders
+the abstract close against a concurrent launch.
+The actor remains the sole authority on the session's protocol outcome.
+
+The Lean policy is the abstract contract, not this actor implementation.
+The actor refinement must show that each externally visible effect maps
+to a legal policy transition; internal bookkeeping need not be modeled.
+Exercise real actor delivery with reordered startup and exit observations,
+cancel during launch, stale lease receipts, and two concurrent sessions.
+
+### Correctness model for piped exec
+
+The model describes one request per logical session, from authenticated member
+admission to the client's terminal outcome and release of session-owned
+resources. Model a successful start, ordered stdin admission and pipe EOF,
+stdout/stderr admission and delivery, child exit, client completion, abort,
+and resource release as distinct events. A child can exit before its output
+has drained or its status reaches the client.
+
+**Safety**, for every finite execution prefix:
+
+- **Admission and ownership.** A child starts at most once for a session, only
+  after admission from the pinned operator to the requested member. A failed
+  spawn has no successful start. Transport recovery cannot issue a second start
+  for the old request. Release affects only resources owned by that session;
+  actions on one session cannot deliver bytes or a terminal result to another.
+- **Stream integrity.** Delivered bytes on each output stream are an exact
+  prefix of bytes admitted to that stream on the member, in their original
+  order. Output admission means acceptance by the managed process output path,
+  not a write attempted by the child's application. At normal client
+  completion, the two delivered prefixes equal their full admitted streams and
+  the client reports the authoritative child status, including nonzero exits.
+  There is no ordering requirement between the two streams.
+- **Stdin half-close.** Bytes that reach the OS pipe are an exact prefix of
+  accepted stdin. A delivered EOF follows the accepted writes and does not
+  request cancellation. If the child closes the pipe early or the session
+  aborts, some writes may fail; this is not evidence the child consumed input.
+- **Terminal outcome.** Client completion is final and reported at most once.
+  An abort that takes effect before normal client completion cannot be reported
+  as a completed delivery. An already observed normal completion is not
+  revoked by later disconnect or cleanup. Transport failure does not imply
+  the command never started.
+
+**Conditional progress.** Once cancellation or disconnect is observed by the
+session owner, teardown can proceed even if neither data stream makes further
+progress and input is blocked. It eventually releases the session's owned
+resources assuming enabled control and cleanup work is scheduled and the OS
+honors the termination and release operations. Normal completion requires the
+child to exit, the I/O path to finish draining, and the client to keep reading.
+This is not a deadline or a guarantee of delivery on a failed connection.
+
+**Refinement boundary.** Compare session histories by logical IDs, per-stream
+byte sequences, and lifecycle events. Split or coalesce chunks before comparing;
+buffer layout, wakeups, task placement, and polling order are not model state.
+The model uses small finite backlogs to reach full-buffer schedules; production
+resource ceilings above remain separate requirements. A concrete history must
+admit a legal abstract history that preserves per-stream byte order, outcomes,
+and causal dependencies such as data before EOF and output before completion.
+
+These stream guarantees are separate from the Lean authority and containment
+model. Retain native process, PTY, QUIC, and fleet fault tests for them.
+
 ## 6. Failure boundaries
 
 - Member failure affects its sessions; healthy members must remain usable.
@@ -163,9 +299,9 @@ an explicit stream rather than assume the actor API provides it.
 - Graceful shutdown cancels/releases owned work before reporting completion.
   Hard process death bypasses userspace cleanup; tests must distinguish OS-enforced
   containment from graceful owner-drop guarantees rather than assume Drop ran.
-  Linux parent-death signaling protects the directly owned child, not arbitrary
-  grandchildren. Full crash-time descendant containment requires installation-level
-  cgroups/service containment; Windows retains kill-on-close Job ownership.
+  Linux begins user code only after an independent guard has armed a lease
+  on the PID namespace init; member death closes that lease. Windows retains
+  kill-on-close Job ownership.
 - Backpressure must not turn into silently truncated successful output. Resource
   exhaustion/admission failure must have an explicit observable error.
 - HTTPS relay certificates are verified, including for custom relays.
