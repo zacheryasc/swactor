@@ -329,34 +329,48 @@ impl ArenaManager {
     }
 
     fn lease_ring(&mut self, request: LeaseRing) -> Vec<ArenaEvent> {
-        if self.state == ArenaState::ShuttingDown {
-            self.allocation_failures_total = self.allocation_failures_total.saturating_add(1);
-            return vec![ArenaEvent::RingLeaseRejected {
-                request_id: request.request_id,
-                reason: RingLeaseRejection::ArenaShuttingDown,
-            }];
-        }
-
-        if self.request_layout_at(&request.ring_spec, 0).is_none() {
-            self.allocation_failures_total = self.allocation_failures_total.saturating_add(1);
-            return vec![ArenaEvent::RingLeaseRejected {
-                request_id: request.request_id,
-                reason: RingLeaseRejection::CannotFitWithinCeiling,
-            }];
-        }
-
-        if self.pending.is_empty()
-            && let Some(lease) = self.try_allocate(&request)
-        {
-            return vec![ArenaEvent::RingLeased { lease }];
-        }
-
         let request_id = request.request_id;
-        self.pending.push_back(QueuedLease {
-            request,
-            cancelled: false,
-        });
-        vec![ArenaEvent::RingLeaseQueued { request_id }]
+        vec![match self.attempt_lease(&request) {
+            Ok(Some(lease)) => ArenaEvent::RingLeased { lease },
+            Ok(None) => {
+                self.pending.push_back(QueuedLease {
+                    request,
+                    cancelled: false,
+                });
+                ArenaEvent::RingLeaseQueued { request_id }
+            }
+            Err(reason) => ArenaEvent::RingLeaseRejected { request_id, reason },
+        }]
+    }
+
+    /// A synchronous caller has no receiver for a later grant. `Ok(None)`
+    /// means it must retry, not that the arena retained the request.
+    pub(crate) fn lease_now(
+        &mut self,
+        request: LeaseRing,
+    ) -> Result<Option<RingLease>, RingLeaseRejection> {
+        let lease = self.attempt_lease(&request)?;
+        if lease.is_none() {
+            self.allocation_failures_total = self.allocation_failures_total.saturating_add(1);
+        }
+        Ok(lease)
+    }
+
+    fn attempt_lease(
+        &mut self,
+        request: &LeaseRing,
+    ) -> Result<Option<RingLease>, RingLeaseRejection> {
+        let reason = if self.state == ArenaState::ShuttingDown {
+            RingLeaseRejection::ArenaShuttingDown
+        } else if self.request_layout_at(&request.ring_spec, 0).is_none() {
+            RingLeaseRejection::CannotFitWithinCeiling
+        } else if self.pending.is_empty() {
+            return Ok(self.try_allocate(request));
+        } else {
+            return Ok(None);
+        };
+        self.allocation_failures_total = self.allocation_failures_total.saturating_add(1);
+        Err(reason)
     }
 
     fn cancel_lease(&mut self, request_id: LeaseRequestId) {

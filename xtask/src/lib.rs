@@ -10,6 +10,7 @@ const CI_STAMP_SCHEMA: u32 = 1;
 const SANITY_TEST_ENV: &[(&str, &str)] = &[
     ("SWACTOR_FUZZ_CASES", "1"),
     ("DISTRIBUTION_FUZZ_CASES", "1"),
+    ("DATA_PLANE_FUZZ_CASES", "1"),
     ("ENGINE_FUZZ_CASES", "1"),
     ("TELEMETRY_FUZZ_CASES", "1"),
     ("TRANSPORT_FUZZ_CASES", "1"),

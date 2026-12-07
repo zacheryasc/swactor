@@ -236,8 +236,7 @@ mod write {
     use std::os::fd::{FromRawFd, OwnedFd};
 
     use crate::arena::{
-        ArenaEvent, ArenaManager, ArenaRequest, LeaseRequestId, LeaseRing, RingLease,
-        RingLeaseRejection, RingSpec,
+        ArenaManager, LeaseRequestId, LeaseRing, RingLease, RingLeaseRejection, RingSpec,
     };
 
     const HEADER_REQUEST_ID: u64 = 1;
@@ -257,7 +256,7 @@ mod write {
     pub enum BootstrapWriteError {
         InvalidSpec,
         HeaderLeaseRejected(RingLeaseRejection),
-        HeaderLeaseQueued,
+        HeaderLeaseUnavailable,
         UnexpectedLeaseOutcome,
         Io(std::io::Error),
         FdSetup(std::io::Error),
@@ -272,9 +271,7 @@ mod write {
                 Self::HeaderLeaseRejected(reason) => {
                     write!(f, "bootstrap header lease rejected: {reason:?}")
                 }
-                Self::HeaderLeaseQueued => {
-                    f.write_str("bootstrap header lease queued on a fresh arena")
-                }
+                Self::HeaderLeaseUnavailable => f.write_str("bootstrap header lease unavailable"),
                 Self::UnexpectedLeaseOutcome => {
                     f.write_str("unexpected bootstrap arena lease outcome")
                 }
@@ -326,17 +323,10 @@ mod write {
                 alignment,
             },
         };
-        let mut events = arena.request(ArenaRequest::LeaseRing(request));
-        match (events.len(), events.pop()) {
-            (1, Some(ArenaEvent::RingLeased { lease })) => Ok(lease),
-            (1, Some(ArenaEvent::RingLeaseRejected { reason, .. })) => {
-                Err(BootstrapWriteError::HeaderLeaseRejected(reason))
-            }
-            (1, Some(ArenaEvent::RingLeaseQueued { .. })) => {
-                Err(BootstrapWriteError::HeaderLeaseQueued)
-            }
-            _ => Err(BootstrapWriteError::UnexpectedLeaseOutcome),
-        }
+        arena
+            .lease_now(request)
+            .map_err(BootstrapWriteError::HeaderLeaseRejected)?
+            .ok_or(BootstrapWriteError::HeaderLeaseUnavailable)
     }
 
     fn dup_cloexec(fd: std::os::fd::RawFd) -> Result<OwnedFd, BootstrapWriteError> {
