@@ -50,10 +50,7 @@ use serde::{Deserialize, Serialize};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arena::{
-    ArenaEvent, ArenaManager, ArenaRequest, LeaseRequestId, LeaseRing, RingLease,
-    RingLeaseRejection, RingSpec,
-};
+use crate::arena::{ArenaManager, LeaseRequestId, LeaseRing, RingLeaseRejection, RingSpec};
 
 /// `"SWRG"` read little-endian.
 pub const RING_MAGIC: u32 = u32::from_le_bytes(*b"SWRG");
@@ -302,8 +299,7 @@ pub enum InstallError {
     ZeroGeneration,
     ZeroAlignment,
     LeaseRejected(RingLeaseRejection),
-    LeaseQueued,
-    UnexpectedLeaseOutcome,
+    LeaseUnavailable,
     Io(std::io::Error),
 }
 
@@ -479,15 +475,17 @@ pub fn install(arena: &mut ArenaManager, spec: ByteRingSpec) -> Result<RingHandl
         return Err(InstallError::ZeroAlignment);
     }
 
-    let lease = lease_ring(
-        arena,
-        spec.request_id,
-        RingSpec {
-            header_bytes: DATA_OFFSET,
-            data_bytes: spec.capacity,
-            alignment: spec.alignment,
-        },
-    )?;
+    let lease = arena
+        .lease_now(LeaseRing {
+            request_id: LeaseRequestId(spec.request_id),
+            ring_spec: RingSpec {
+                header_bytes: DATA_OFFSET,
+                data_bytes: spec.capacity,
+                alignment: spec.alignment,
+            },
+        })
+        .map_err(InstallError::LeaseRejected)?
+        .ok_or(InstallError::LeaseUnavailable)?;
     let zeros = [0_u8; ZERO_CHUNK];
     let data_start = lease.layout.start_offset + DATA_OFFSET;
     let data_end = lease.layout.end_offset;
@@ -629,27 +627,6 @@ pub fn mark_peer_terminated_mapped(
         .atomic(OFF_TERMINAL)
         .fetch_max(marker, Ordering::Release);
     Ok(())
-}
-
-fn lease_ring(
-    arena: &mut ArenaManager,
-    request_id: u64,
-    ring_spec: RingSpec,
-) -> Result<RingLease, InstallError> {
-    let request = LeaseRing {
-        request_id: LeaseRequestId(request_id),
-        ring_spec,
-    };
-    let mut events = arena.request(ArenaRequest::LeaseRing(request));
-    match (events.len(), events.pop()) {
-        (1, Some(ArenaEvent::RingLeased { lease })) => Ok(lease),
-        (1, Some(ArenaEvent::RingLeaseRejected { reason, .. })) => {
-            Err(InstallError::LeaseRejected(reason))
-        }
-
-        (1, Some(ArenaEvent::RingLeaseQueued { .. })) => Err(InstallError::LeaseQueued),
-        _ => Err(InstallError::UnexpectedLeaseOutcome),
-    }
 }
 
 impl Endpoint {

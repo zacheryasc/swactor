@@ -1709,29 +1709,18 @@ impl ArenaAllocatorActor {
             .checked_add(1)
             .filter(|next| *next != 0)
             .ok_or_else(|| DataPlaneError::SessionFailed("blob generation exhausted".to_owned()))?;
-        let mut events = self.arena.request(ArenaRequest::LeaseRing(LeaseRing {
-            request_id: LeaseRequestId(request_id),
-            ring_spec: RingSpec {
-                header_bytes: BLOB_HEADER_LEN,
-                data_bytes: length,
-                alignment: BLOB_ALIGNMENT,
-            },
-        }));
-        let allocation = match (events.len(), events.pop()) {
-            (1, Some(ArenaEvent::RingLeased { lease })) => lease,
-            (1, Some(ArenaEvent::RingLeaseQueued { request_id })) => {
-                self.arena.request(ArenaRequest::CancelLease { request_id });
-                return Err(DataPlaneError::ArenaExhausted);
-            }
-            (1, Some(ArenaEvent::RingLeaseRejected { .. })) => {
-                return Err(DataPlaneError::ArenaExhausted);
-            }
-            _ => {
-                return Err(DataPlaneError::SessionFailed(
-                    "unexpected blob arena allocation outcome".to_owned(),
-                ));
-            }
-        };
+        let allocation = self
+            .arena
+            .lease_now(LeaseRing {
+                request_id: LeaseRequestId(request_id),
+                ring_spec: RingSpec {
+                    header_bytes: BLOB_HEADER_LEN,
+                    data_bytes: length,
+                    alignment: BLOB_ALIGNMENT,
+                },
+            })
+            .map_err(|_| DataPlaneError::ArenaExhausted)?
+            .ok_or(DataPlaneError::ArenaExhausted)?;
 
         let installed = match kind {
             AllocationKind::Write { length, digest } => {
@@ -1846,9 +1835,8 @@ impl ArenaAllocatorActor {
             },
         )
         .map_err(|error| match error {
-            byte_ring::InstallError::LeaseRejected(_) | byte_ring::InstallError::LeaseQueued => {
-                DataPlaneError::ArenaExhausted
-            }
+            byte_ring::InstallError::LeaseRejected(_)
+            | byte_ring::InstallError::LeaseUnavailable => DataPlaneError::ArenaExhausted,
             other => {
                 DataPlaneError::SessionFailed(format!("stream ring installation failed: {other:?}"))
             }

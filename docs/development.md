@@ -170,6 +170,12 @@ IDs, execute the real components, and check independently modeled behavior:
   deterministic discarding substrate for queued-work cancellation. The native
   companion holds blocking and owned-I/O work behind gates while actor and
   supporting-task progress, shutdown, and post-drop joins are observed.
+- `crates/data-plane/tests/fuzz_ir.rs`: Linux ring ownership under fail-fast
+  opens, FIFO leases, fragmentation, cancellation, release and shutdown.
+  Both lanes run all 243 five-step one-ring histories and fixed mixed-size
+  regressions. Sanity adds one generated history; heavy/direct runs add 128
+  by default. Set `DATA_PLANE_FUZZ_SEED` (decimal) to repeat a campaign and
+  `DATA_PLANE_FUZZ_CASES` (1–1024) to change its size. Proptest shrinks failures.
 - `crates/transport/tests/fuzz_ir`: symmetric/partial codec registration,
   independent wire encodings, malformed decode, route replacement and receiver
   loss, local-runtime bypass, and Ed25519 known-answer/signature-binding checks.
@@ -194,6 +200,7 @@ cargo test --locked -p distribution --test fuzz_ir -- --nocapture
 cargo test --locked -p swactor-process --lib output::fuzz_ir -- --nocapture --test-threads=1
 cargo test --locked -p swactor --features serde,transport --test fuzz_ir -- --nocapture
 cargo test --locked -p swactor-engine --test fuzz_ir -- --nocapture
+cargo test --locked -p data-plane --test fuzz_ir
 cargo test --locked -p swactor-transport --test fuzz_ir -- --nocapture
 cargo test --locked -p telemetry --test fuzz_ir -- --nocapture
 cargo test --locked -p dashboard --lib fuzz_ir -- --nocapture
