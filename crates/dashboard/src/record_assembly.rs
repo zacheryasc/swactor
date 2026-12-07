@@ -110,10 +110,14 @@ impl RecordAssembly {
         self.completed_seq = Some(seq);
         Some(result)
     }
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.pending
+            .as_ref()
+            .map(|p| p.started + Duration::from_secs(3))
+    }
+
     pub fn expire(&mut self, now: Instant) {
-        if self.pending.as_ref().is_some_and(|pending| {
-            now.saturating_duration_since(pending.started) > Duration::from_secs(3)
-        }) {
+        if self.deadline().is_some_and(|at| at < now) {
             self.pending = None;
         }
     }

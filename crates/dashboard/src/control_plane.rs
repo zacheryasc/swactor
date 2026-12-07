@@ -52,12 +52,17 @@ pub struct ControlPlaneView {
 
 #[derive(Default)]
 struct FusedState {
+    // At most one telemetry generation survives for a node. Provisioning, in
+    // contrast, can have multiple independent run IDs for the same node.
     streams: BTreeMap<String, FusedNode>,
     provisioning: BTreeMap<String, FusedNode>,
     finished_provisioning: BTreeSet<String>,
+    stale_check_after: Option<Instant>,
+    pressure_budget: PressureBudget,
 }
 
 struct FusedNode {
+    key: String,
     stream: StreamEvent,
     last_seen: Instant,
     hardware: NodeHardwareState,
@@ -72,6 +77,31 @@ struct FusedNode {
 }
 
 impl FusedNode {
+    fn new(stream: &StreamEvent, now: Instant) -> Self {
+        Self {
+            key: stream_key(stream),
+            stream: stream.clone(),
+            last_seen: now,
+            hardware: NodeHardwareState::new(now),
+            actors: RuntimeState::new(now),
+            pressure: Default::default(),
+            pressure_assembly: Default::default(),
+            output: Default::default(),
+            origin: stream.origin.clone(),
+            label: stream.label.clone(),
+            provision_run_id: None,
+            managed_live: None,
+        }
+    }
+
+    fn pressure_bytes(&self) -> usize {
+        self.pressure.retained_bytes() + self.pressure_assembly.retained_bytes()
+    }
+
+    fn stopped(&self) -> bool {
+        self.managed_live == Some(false) && !self.is_orchestrator()
+    }
+
     fn is_orchestrator(&self) -> bool {
         self.origin.as_deref() == Some(ORIGIN_ORCHESTRATOR)
     }
@@ -202,29 +232,36 @@ impl DashboardView for ControlPlaneView {
 impl ControlPlaneView {
     pub(crate) fn ingest_at(&self, event: &FrameEvent, now: Instant) {
         let decoded_payload = event.decoded_payload();
-        let mut state = self.state.write();
-        if state.streams.values().any(|node| {
-            node.stream.node == event.stream.node && node.stream.life > event.stream.life
-        }) {
+        let routed = provisioning_output(event, decoded_payload.as_ref());
+        let reported_run = worker_run_id(event, decoded_payload.as_ref());
+        let state = &mut *self.state.write();
+        let life = state.streams.get(&event.stream.node).map(|n| n.stream.life);
+        if life.is_some_and(|life| life > event.stream.life) {
             return;
         }
 
-        if let Some(routed) = provisioning_output(event, decoded_payload.as_ref()) {
-            let key = stream_key(&routed.stream);
+        let mut install = life != Some(event.stream.life);
+        let mut became_stale = false;
+        if let Some(routed) = routed {
             if routed.stream.origin.as_deref() == Some("bootstrap") {
+                let key = stream_key(&routed.stream);
                 let terminal = matches!(routed.phase.as_str(), "failed" | "stopped");
-                let joined = state.streams.values_mut().find(|node| {
-                    node.stream.node == routed.stream.node
-                        && node.provision_run_id.unwrap_or(node.stream.life) == routed.stream.life
+                let joined = state.streams.get_mut(&routed.stream.node).filter(|node| {
+                    node.provision_run_id.unwrap_or(node.stream.life) == routed.stream.life
                 });
                 if let Some(node) = joined {
+                    let was_stopped = node.stopped();
                     apply_routed_output(node, &routed, now);
+                    became_stale = !was_stopped && node.stopped();
                 } else if terminal {
                     state.provisioning.remove(&key);
                 } else if !state.finished_provisioning.contains(&key)
                     || routed.phase != "provisioning"
                 {
-                    let pending = ensure_node(&mut state.provisioning, &routed.stream, now);
+                    let pending = state
+                        .provisioning
+                        .entry(key.clone())
+                        .or_insert_with(|| FusedNode::new(&routed.stream, now));
                     apply_routed_output(pending, &routed, now);
                     prune_provisioning(&mut state.provisioning);
                 }
@@ -235,37 +272,45 @@ impl ControlPlaneView {
                     state.finished_provisioning.remove(&key);
                 }
             } else {
-                let node = ensure_node(&mut state.streams, &routed.stream, now);
-                apply_routed_output(node, &routed, now);
-                prune(&mut state.streams, &routed.stream, now);
+                // Orchestrator logs target their own telemetry stream.
+                if install {
+                    state.install_stream(&event.stream, now);
+                }
+                apply_routed_output(
+                    state.streams.get_mut(&event.stream.node).unwrap(),
+                    &routed,
+                    now,
+                );
+                state.prune_stale(now, false);
+                install = !state.streams.contains_key(&event.stream.node);
             }
         }
 
-        let run_id = worker_run_id(event, decoded_payload.as_ref()).or_else(|| {
-            state
-                .streams
-                .get(&stream_key(&event.stream))
-                .and_then(|node| node.provision_run_id)
-        });
-        let joined = if event.stream.origin.as_deref() == Some(ORIGIN_ORCHESTRATOR) {
-            None
-        } else {
-            let key = format!(
-                "{}#{}",
-                event.stream.node,
-                run_id.unwrap_or(event.stream.life)
-            );
-            state.provisioning.remove(&key)
-        };
+        if install {
+            state.install_stream(&event.stream, now);
+        }
         {
-            let node = ensure_node(&mut state.streams, &event.stream, now);
+            let node = state.streams.get_mut(&event.stream.node).unwrap();
+            let run_id = reported_run.or(node.provision_run_id);
+            let joined = if state.provisioning.is_empty()
+                || event.stream.origin.as_deref() == Some(ORIGIN_ORCHESTRATOR)
+            {
+                None
+            } else if let Some(run) = run_id.filter(|run| *run != event.stream.life) {
+                state
+                    .provisioning
+                    .remove(&format!("{}#{run}", event.stream.node))
+            } else {
+                state.provisioning.remove(&node.key)
+            };
+            let was_stopped = node.stopped();
             node.last_seen = now;
             // Later events may carry descriptor metadata the first lacked.
-            if let Some(origin) = &event.stream.origin {
-                node.origin = Some(origin.clone());
+            if event.stream.origin.is_some() {
+                node.origin.clone_from(&event.stream.origin);
             }
-            if let Some(label) = &event.stream.label {
-                node.label = Some(label.clone());
+            if event.stream.label.is_some() {
+                node.label.clone_from(&event.stream.label);
             }
             if let Some(run_id) = run_id {
                 node.provision_run_id = Some(run_id);
@@ -283,30 +328,39 @@ impl ControlPlaneView {
                 }
                 node.output.last_output = node.output.last_output.max(pending.output.last_output);
             }
+            became_stale |= !was_stopped && node.stopped();
             node.hardware.update(event, decoded_payload.as_ref(), now);
             node.actors
                 .update(&event.channel, decoded_payload.as_ref(), now);
-            if event.channel == "runtime.pressure" {
-                node.pressure_assembly.expire(now);
-                if let Some(value) = decoded_payload
-                    .clone()
-                    .and_then(|value| node.pressure_assembly.ingest(value, now))
-                {
-                    node.pressure.update(&value, now);
-                }
+            if event.channel == "runtime.pressure"
+                && let Some(value) = decoded_payload
+            {
+                state.pressure_budget.update(node, value, now);
             }
             if let Some((source, phase)) = process_output_channel(&event.channel) {
                 node.output.push_chunk(source, &phase, &event.payload, now);
             }
         }
-        prune(&mut state.streams, &event.stream, now);
-        prune_pressure(&mut state.streams, now);
+        state.prune_stale(now, became_stale);
+        state.pressure_budget.expire(&mut state.streams, now);
+        state.pressure_budget.enforce(&mut state.streams);
+    }
+
+    fn read_after_expiry(&self, now: Instant) -> parking_lot::RwLockReadGuard<'_, FusedState> {
+        let state = self.state.read();
+        if !state.pressure_budget.expiry_due(now) {
+            return state;
+        }
+        drop(state);
+        let mut guard = self.state.write();
+        let state = &mut *guard;
+        state.pressure_budget.expire(&mut state.streams, now);
+        parking_lot::RwLockWriteGuard::downgrade(guard)
     }
 
     pub(crate) fn snapshot_at(&self, now: Instant) -> Value {
         let snapshot = {
-            let mut state = self.state.write();
-            prune_pressure(&mut state.streams, now);
+            let state = self.read_after_expiry(now);
             state.snapshot(now, |node, live| node_card(node, live, now, &node.hardware))
         };
         json!(snapshot)
@@ -335,10 +389,16 @@ impl ControlPlaneView {
         if task_kind.is_none() && actor_key.is_none() {
             let state = self.state.read();
             let pending = state.provisioning.get(&stream);
-            let node = pending.or_else(|| state.streams.get(&stream))?;
+            let node = pending.or_else(|| state.stream_for_key(&stream))?;
             let mirror = (query_param(query, "hardware").as_deref() == Some("orchestrator")
                 && !node.is_orchestrator())
-            .then(|| state.streams.values().find(|n| n.is_orchestrator()))
+            .then(|| {
+                state
+                    .streams
+                    .values()
+                    .filter(|n| n.is_orchestrator())
+                    .min_by_key(|n| &n.key)
+            })
             .flatten();
             let card = node_card(
                 node,
@@ -354,9 +414,8 @@ impl ControlPlaneView {
             }
             return Some(detail);
         }
-        let mut state = self.state.write();
-        prune_pressure(&mut state.streams, now);
-        let node = state.streams.get(&stream)?;
+        let state = self.read_after_expiry(now);
+        let node = state.stream_for_key(&stream)?;
         if let Some(kind) = task_kind {
             let mut detail = node.pressure.detail(&kind, now)?;
             detail["incomplete"] = json!(node.pressure_assembly.incomplete());
@@ -375,6 +434,59 @@ impl ControlPlaneView {
 }
 
 impl FusedState {
+    fn stream_for_key(&self, key: &str) -> Option<&FusedNode> {
+        let (name, _) = key.rsplit_once('#')?;
+        self.streams.get(name).filter(|node| node.key == key)
+    }
+
+    fn install_stream(&mut self, stream: &StreamEvent, now: Instant) {
+        if let Some(old) = self
+            .streams
+            .insert(stream.node.clone(), FusedNode::new(stream, now))
+        {
+            self.pressure_budget.forget(&old);
+        }
+    }
+
+    fn prune_stale(&mut self, now: Instant, became_stale: bool) {
+        if self.streams.len() <= STALE_POOL_CAP {
+            self.stale_check_after = None;
+            return;
+        }
+        // A refreshed TTL cannot make a node stale until now + LIVE_TTL.
+        // Managed stops, unlike TTLs, can make it stale immediately. The
+        // deadline is a lower bound even when concurrent frames arrive late.
+        let fresh_until = now + LIVE_TTL;
+        if !became_stale
+            && let Some(after) = &mut self.stale_check_after
+            && now <= *after
+        {
+            *after = (*after).min(fresh_until);
+            return;
+        }
+        let mut next_check = fresh_until;
+        let mut stale = Vec::new();
+        for node in self.streams.values() {
+            if !node.is_live(now) {
+                stale.push(node);
+            } else if node.managed_live.is_none() && !node.is_orchestrator() {
+                next_check = next_check.min(node.last_seen + LIVE_TTL);
+            }
+        }
+        self.stale_check_after = Some(next_check);
+        if stale.len() > STALE_POOL_CAP {
+            stale.sort_unstable_by(|a, b| (a.last_seen, &a.key).cmp(&(b.last_seen, &b.key)));
+            let evict = stale[..stale.len() - STALE_POOL_CAP]
+                .iter()
+                .map(|node| node.stream.node.clone())
+                .collect::<Vec<_>>();
+            for name in evict {
+                let node = self.streams.remove(&name).unwrap();
+                self.pressure_budget.forget(&node);
+            }
+        }
+    }
+
     /// Classify, order and cap the pools before materializing any cards.
     /// Both projections use the same generation, lifecycle and ordering rules.
     fn snapshot<T>(&self, now: Instant, card: impl Fn(&FusedNode, bool) -> T) -> FusedSnapshot<T> {
@@ -390,8 +502,12 @@ impl FusedState {
                 b.stream.life,
             ))
         });
-        stale
-            .sort_by_key(|node| std::cmp::Reverse(duration_ms(now.duration_since(node.last_seen))));
+        stale.sort_unstable_by_key(|node| {
+            (
+                std::cmp::Reverse(duration_ms(now.duration_since(node.last_seen))),
+                &node.key,
+            )
+        });
         stale.truncate(STALE_POOL_CAP);
         FusedSnapshot {
             totals: fused_totals(provisioning.len(), live.len(), stale.len()),
@@ -407,28 +523,6 @@ struct RoutedProvisionOutput {
     phase: String,
     source: Option<String>,
     text: Option<String>,
-}
-
-fn ensure_node<'a>(
-    streams: &'a mut BTreeMap<String, FusedNode>,
-    stream: &StreamEvent,
-    now: Instant,
-) -> &'a mut FusedNode {
-    streams
-        .entry(stream_key(stream))
-        .or_insert_with(|| FusedNode {
-            stream: stream.clone(),
-            last_seen: now,
-            hardware: NodeHardwareState::new(now),
-            actors: RuntimeState::new(now),
-            pressure: crate::runtime_pressure::RuntimePressure::default(),
-            pressure_assembly: crate::record_assembly::RecordAssembly::default(),
-            output: NodeOutputState::default(),
-            origin: stream.origin.clone(),
-            label: stream.label.clone(),
-            provision_run_id: None,
-            managed_live: None,
-        })
 }
 
 fn worker_run_id(event: &FrameEvent, payload: Option<&Value>) -> Option<u64> {
@@ -578,66 +672,76 @@ fn prune_finished_provisioning(finished: &mut BTreeSet<String>) {
     }
 }
 
-/// Evict superseded life generations and enforce the stale-pool cap.
-fn prune(streams: &mut BTreeMap<String, FusedNode>, fresh: &StreamEvent, now: Instant) {
-    // A newer life generation for the same node replaces older ones: the old
-    // process is gone by construction once its successor publishes.
-    let superseded: Vec<String> = streams
-        .iter()
-        .filter(|(_, node)| node.stream.node == fresh.node && node.stream.life < fresh.life)
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in superseded {
-        streams.remove(&key);
-    }
-
-    let mut stale: Vec<(String, Instant)> = streams
-        .iter()
-        .filter(|(_, node)| !node.is_live(now))
-        .map(|(key, node)| (key.clone(), node.last_seen))
-        .collect();
-    if stale.len() > STALE_POOL_CAP {
-        stale.sort_by_key(|(_, seen)| *seen);
-        let excess = stale.len() - STALE_POOL_CAP;
-        for (key, _) in stale.into_iter().take(excess) {
-            streams.remove(&key);
-        }
-    }
+/// Only changes to pressure data, not ordinary traffic, affect the byte total.
+/// Keep one deadline per partial publication; there is no timer/polling task.
+#[derive(Default)]
+struct PressureBudget {
+    bytes: usize,
+    deadlines: BTreeSet<(Instant, String)>,
 }
 
-/// Runtime detail has a separate 4 MiB budget; evict trends before current rows.
-fn prune_pressure(streams: &mut BTreeMap<String, FusedNode>, now: Instant) {
-    const BUDGET: usize = 4 * 1024 * 1024;
-    let mut bytes = 0;
-    for node in streams.values_mut() {
-        node.pressure_assembly.expire(now);
-        bytes += node.pressure.retained_bytes() + node.pressure_assembly.retained_bytes();
-    }
-    if bytes <= BUDGET {
-        return;
-    }
-    for node in streams.values_mut() {
-        node.pressure.clear_trends();
-    }
-    bytes = streams
-        .values()
-        .map(|node| node.pressure.retained_bytes() + node.pressure_assembly.retained_bytes())
-        .sum();
-    let mut oldest: Vec<_> = streams
-        .iter()
-        .map(|(key, node)| (key.clone(), node.last_seen))
-        .collect();
-    oldest.sort_by_key(|(_, seen)| *seen);
-    for (key, _) in oldest {
-        if bytes <= BUDGET {
-            break;
+impl PressureBudget {
+    const LIMIT: usize = 4 * 1024 * 1024;
+
+    fn forget(&mut self, node: &FusedNode) {
+        self.bytes -= node.pressure_bytes();
+        if let Some(at) = node.pressure_assembly.deadline() {
+            self.deadlines.remove(&(at, node.stream.node.clone()));
         }
-        let node = streams.get_mut(&key).unwrap();
-        bytes = bytes.saturating_sub(
-            node.pressure.retained_bytes() + node.pressure_assembly.retained_bytes(),
-        );
-        node.pressure.evict();
-        node.pressure_assembly = Default::default();
+    }
+
+    fn update(&mut self, node: &mut FusedNode, value: Value, now: Instant) {
+        let old_deadline = node.pressure_assembly.deadline();
+        self.bytes -= node.pressure_bytes();
+        if let Some(value) = node.pressure_assembly.ingest(value, now) {
+            node.pressure.update(&value, now);
+        }
+        self.bytes += node.pressure_bytes();
+        let deadline = node.pressure_assembly.deadline();
+        if old_deadline != deadline {
+            if let Some(at) = old_deadline {
+                self.deadlines.remove(&(at, node.stream.node.clone()));
+            }
+            if let Some(at) = deadline {
+                self.deadlines.insert((at, node.stream.node.clone()));
+            }
+        }
+    }
+
+    fn expiry_due(&self, now: Instant) -> bool {
+        self.deadlines.first().is_some_and(|(at, _)| *at < now)
+    }
+
+    fn expire(&mut self, streams: &mut BTreeMap<String, FusedNode>, now: Instant) {
+        while self.expiry_due(now) {
+            let (_, name) = self.deadlines.pop_first().unwrap();
+            let assembly = &mut streams.get_mut(&name).unwrap().pressure_assembly;
+            self.bytes -= assembly.retained_bytes();
+            assembly.expire(now);
+        }
+    }
+
+    fn enforce(&mut self, streams: &mut BTreeMap<String, FusedNode>) {
+        if self.bytes <= Self::LIMIT {
+            return;
+        }
+        self.bytes = 0;
+        for node in streams.values_mut() {
+            node.pressure.clear_trends();
+            self.bytes += node.pressure_bytes();
+        }
+        if self.bytes > Self::LIMIT {
+            let mut oldest: Vec<_> = streams.values_mut().collect();
+            oldest.sort_unstable_by(|a, b| (a.last_seen, &a.key).cmp(&(b.last_seen, &b.key)));
+            for node in oldest {
+                self.forget(node);
+                node.pressure.evict();
+                node.pressure_assembly = Default::default();
+                if self.bytes <= Self::LIMIT {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -787,7 +891,7 @@ fn node_status(node: &FusedNode, live: bool, now: Instant) -> NodeStatus {
     let totals = node.actors.totals_at(now);
     NodeStatus {
         stream: StreamKeySnapshot {
-            key: stream_key(&node.stream),
+            key: node.key.clone(),
             node: node.stream.node.clone(),
             life: node.stream.life,
             origin: node.origin.clone(),
@@ -1319,7 +1423,7 @@ mod tests {
         // because Instant cannot be rewound through the public API.
         {
             let mut state = view.state.write();
-            let node = state.streams.get_mut("stale-node#1").expect("stale node");
+            let node = state.streams.get_mut("stale-node").expect("stale node");
             node.last_seen -= LIVE_TTL + Duration::from_secs(1);
         }
         let snapshot = view.snapshot_json();
@@ -1570,7 +1674,7 @@ mod tests {
         );
         {
             let mut state = view.state.write();
-            let actors = &mut state.streams.get_mut("node#1").expect("node").actors.actors;
+            let actors = &mut state.streams.get_mut("node").expect("node").actors.actors;
             actors.get_mut("zz").expect("zz actor").msg_per_sec = 10_000.0;
             actors.get_mut("aa").expect("aa actor").msg_per_sec = 1.0;
         }
@@ -1625,34 +1729,139 @@ mod tests {
     #[test]
     fn stale_pool_is_hard_capped() {
         let view = ControlPlaneView::default();
-        for index in 0..(STALE_POOL_CAP as u64 + 5) {
-            let stream = StreamId::new(NodeId::new(format!("old-{index}")), Lifetime(1));
-            ingest_json(
-                &view,
-                &stream,
-                0,
-                "runtime.actors",
-                actors_payload(0, json!([])),
-            );
+        let start = Instant::now();
+        let mut event = FrameEvent {
+            stream: StreamEvent {
+                node: String::new(),
+                life: 1,
+                origin: None,
+                label: None,
+            },
+            channel: "runtime.actors".into(),
+            position: 0,
+            payload: actors_payload(0, json!([])),
+            content: ChannelContent::JsonRecord { schema: None },
+        };
+        for index in 0..STALE_POOL_CAP + 5 {
+            event.stream.node = format!("old-{index:02}");
+            view.ingest_at(&event, start);
         }
-        {
-            let mut state = view.state.write();
-            for node in state.streams.values_mut() {
-                node.last_seen -= LIVE_TTL + Duration::from_secs(1);
-            }
-        }
-        // Physical cap applies on the next ingest…
-        let fresh = StreamId::new(NodeId::new("fresh"), Lifetime(1));
-        ingest_json(
-            &view,
-            &fresh,
-            0,
-            "runtime.actors",
-            actors_payload(0, json!([])),
+        event.stream.node = "fresh".into();
+        view.ingest_at(&event, start + LIVE_TTL);
+        assert!(
+            view.detail_at("stream=old-00%231", start + LIVE_TTL)
+                .is_some()
         );
+        let after = start + LIVE_TTL + Duration::from_nanos(1);
+        view.ingest_at(&event, after);
+        assert!(view.detail_at("stream=old-04%231", after).is_none());
+        assert!(view.detail_at("stream=old-05%231", after).is_some());
+        assert_eq!(view.state.read().streams.len(), STALE_POOL_CAP + 1);
+    }
 
-        let state = view.state.read();
-        assert!(state.streams.len() <= STALE_POOL_CAP + 1);
+    #[test]
+    fn managed_stops_enforce_stale_cap_before_any_ttl_expires() {
+        let start = Instant::now();
+        let view = ControlPlaneView::default();
+        let mut event = FrameEvent {
+            stream: StreamEvent {
+                node: String::new(),
+                life: 9,
+                origin: None,
+                label: None,
+            },
+            channel: "runtime.actors".into(),
+            position: 0,
+            payload: actors_payload(0, json!([])),
+            content: ChannelContent::JsonRecord { schema: None },
+        };
+        for id in 0..=STALE_POOL_CAP {
+            event.stream.node = id.to_string();
+            view.ingest_at(&event, start);
+        }
+        event.stream.node = "supervisor".into();
+        event.stream.origin = Some(ORIGIN_ORCHESTRATOR.into());
+        event.channel = PROVISIONING_EVENTS.into();
+        for id in 0..=STALE_POOL_CAP {
+            event.payload = serde_json::to_vec(&json!({
+                "event":{"run_id":9, "node_id":id, "kind":"NodeStopped"}
+            }))
+            .unwrap();
+            view.ingest_at(&event, start + Duration::from_millis(id as u64));
+        }
+        assert!(view.detail_at("stream=0%239", start).is_none());
+        assert_eq!(
+            view.detail_at("stream=1%239", start).unwrap()["live"],
+            false
+        );
+    }
+
+    #[test]
+    fn pressure_budget_releases_partial_bytes_at_expiry_eviction_and_generation_change() {
+        // Two current rows fit together once trends are cleared, unless an
+        // 8 KiB partial is still retained. Exercise both sides of its deadline.
+        let kinds = [
+            "node",
+            "client",
+            "shell-session",
+            "telemetry",
+            "dashboard",
+            "transport",
+            "other",
+        ];
+        let mut value = json!({
+            "schema_version":1, "sample_seq":1, "sample_mono_ns":1, "metrics_level":"basic",
+            "timing_epoch":0, "tasks":kinds.map(|kind| json!({"kind":kind})), "extra":""
+        });
+        let padding = 130_900 - serde_json::to_vec(&value).unwrap().len();
+        value["extra"] = json!("x".repeat(padding));
+        let sample = serde_json::to_vec(&value).unwrap();
+        let chunk = serde_json::to_vec(&json!({
+            "schema_version":1, "sample_seq":2, "sample_mono_ns":2, "snapshot_id":2,
+            "chunk_index":0, "chunk_count":2, "chunk_data":"x".repeat(8192)
+        }))
+        .unwrap();
+        let ttl = Duration::from_secs(3);
+        for (delay, replace, evicted) in [
+            (ttl, false, true),
+            (ttl + Duration::from_nanos(1), false, false),
+            (Duration::from_secs(1), true, false),
+        ] {
+            let view = ControlPlaneView::default();
+            let start = Instant::now();
+            let mut event = FrameEvent {
+                stream: StreamEvent {
+                    node: "a#worker".into(),
+                    life: 1,
+                    origin: None,
+                    label: None,
+                },
+                channel: "runtime.pressure".into(),
+                position: 0,
+                payload: sample.clone(),
+                content: ChannelContent::JsonRecord { schema: None },
+            };
+            view.ingest_at(&event, start);
+            event.payload.clone_from(&chunk);
+            view.ingest_at(&event, start);
+            event.payload.clone_from(&sample);
+            if replace {
+                event.stream.life = 2;
+                view.ingest_at(&event, start);
+                assert!(view.detail_at("stream=a%23worker%231", start).is_none());
+            }
+            event.stream.node = "b".into();
+            view.ingest_at(&event, start + delay);
+            let query = format!("stream=a%23worker%23{}&task=node", event.stream.life);
+            let detail = view
+                .detail_at(&query, start + ttl + Duration::from_secs(1))
+                .unwrap();
+            assert_eq!(detail["error"].is_string(), evicted);
+            assert_eq!(detail["incomplete"], !replace && !evicted);
+            assert_eq!(detail["sample_seq"], 1);
+            assert_eq!(detail["group"]["trend"], json!([]));
+            assert_eq!(detail["available"], !evicted);
+        }
     }
 
     #[test]
@@ -1813,6 +2022,47 @@ mod tests {
             size(&focused)
         );
         assert!(size(&overview) < size(&full) / 10);
+    }
+
+    /// `cargo test -p dashboard --release --lib host_net_ingest_scaling -- --ignored --nocapture`
+    #[test]
+    #[ignore = "scoped fleet ingest microbenchmark"]
+    fn host_net_ingest_scaling() {
+        const FRAMES: u64 = 20_000;
+        for streams in [1, 8, 32] {
+            let now = Instant::now();
+            let view = ControlPlaneView::default();
+            let mut event = FrameEvent {
+                stream: StreamEvent {
+                    node: String::new(),
+                    life: 1,
+                    origin: None,
+                    label: None,
+                },
+                channel: "host.net".into(),
+                position: 0,
+                payload: br#"{"schema":"host.net.v1","seq":1,"sample_unix_ms":1000,"interfaces":[{"name":"eth0","rx_bytes":100,"tx_bytes":200,"rx_packets":1,"tx_packets":2,"rx_errors":0,"tx_errors":0,"rx_dropped":0,"tx_dropped":0}]}"#.to_vec(),
+                content: ChannelContent::JsonRecord { schema: None },
+            };
+            for index in 0..streams {
+                event.stream.node = format!("worker-{index:02}");
+                view.ingest_at(&event, now);
+            }
+            let mut samples = [0; 7];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for position in 0..FRAMES {
+                    event.position = position;
+                    view.ingest_at(std::hint::black_box(&event), Instant::now());
+                }
+                *sample = start.elapsed().as_nanos() / u128::from(FRAMES);
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "{streams} streams: {} ns/host.net frame (median)",
+                samples[3]
+            );
+        }
     }
 
     #[test]

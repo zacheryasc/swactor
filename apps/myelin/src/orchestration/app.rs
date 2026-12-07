@@ -112,7 +112,8 @@ fn spawn_orchestrator_hardware_samplers(
             {
                 return;
             }
-            let Ok((samplers, (cpu_sample, gpu_sample, memory, net, storage))) = result.await else {
+            let Ok((samplers, (cpu_sample, gpu_sample, memory, net, storage))) = result.await
+            else {
                 return;
             };
             (cpu, gpu) = samplers;

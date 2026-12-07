@@ -166,7 +166,11 @@ impl TelemetrySubscription {
                 Ok(event) => Ok(event),
                 Err(TryRecvError::Disconnected) => Err(SubscriptionRecvError::Disconnected),
                 Err(TryRecvError::Empty) => {
-                    if wake.waker.as_ref().is_none_or(|w| !w.will_wake(ctx.waker())) {
+                    if wake
+                        .waker
+                        .as_ref()
+                        .is_none_or(|w| !w.will_wake(ctx.waker()))
+                    {
                         wake.waker = Some(ctx.waker().clone());
                     }
                     return Poll::Pending;
