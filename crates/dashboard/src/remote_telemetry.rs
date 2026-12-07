@@ -12,8 +12,8 @@ use swactor_engine::{EngineHandle, TaskSpawner};
 use telemetry::endpoint::SubscriptionRecvError;
 use telemetry::frame::{FrameDelivery, TelemetryEvent};
 use telemetry::{
-    ChannelDescriptor, ChannelId, DeliveryFanout, Position, StreamDescriptor, StreamId, StreamOrigin,
-    SubscriptionRequest, TelemetryEndpoint, TelemetrySnapshot, TelemetrySubscription,
+    ChannelDescriptor, ChannelId, DeliveryFanout, Position, StreamDescriptor, StreamId,
+    StreamOrigin, SubscriptionRequest, TelemetryEndpoint, TelemetrySnapshot, TelemetrySubscription,
 };
 use tokio::sync::mpsc;
 
@@ -209,7 +209,11 @@ impl Catalog {
         let mut retry = Vec::new();
         for channel in channels {
             let state = self.0.entry(channel.stream.clone()).or_default();
-            if state.waiting.first_key_value().is_some_and(|(_, f)| f.channel.channel == channel.id) {
+            if state
+                .waiting
+                .first_key_value()
+                .is_some_and(|(_, f)| f.channel.channel == channel.id)
+            {
                 retry.push(channel.stream.clone());
             }
             state.channels.insert(channel.id, channel);
@@ -239,13 +243,22 @@ impl Catalog {
                 if let Some(state) = self.0.get_mut(&stream) {
                     // Keep the watermark across reconnect/replay.
                     if !state.waiting.is_empty() {
-                        eprintln!("dashboard: {stream} ended with {} unresolved frames", state.waiting.len());
+                        eprintln!(
+                            "dashboard: {stream} ended with {} unresolved frames",
+                            state.waiting.len()
+                        );
                     }
-                    *state = StreamState { position: state.position, ..Default::default() };
+                    *state = StreamState {
+                        position: state.position,
+                        ..Default::default()
+                    };
                 }
             }
             TelemetryEvent::Frame(frame) => {
-                self.0.entry(frame.channel.stream.clone()).or_default().frame(frame, dashboard);
+                self.0
+                    .entry(frame.channel.stream.clone())
+                    .or_default()
+                    .frame(frame, dashboard);
             }
         }
     }
@@ -275,7 +288,10 @@ impl StreamState {
         self.waiting.entry(frame.position).or_insert(frame);
         if self.waiting.len() > MAX_WAITING_PER_STREAM {
             let (_, lost) = self.waiting.pop_first().expect("overfull waiting queue");
-            eprintln!("dashboard: {} dropped unresolved position {}", lost.channel.stream, lost.position);
+            eprintln!(
+                "dashboard: {} dropped unresolved position {}",
+                lost.channel.stream, lost.position
+            );
             self.flush(dashboard);
         }
     }
@@ -293,11 +309,14 @@ impl StreamState {
     fn publish(&mut self, frame: FrameDelivery, dashboard: &DashboardHandle) {
         let channel = &self.channels[&frame.channel.channel];
         let descriptor = self.descriptor.as_ref();
-        let origin = descriptor.map(|descriptor| match descriptor.origin {
-            StreamOrigin::Orchestrator => "orchestrator",
-            StreamOrigin::Bootstrap => "bootstrap",
-            StreamOrigin::RemoteNode => "remote-node",
-        }.to_owned());
+        let origin = descriptor.map(|descriptor| {
+            match descriptor.origin {
+                StreamOrigin::Orchestrator => "orchestrator",
+                StreamOrigin::Bootstrap => "bootstrap",
+                StreamOrigin::RemoteNode => "remote-node",
+            }
+            .to_owned()
+        });
         dashboard.publish(FrameEvent {
             stream: StreamEvent {
                 node: frame.channel.stream.node.to_string(),
@@ -348,17 +367,29 @@ mod tests {
             let dashboard = DashboardHandle::new(Default::default());
             let frames = dashboard.frames.subscribe();
             let fanout = DeliveryFanout::new(128);
-            let sub = fanout.subscribe_all("remote", TelemetrySnapshot {
-                streams: vec![], channels: vec![],
-            });
+            let sub = fanout.subscribe_all(
+                "remote",
+                TelemetrySnapshot {
+                    streams: vec![],
+                    channels: vec![],
+                },
+            );
             let (commands, requests) = mpsc::unbounded_channel();
             let (headers, rx) = mpsc::unbounded_channel();
-            let task = Box::pin(publish_subscriptions(dashboard, sub, requests, rx, |_, _, _| {
-                unreachable!("no network subscriptions in this test")
-            }));
+            let task = Box::pin(publish_subscriptions(
+                dashboard,
+                sub,
+                requests,
+                rx,
+                |_, _, _| unreachable!("no network subscriptions in this test"),
+            ));
             let mut this = Self {
-                task, ready: Arc::default(), fanout, remote: Some(RemoteTelemetry { commands }),
-                headers, frames,
+                task,
+                ready: Arc::default(),
+                fanout,
+                remote: Some(RemoteTelemetry { commands }),
+                headers,
+                frames,
             };
             assert!(this.poll().is_pending());
             assert!(!this.ready.0.load(Ordering::Relaxed));
@@ -371,13 +402,22 @@ mod tests {
         }
 
         fn deliver(&mut self) {
-            assert!(self.ready.0.swap(false, Ordering::Relaxed), "input did not wake observer");
+            assert!(
+                self.ready.0.swap(false, Ordering::Relaxed),
+                "input did not wake observer"
+            );
             assert!(self.poll().is_pending());
-            assert!(!self.ready.0.load(Ordering::Relaxed), "observer did not park");
+            assert!(
+                !self.ready.0.load(Ordering::Relaxed),
+                "observer did not park"
+            );
         }
 
         fn empty(&mut self) {
-            assert!(matches!(self.frames.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+            assert!(matches!(
+                self.frames.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
         }
     }
 
@@ -408,7 +448,9 @@ mod tests {
         assert_eq!(first.subscriber_snapshots()[0].dropped, 1);
         observer.deliver();
         assert_eq!(observer.frames.try_recv().unwrap().payload, b"queued");
-        first.producer().submit_text(late, "after dropped declaration");
+        first
+            .producer()
+            .submit_text(late, "after dropped declaration");
         first.tick();
         observer.deliver();
         assert_eq!(observer.frames.try_recv().unwrap().channel, "late");
@@ -428,25 +470,44 @@ mod tests {
         let mut observer = Observer::new();
         let stream = StreamId::new("remote", Lifetime(3));
         let descriptor = StreamDescriptor {
-            stream: stream.clone(), label: Some("worker".to_owned()), origin: StreamOrigin::RemoteNode,
+            stream: stream.clone(),
+            label: Some("worker".to_owned()),
+            origin: StreamOrigin::RemoteNode,
         };
         let channel = |id| ChannelDescriptor {
-            stream: stream.clone(), id: ChannelId(id), name: format!("channel{id}"),
-            label: None, content: ChannelContent::TextStream,
+            stream: stream.clone(),
+            id: ChannelId(id),
+            name: format!("channel{id}"),
+            label: None,
+            content: ChannelContent::TextStream,
         };
-        let frame = |position, id| TelemetryEvent::Frame(FrameDelivery {
-            channel: ChannelRef { stream: stream.clone(), channel: ChannelId(id) },
-            position: Position(position), payload: vec![],
-        });
+        let frame = |position, id| {
+            TelemetryEvent::Frame(FrameDelivery {
+                channel: ChannelRef {
+                    stream: stream.clone(),
+                    channel: ChannelId(id),
+                },
+                position: Position(position),
+                payload: vec![],
+            })
+        };
         observer.fanout.publish_batch([frame(1, 1), frame(2, 2)]);
         observer.deliver();
         observer.empty();
-        observer.headers.send(TelemetryQuicHeader::new(
-            [0; 16], vec![], descriptor.clone(), vec![channel(2)],
-        )).unwrap();
+        observer
+            .headers
+            .send(TelemetryQuicHeader::new(
+                [0; 16],
+                vec![],
+                descriptor.clone(),
+                vec![channel(2)],
+            ))
+            .unwrap();
         observer.deliver();
         observer.empty(); // position 2 cannot overtake 1
-        observer.fanout.publish(TelemetryEvent::ChannelDeclared(channel(1)));
+        observer
+            .fanout
+            .publish(TelemetryEvent::ChannelDeclared(channel(1)));
         observer.deliver();
         for position in [1, 2] {
             let frame = observer.frames.try_recv().unwrap();
@@ -455,14 +516,22 @@ mod tests {
             assert_eq!(frame.stream.origin.as_deref(), Some("remote-node"));
         }
 
-        observer.fanout.publish(TelemetryEvent::StreamEnded(stream.clone()));
+        observer
+            .fanout
+            .publish(TelemetryEvent::StreamEnded(stream.clone()));
         observer.deliver();
         observer.fanout.publish_batch([frame(2, 2), frame(3, 2)]);
         observer.deliver();
         observer.empty();
-        observer.headers.send(TelemetryQuicHeader::new(
-            [0; 16], vec![], descriptor, vec![channel(2)],
-        )).unwrap();
+        observer
+            .headers
+            .send(TelemetryQuicHeader::new(
+                [0; 16],
+                vec![],
+                descriptor,
+                vec![channel(2)],
+            ))
+            .unwrap();
         observer.deliver(); // header alone releases 3; replay of 2 is suppressed
         assert_eq!(observer.frames.try_recv().unwrap().position, 3);
         observer.empty();

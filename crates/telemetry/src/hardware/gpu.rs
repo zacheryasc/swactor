@@ -474,10 +474,15 @@ mod tests {
 
             for (seq, at) in [(6, deadline), (7, deadline + GPU_SAMPLE_INTERVAL)] {
                 let mut probes = 0;
-                let active = sampler.sample_with(seq, at, || seq * 100, |args| {
-                    probes += 1;
-                    active_query(args)
-                });
+                let active = sampler.sample_with(
+                    seq,
+                    at,
+                    || seq * 100,
+                    |args| {
+                        probes += 1;
+                        active_query(args)
+                    },
+                );
                 assert_eq!(probes, 2);
                 assert_eq!(active.sample_unix_ms, seq * 100);
                 assert_eq!(active.gpus[0].uuid, "GPU-abc");
@@ -520,13 +525,18 @@ mod tests {
     fn failed_process_query_does_not_confirm_empty_inventory() {
         let mut sampler = GpuSampler::default();
         let start = Instant::now();
-        let failed = sampler.sample_with(1, start, || 10, |args| {
-            if args == GPU_QUERY_ARGS {
-                Ok(output(true, "", ""))
-            } else {
-                Ok(output(false, "", "permission denied"))
-            }
-        });
+        let failed = sampler.sample_with(
+            1,
+            start,
+            || 10,
+            |args| {
+                if args == GPU_QUERY_ARGS {
+                    Ok(output(true, "", ""))
+                } else {
+                    Ok(output(false, "", "permission denied"))
+                }
+            },
+        );
         assert!(failed.error.unwrap().contains("permission denied"));
         let active = sampler.sample_with(2, start + GPU_SAMPLE_INTERVAL, || 20, active_query);
         assert_eq!(active.gpus[0].uuid, "GPU-abc");
