@@ -3,7 +3,7 @@ use std::fmt::Display;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use telemetry::hardware::cpu::{
     CpuCoreSample, CpuHostSample, CpuProcessSample, HOST_CPU_CHANNEL, HostCpuSample,
 };
@@ -192,16 +192,7 @@ impl NodeHardwareState {
         });
 
         HardwareSummary {
-            sample_unix_ms: [
-                self.cpu.as_ref().map(|sample| sample.sample_unix_ms),
-                self.gpu.as_ref().map(|sample| sample.sample_unix_ms),
-                self.memory.as_ref().map(|sample| sample.sample_unix_ms),
-                self.net.as_ref().map(|sample| sample.sample_unix_ms),
-                self.storage.as_ref().map(|sample| sample.sample_unix_ms),
-            ]
-            .into_iter()
-            .flatten()
-            .max(),
+            sample_unix_ms: self.last_sample_unix_ms(),
             cpu_total_percent,
             cpu_cores_percent,
             gpu_max_percent,
@@ -256,31 +247,52 @@ impl NodeHardwareState {
         });
     }
 
+    pub(crate) fn last_sample_unix_ms(&self) -> Option<u64> {
+        [
+            self.cpu.as_ref().map(|s| s.sample_unix_ms),
+            self.gpu.as_ref().map(|s| s.sample_unix_ms),
+            self.memory.as_ref().map(|s| s.sample_unix_ms),
+            self.net.as_ref().map(|s| s.sample_unix_ms),
+            self.storage.as_ref().map(|s| s.sample_unix_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
+    /// Card gauges only. Never walk per-core history, process or device lists.
+    pub(crate) fn overview(&self) -> Value {
+        let latest = self.history.back();
+        let net = self.net.as_ref();
+        let sum = |field: fn(&NetInterfaceSnapshot) -> Option<f64>| {
+            net.and_then(|net| net.interfaces.iter().filter_map(field).reduce(|a, b| a + b))
+        };
+        json!({
+            "cpu_percent": latest.and_then(|s| s.cpu_total_percent),
+            "gpu_percent": latest.and_then(|s| s.gpu_max_percent),
+            "storage_percent": latest.and_then(|s| s.storage_used_percent),
+            "used_bytes": self.memory.as_ref().and_then(|s| s.used_bytes),
+            "total_bytes": self.memory.as_ref().and_then(|s| s.total_bytes),
+            "rx_bps": sum(|nic| nic.rx_bps), "tx_bps": sum(|nic| nic.tx_bps),
+            "error_count": self.decode_errors.len() + self.probe_errors().count(),
+        })
+    }
+
+    fn probe_errors(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            (HOST_CPU_CHANNEL, self.cpu.as_ref().and_then(|s| s.error.as_deref())),
+            (HOST_GPU_CHANNEL, self.gpu.as_ref().and_then(|s| s.error.as_deref())),
+            (HOST_MEMORY_CHANNEL, self.memory.as_ref().and_then(|s| s.error.as_deref())),
+            (HOST_NET_CHANNEL, self.net.as_ref().and_then(|s| s.error.as_deref())),
+            (HOST_STORAGE_CHANNEL, self.storage.as_ref().and_then(|s| s.error.as_deref())),
+        ]
+        .into_iter()
+        .filter_map(|(key, error)| Some((key, error?)))
+    }
+
     pub(crate) fn errors(&self) -> Vec<String> {
         let mut errors = self.decode_errors.values().cloned().collect::<Vec<_>>();
-        if let Some(error) = self.cpu.as_ref().and_then(|sample| sample.error.as_ref()) {
-            errors.push(format!("{HOST_CPU_CHANNEL}: {error}"));
-        }
-        if let Some(error) = self.gpu.as_ref().and_then(|sample| sample.error.as_ref()) {
-            errors.push(format!("{HOST_GPU_CHANNEL}: {error}"));
-        }
-        if let Some(error) = self
-            .memory
-            .as_ref()
-            .and_then(|sample| sample.error.as_ref())
-        {
-            errors.push(format!("{HOST_MEMORY_CHANNEL}: {error}"));
-        }
-        if let Some(error) = self.net.as_ref().and_then(|sample| sample.error.as_ref()) {
-            errors.push(format!("{HOST_NET_CHANNEL}: {error}"));
-        }
-        if let Some(error) = self
-            .storage
-            .as_ref()
-            .and_then(|sample| sample.error.as_ref())
-        {
-            errors.push(format!("{HOST_STORAGE_CHANNEL}: {error}"));
-        }
+        errors.extend(self.probe_errors().map(|(channel, error)| format!("{channel}: {error}")));
         errors
     }
 }

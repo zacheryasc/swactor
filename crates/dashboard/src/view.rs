@@ -20,6 +20,10 @@ pub trait DashboardView: Send + Sync {
     fn channels(&self) -> &'static [&'static str];
     fn ingest(&self, stream: &StreamId, frame: &Frame, event: &FrameEvent);
     fn snapshot_json(&self) -> Value;
+    /// Optional query-specific projections. Existing views ignore the query.
+    fn snapshot_json_with_query(&self, _query: &str) -> Value {
+        self.snapshot_json()
+    }
     /// Bounded per-entity detail lookup for focused UI panes. `query` is the
     /// raw URL query string (e.g. `stream=...&actor=...`). Views that offer
     /// no detail endpoint leave this default.
@@ -99,12 +103,12 @@ impl ViewRegistry {
             .and_then(|view| view.detail_json(query))
     }
 
-    pub fn snapshot(&self, path: &str) -> Option<Value> {
+    pub fn snapshot(&self, path: &str, query: &str) -> Option<Value> {
         self.views
             .read()
             .iter()
             .find(|view| view.path() == path || view.id() == path)
-            .map(|view| view.snapshot_json())
+            .map(|view| view.snapshot_json_with_query(query))
     }
 
     pub fn html(&self, path: &str) -> Option<&'static str> {

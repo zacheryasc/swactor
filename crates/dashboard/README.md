@@ -43,9 +43,12 @@ activity is sampled counter movement, not exact execution time or oldest-task
 age. Cancellation includes unfinished task drops and panic unwind.
 Chunked publications use `record_assembly::RecordAssembly`: one in-flight snapshot,
 at most 1 MiB / 129 chunks, three-second expiry, and visible incomplete coverage.
-The fleet emits `dashboard-fleet-render` with `{snapshot, stream}` after each
-render so application scripts registered with `page_script_urls` can decorate
-cards without owning a second fleet implementation.
+The fleet emits `dashboard-fleet-render` with `{snapshot, stream, node}` after
+each render. `snapshot` contains the projected `provisioning`, `live` and
+`stale` pools and their `totals`; cards retain identities, keys, labels, lifecycle and
+actor rollups for decorators. `stream` is the selected key or `null`; `node`
+is its detail when loaded. Scripts registered with `page_script_urls` can
+decorate the existing cards and focused view without polling the full fleet.
 
 ## Routes
 
@@ -56,9 +59,11 @@ cards without owning a second fleet implementation.
 - `GET /view/telemetry/live` — generic live explorer over retained and incoming telemetry frames
 - `GET /api/view/telemetry/live` — bounded bootstrap snapshot: up to 500 recent frames and 256 KiB of raw payload, distributed across channels; retention remains 500 frames per stream/channel for live inspection
 - `GET /view/fleet` — fused control-plane page (machine + actors per node)
-- `GET /api/view/fleet` — live/stale pools with per-node machine and roster snapshot
-- `GET /api/view/fleet/detail?stream=<node#life>&actor=<addr>` — bounded per-actor dossier detail (diet, history, sampled receipts)
-- `GET /api/view/fleet/detail?stream=<node#life>&task=<kind>` — read-only runtime task-group detail
+- `GET /api/view/fleet` — unchanged full snapshot of all pools, with per-node machine history, rosters and output
+- `GET /api/view/fleet?projection=overview` — compact cards: identity, liveness, actor rollup, process state, output phase, hardware gauges and runtime-pressure summary; no machine history, roster, output lines or task rows
+- `GET /api/view/fleet/detail?stream=<node%23life>` — just the selected node's full card (including pending and stale nodes); unknown keys return 404. For a mock worker, `&hardware=orchestrator` substitutes only the machine data and marks `hardware_mirrored: true` when available.
+- `GET /api/view/fleet/detail?stream=<node%23life>&actor=<addr>` — bounded per-actor dossier detail (diet, history, sampled receipts)
+- `GET /api/view/fleet/detail?stream=<node%23life>&task=<kind>` — read-only runtime task-group detail
 
 Every page carries the unified top navbar, built from the view and plugin-page registries at serve time. Pages include a `<!--swactor:nav-->` placeholder and the server substitutes the links, so registered telemetry views and application plugin pages appear automatically.
 
@@ -117,8 +122,10 @@ page (for example through the browser driver's evaluate operation). Use a normal
 desktop viewport with a height around 800 px. The async regression reads actual
 UI state while real HTTP samples advance and fails if label-first titles, node
 identity, dossier/ancestor identity, scroll, selection, focus, disclosures,
-filtering or close/reopen behavior regress. It neither mocks HTTP nor calls the
-page's render functions.
+filtering, history navigation or close/reopen behavior regress. Resource Timing
+entries check the actual HTTP requests: overview polling never fetches a full
+fleet, and only the selected stream gets detail. Run on a fresh fleet page
+without a selected node. It neither mocks HTTP nor calls the render functions.
 
 Exclusions: `demo-control` routes are delivered but deliberately not enabled;
 `RemoteTelemetry`/iroh adapters and hardware folds need their own real-resource

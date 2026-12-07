@@ -223,6 +223,13 @@ impl RuntimePressure {
         self.retained_bytes = serde_json::to_vec(value).map_or(0, |bytes| bytes.len() * 16);
     }
 
+    pub(crate) fn overview(&self, now: Instant) -> Value {
+        let (mut result, _) = self.header(now);
+        let active = self.groups.iter().filter_map(|g| g.row["active"].as_u64());
+        result["active_tasks"] = json!(active.fold(0u64, u64::saturating_add));
+        result
+    }
+
     pub(crate) fn snapshot(&self, now: Instant) -> Value {
         let (mut result, stale) = self.header(now);
         result["groups"] = KINDS
