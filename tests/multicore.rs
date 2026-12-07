@@ -453,6 +453,83 @@ fn targeted_admin_to_budget_delayed_runtime_spawn_is_retained() {
 }
 
 #[test]
+fn deferred_ingress_does_not_block_ready_actors_or_admin() {
+    let mut config = config_with(1);
+    config.worker_ingress_budget = 2;
+    let (rt, mut host) = plain_host(config);
+    let ready_count = Arc::new(AtomicUsize::new(0));
+    let ready = rt.spawn(CountingProbe(ready_count.clone())).unwrap();
+    host.try_tick();
+
+    // Each pass installs at most four actors (two spawn drains). Both
+    // destinations stay uninstalled while unrelated work traverses each queue.
+    for _ in 0..20 {
+        rt.spawn(NullActor).unwrap();
+    }
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let delayed = rt
+        .spawn(Recorder {
+            out: recorded.clone(),
+        })
+        .unwrap();
+    let admin_target = rt.spawn(NullActor).unwrap();
+    for seq in 0..4 {
+        rt.send_to(delayed, Seq(seq)).unwrap();
+    }
+    rt.send_to(ready, Probe).unwrap();
+    let admin = rt.admin();
+    let suspend = admin.suspend_actor(admin_target).unwrap();
+    let suspended = admin.inspect_actor(admin_target).unwrap();
+    let resume = admin.resume_actor(admin_target).unwrap();
+    let resumed = admin.inspect_actor(admin_target).unwrap();
+    let list = admin.list_actors().unwrap();
+
+    tick_n(&mut host, 4);
+    assert_eq!(ready_count.load(Ordering::SeqCst), 1);
+    let listed = list
+        .try_recv()
+        .expect("list answered before installation")
+        .unwrap();
+    assert!(!listed.actors.iter().any(|a| a.address == admin_target));
+    assert!(suspend.try_recv().is_none());
+    assert!(recorded.lock().is_empty());
+
+    host.try_tick(); // finish installing the twenty actors ahead of the targets
+    for seq in 4..8 {
+        rt.send_to(delayed, Seq(seq)).unwrap();
+    }
+    for _ in 0..10 {
+        let before = recorded.lock().len();
+        host.try_tick();
+        assert!(
+            recorded.lock().len() - before <= 2,
+            "replay shares the ingress budget"
+        );
+    }
+    assert_eq!(*recorded.lock(), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert!(suspend.try_recv().unwrap().unwrap().applied);
+    assert!(
+        suspended
+            .try_recv()
+            .unwrap()
+            .unwrap()
+            .summary
+            .status
+            .suspended
+    );
+    assert!(resume.try_recv().unwrap().unwrap().applied);
+    assert!(
+        !resumed
+            .try_recv()
+            .unwrap()
+            .unwrap()
+            .summary
+            .status
+            .suspended
+    );
+}
+
+#[test]
 fn local_messages_to_budget_delayed_handler_spawn_are_retained() {
     let mut config = config_with(1);
     config.worker_ingress_budget = 1;
