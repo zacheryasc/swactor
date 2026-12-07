@@ -32,6 +32,10 @@ tokio.workspace = true
 name = "descriptor_performance"
 harness = false
 
+[[bench]]
+name = "local_stream_isolation"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
