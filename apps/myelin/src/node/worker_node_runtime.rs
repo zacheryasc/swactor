@@ -825,7 +825,7 @@ fn spawn_host_gpu_sampler(
             health_context,
             sampler: "gpu",
             sample_channel: telemetry::hardware::gpu::HOST_GPU_CHANNEL,
-            error_of: |sample| sample.error.as_deref(),
+            error_of: |sample: &telemetry::hardware::gpu::HostGpuSample| sample.error.as_deref(),
         },
     )
 }
