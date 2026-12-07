@@ -1051,7 +1051,8 @@ impl ActorPool {
         let mut active = 0;
         for (&addr, slot) in self.actors.iter_mut() {
             visited += 1;
-            if !slot.mailbox.is_empty() {
+            let snap_depth = slot.mailbox.len();
+            if snap_depth != 0 {
                 active += 1;
             }
             if should_skip_actor(slot.poisoned, slot.stopping, slot.suspended) {
@@ -1059,6 +1060,10 @@ impl ActorPool {
                 if slot.poisoned || slot.stopping {
                     slot.mailbox.clear();
                 }
+                continue;
+            }
+            // New actors still need on_start even when no message is waiting.
+            if slot.started && snap_depth == 0 {
                 continue;
             }
 
@@ -1072,7 +1077,6 @@ impl ActorPool {
 
             // Snapshot self-stats before creating Ctx
             let snap_processed = slot.messages_processed;
-            let snap_depth = slot.mailbox.len();
             let mut snap_type_counts: Vec<(&'static str, u64)> =
                 slot.msg_type_counts.iter().map(|(&k, &v)| (k, v)).collect();
             snap_type_counts.sort_by_key(|&(_, count)| Reverse(count));
