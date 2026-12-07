@@ -62,6 +62,8 @@ mod trace_cli;
 mod fuzz_ir;
 
 #[cfg(not(test))]
+use std::io::IsTerminal;
+#[cfg(not(test))]
 use std::path::PathBuf;
 #[cfg(not(test))]
 use std::sync::Arc;
@@ -459,6 +461,9 @@ fn run_client(
         input_bytes,
         requested,
     } = options;
+    // Exec's redirected stderr belongs to the remote program. Workload runs
+    // discard the payload and keep their usual measurement diagnostics.
+    let passthrough_exec = exec.is_some() && !discard_stdout;
     let blocking = engine.handle().blocking_work_sender();
     let source = measurement::Source::new(runtime, &engine);
     let measured = if let Some(path) = &trace.path {
@@ -542,20 +547,22 @@ fn run_client(
             if let Some((operator, client)) = capture {
                 let client = client.finish(origin)?;
                 let operator = operator.finish(origin).await?;
-                let limitations: Vec<_> = [("client", &client), ("operator", &operator)]
-                    .into_iter()
-                    .flat_map(|(role, sidecar)| {
-                        sidecar["capabilities"]["limitations"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(serde_json::Value::as_str)
-                            .filter(|text| text.contains("unavailable"))
-                            .map(move |text| format!("{role}: {text}"))
-                    })
-                    .collect();
-                if !limitations.is_empty() {
-                    eprintln!("Trace limitations: {}", limitations.join("; "));
+                if !passthrough_exec || std::io::stderr().is_terminal() {
+                    let limitations: Vec<_> = [("client", &client), ("operator", &operator)]
+                        .into_iter()
+                        .flat_map(|(role, sidecar)| {
+                            sidecar["capabilities"]["limitations"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(serde_json::Value::as_str)
+                                .filter(|text| text.contains("unavailable"))
+                                .map(move |text| format!("{role}: {text}"))
+                        })
+                        .collect();
+                    if !limitations.is_empty() {
+                        eprintln!("Trace limitations: {}", limitations.join("; "));
+                    }
                 }
                 let (_, _, client_path, operator_path) =
                     measured.as_ref().expect("measured session paths");

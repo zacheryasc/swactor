@@ -28,6 +28,9 @@ options:
                              extension (default root: target/trace/)
   --metrics off|basic|detailed  instrumentation level (default: detailed)
 
+trace exec preserves redirected stdout and stderr and returns the remote exit code.
+On success the report path is shown only if stderr is a terminal; use --out in scripts.
+
 sweep options:
   --mib LIST                 comma-separated MiB sizes (default 16,64,256)
   --repeat N                 repeats per size, interleaved (default 3)
@@ -522,7 +525,7 @@ fn run_inner(
         }
         [command, target, rest @ ..] if command == "connect" => {
             let out = parse_out(rest)?;
-            traced(target.clone(), None, "connect", out, &mut runner)
+            traced(target.clone(), None, out, &mut runner)
         }
         [command, target, rest @ ..] if command == "exec" => {
             let Some(separator) = rest.iter().position(|argument| argument == "--") else {
@@ -535,7 +538,6 @@ fn run_inner(
             traced(
                 target.clone(),
                 Some((program.clone(), rest[separator + 2..].to_vec())),
-                "exec",
                 out,
                 &mut runner,
             )
@@ -584,10 +586,11 @@ fn output_paths(out: Option<PathBuf>) -> Result<(PathBuf, PathBuf)> {
 fn traced(
     target: String,
     exec: Option<(String, Vec<String>)>,
-    mode: &str,
     out: Option<PathBuf>,
     runner: &mut impl FnMut(RunSpec) -> Result<i32>,
 ) -> Result<i32> {
+    let is_exec = exec.is_some();
+    let mode = if is_exec { "exec" } else { "connect" };
     if std::io::stderr().is_terminal() {
         eprintln!("  trace · starting {target} {mode}");
     }
@@ -596,7 +599,7 @@ fn traced(
     let staged = artifacts.path(&trace)?;
     let info = session_info(&target, mode).to_string();
     let code = runner(RunSpec {
-        target: target.clone(),
+        target,
         exec,
         trace_path: Some(staged.clone()),
         discard_stdout: false,
@@ -611,9 +614,15 @@ fn traced(
     summarize(&staged)?;
     let text = generate_report(&[staged], &artifacts.path(&report)?)?;
     artifacts.publish()?;
-    print!("{text}");
-    println!("report: {}", report.display());
-    Ok(0)
+    if is_exec {
+        if std::io::stderr().is_terminal() {
+            eprintln!("report: {}", report.display());
+        }
+    } else {
+        print!("{text}");
+        println!("report: {}", report.display());
+    }
+    Ok(code)
 }
 
 #[cfg(not(test))]

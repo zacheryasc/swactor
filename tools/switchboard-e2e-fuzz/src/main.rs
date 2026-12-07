@@ -83,11 +83,12 @@ fn arguments() -> Result<Arguments, String> {
 }
 
 fn usage() -> String {
-    "usage: switchboard-e2e-fuzz <plan|run|replay|shrink|cleanup> ...\n\
+    "usage: switchboard-e2e-fuzz <plan|run|replay|shrink|idle-profile|cleanup> ...\n\
      plan --profile regression|generated|soak --lane linux|wine|windows --seed N --steps N [--seconds N] --out PLAN\n\
      run --plan PLAN --binary PATH [--windows-binary PATH] [--image ID] [--shell PATH] [--seconds N] --artifacts NEW_DIR\n\
      replay --plan PLAN [--case ID] [--builds BUILDS] [--allow-cross-build] --binary PATH ... --artifacts NEW_DIR\n\
      shrink --plan PLAN --artifacts FAILED_DIR --binary PATH ... [--allow-cross-build] [--attempts N] [--diagnostic-seconds N] --out NEW_DIR\n\
+     idle-profile --binary PATH --seconds N   Measure enrolled and quiet-shell Linux daemons\n\
      cleanup --ownership PRIVATE_ROOT".into()
 }
 
@@ -97,6 +98,16 @@ fn dispatch(arguments: &Arguments) -> Result<(), String> {
         "run" => run(arguments),
         "replay" => replay(arguments),
         "shrink" => diagnose(arguments),
+        #[cfg(target_os = "linux")]
+        "idle-profile" => {
+            let report = switchboard_e2e_fuzz::idle_profile(
+                arguments.value("binary")?,
+                arguments.number("seconds")?,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{report}");
+            Ok(())
+        }
         "cleanup" => {
             let cleanup = supervisor::cleanup(Path::new(arguments.value("ownership")?))
                 .map_err(|error| error.to_string())?;

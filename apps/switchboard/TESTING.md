@@ -41,6 +41,9 @@ normal and daemon-death cleanup paths against host process identities,
 checks cancellation under backpressure with a live sibling on the same QUIC
 connection, and verifies that an unavailable launcher runs no command. It
 also checks the production file copy path with isolated QUIC peers.
+The `traced_exec_redirected_streams` case uses the same private fixture and
+requires Python for report generation. It checks binary stdout and stderr, the
+remote exit status, and publication of the HTML report only on success.
 
 `cargo xtask check-switchboard-session` checks both Lean models and their fixed
 histories. The Rust copy reducer runs the same histories. The component fuzz
@@ -253,6 +256,23 @@ including disposable identities and binary copies. Keep useful passing/failing
 runs; remove only explicitly selected old diagnostic directories. Check names
 and mounts before removing obsolete stopped fixtures. **Never use a global Docker
 prune to clean up these fixtures.**
+
+## Linux idle profile
+
+`target/debug/switchboard-e2e-fuzz idle-profile --binary target/switchboard-dist/switchboard --seconds 30`
+outputs one JSON record for a private loopback operator/member pair. Each window
+is measured externally with no dashboard polling or built-in perf recorder: first
+enrolled with no shell, then one connected shell waiting for input. Both nodes
+must deliver fresh hardware telemetry before and after, and the shell must respond
+with the expected bytes after idle. Compare alternating runs of two release binaries
+on the same host; use the recorded SHA-256 to identify each build.
+
+CPU time is separated into daemon and waited-for children; Linux scheduler
+timeslices count only surviving threads and are **not** hardware wakeups. RSS is
+sampled at each boundary. Shell marker and exit times include the fixture's 5 ms
+observation cadence; they are responsiveness checks, not submillisecond timings.
+This host-local benchmark does not measure network energy, battery life, WAN
+startup, or the CPU of the relay. It is not a timing gate in CI.
 
 ## Live observability
 
