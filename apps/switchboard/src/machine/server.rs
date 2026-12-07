@@ -5,13 +5,12 @@ use std::time::Duration;
 use iroh::PublicKey;
 use iroh::endpoint::{Connection, SendStream};
 use iroh_driver::IrohDriver;
-use swactor_engine::TaskSpawner;
+use swactor_engine::{EngineHandle, TaskSpawner};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::wire::{self, Code, Failure, Operation, Outcome, Request, Response};
 use super::{
-    BUSY, CLOSE_TIMEOUT, DENIED, Deadlines, HEADER_TIMEOUT, MAX_BUDGET, UNSUPPORTED, expect_fin,
-    failure,
+    BUSY, CLOSE_TIMEOUT, DENIED, HEADER_TIMEOUT, MAX_BUDGET, UNSUPPORTED, expect_fin, failure,
 };
 
 #[cfg(target_os = "linux")]
@@ -20,7 +19,7 @@ mod linux;
 /// A dedicated protocol on the member's existing authenticated Iroh endpoint.
 /// Each connection carries one request; no connection or request is replayed.
 pub struct Server {
-    deadlines: Deadlines,
+    clock: EngineHandle,
     tasks: TaskSpawner,
     driver: Arc<IrohDriver>,
     operator: PublicKey,
@@ -37,13 +36,13 @@ impl Server {
     pub fn new(
         driver: Arc<IrohDriver>,
         operator: PublicKey,
-        deadlines: Deadlines,
+        clock: EngineHandle,
         tasks: TaskSpawner,
     ) -> Self {
         Self {
             driver,
             operator,
-            deadlines,
+            clock,
             tasks,
             headers: Arc::new(Semaphore::new(16)),
             status: Semaphore::new(8),
@@ -89,10 +88,10 @@ impl Server {
 
     async fn receive(&self, connection: Connection, header_permit: OwnedSemaphorePermit) {
         let header = self
-            .deadlines
-            .within(HEADER_TIMEOUT, async {
+            .clock
+            .timeout(HEADER_TIMEOUT, async {
                 let (send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
-                let received = self.deadlines.clock().now().to_instant();
+                let received = self.clock.now().to_instant();
                 let request = wire::read_request(&mut recv).await?;
                 expect_fin(&mut recv).await?;
                 Ok::<_, io::Error>((send, request, received))
@@ -115,8 +114,7 @@ impl Server {
             return;
         }
         let elapsed = self
-            .deadlines
-            .clock()
+            .clock
             .now()
             .to_instant()
             .saturating_duration_since(received);
@@ -144,10 +142,7 @@ impl Server {
         };
         if result.is_ok() && send.finish().is_ok() {
             // Let the client observe FIN before closing the dedicated session.
-            let _ = self
-                .deadlines
-                .within(CLOSE_TIMEOUT, connection.closed())
-                .await;
+            let _ = self.clock.timeout(CLOSE_TIMEOUT, connection.closed()).await;
         } else {
             let _ = send.reset(0u32.into());
         }

@@ -7,6 +7,6 @@ publish = false
 [dependencies]
 swactor = { path = "../../../../.." }
 swactor-engine = { path = "../../../../../crates/engine" }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "time", "sync"] }
 
 [workspace]

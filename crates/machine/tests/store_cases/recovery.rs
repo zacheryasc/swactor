@@ -79,13 +79,7 @@ fn m12_fence_before_admission_then_reconcile_all_held_phases_without_replay() {
         LifecycleAction::Stale
     );
 
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
     let mut actor = start_unfenced(
-        engine,
-        clock,
-        &tasks,
         reopened,
         fixture,
         Limits {
@@ -248,12 +242,8 @@ fn d06_fence_receipt_is_not_a_member_cleanup_diagnostic() {
         let store = ledger.metadata().unwrap().store_id;
         drop(ledger);
 
-        let clock = SteppingBackend::new();
-        let engine =
-            Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-        let tasks = engine.task_spawner();
         let ledger = Ledger::open(directory.path(), store).unwrap();
-        let actor = start(engine, clock, &tasks, ledger, fixture, Limits::default());
+        let actor = start(ledger, fixture, Limits::default());
         actor.shutdown();
 
         let reopened = Ledger::open(directory.path(), store).unwrap();
@@ -313,11 +303,7 @@ fn d06_missing_wrong_or_unbound_fence_never_grants_capacity() {
             .put_offer(0, &fixture.offer(&fixture.cores, PAGE, IMAGE))
             .unwrap();
         let before = ledger.metadata().unwrap();
-        let clock = SteppingBackend::new();
-        let engine =
-            Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-        let tasks = engine.task_spawner();
-        let mut actor = start_unfenced(engine, clock, &tasks, ledger, fixture, Limits::default());
+        let mut actor = start_unfenced(ledger, fixture, Limits::default());
         actor.step();
         let fence = actor.work.fence.try_recv().unwrap();
         match fault {
@@ -370,10 +356,7 @@ fn m14_permanently_unsettled_cleanup_does_not_timeout_or_block_unrelated_setup()
     let store = ledger.metadata().unwrap().store_id;
     drop(ledger);
     let ledger = Ledger::open(directory.path(), store).unwrap();
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
-    let mut actor = start(engine, clock, &tasks, ledger, fixture, Limits::default());
+    let mut actor = start(ledger, fixture, Limits::default());
     let held_cleanup = actor.work.cleanup.try_recv().unwrap();
     assert_eq!(held_cleanup.intent().instance_id, instance.id);
     let unrelated = actor.admit("healthy while old cleanup is parked");

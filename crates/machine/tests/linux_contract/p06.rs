@@ -279,7 +279,7 @@ fn p06_member() {
     let clock = engine.handle();
     let timers = FixtureTimers::new(&runtime);
     let tasks = engine.task_spawner();
-    let launcher = Launcher::new(&runtime, &clock, TIMING).unwrap();
+    let launcher = Launcher::new(&clock, TIMING).unwrap();
     let native_budget = || Budget::from_remaining(&clock, NATIVE).unwrap();
     let key = Key {
         store: meta.store_id,
@@ -308,7 +308,7 @@ fn p06_member() {
     let limits = Limits::default();
     assert_eq!(limits.exec, ACTIVE);
     let (service, mut native, owner) =
-        Service::start(&clock, &tasks, ledger, Some(policy), limits).unwrap();
+        Service::start(&runtime, &clock, ledger, Some(policy), limits).unwrap();
     let recovery = service.recovery();
     let (fence, mut native) = run(&tasks, async move {
         (native.fence.recv().await.unwrap(), native)

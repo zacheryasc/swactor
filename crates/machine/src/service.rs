@@ -7,9 +7,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use swactor_engine::{EngineHandle, TaskSpawner};
+use swactor::runtime::Runtime;
+use swactor_engine::EngineHandle;
 use thiserror::Error;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::model::{CreateRequest, CreateToken, HostCapacity, Offer, Phase, RootfsId};
 use crate::protocol::{MAX_DATA_PAYLOAD, init::validate_argv};
@@ -17,9 +18,12 @@ use crate::store::{
     Instance, InstanceId, InstanceStatus, Ledger, Metadata, ReadyHost, RootfsGeneration, StoreError,
 };
 
+mod controller;
+mod ledger_io;
 mod owner;
 mod refresh;
 mod work;
+use controller::{Event, Route, reserve};
 pub use refresh::{HostReadiness, HostStatus, RefreshProbe};
 pub use work::{
     CleanupReport, CleanupWork, ExecWork, FenceWork, InitObserver, NativeWork, ReadyObservation,
@@ -307,37 +311,49 @@ pub enum Recovery {
 #[derive(Clone)]
 pub struct Service {
     engine: EngineHandle,
-    wake: Arc<Notify>,
-    requests: mpsc::Sender<(Budget, Request)>,
-    control: mpsc::Sender<(Budget, InstanceId, Response<Phase>)>,
-    status: mpsc::Sender<(Budget, StatusRequest)>,
+    route: Route,
+    requests: Arc<Semaphore>,
+    control: Arc<Semaphore>,
+    status: Arc<Semaphore>,
     host: watch::Receiver<HostStatus>,
     recovery: watch::Receiver<Recovery>,
     #[cfg(feature = "fixture")]
-    fixture_completed: mpsc::Sender<work::Completion>,
+    fixture_completed: Arc<Semaphore>,
 }
 
 /// Retain the service's owner at the composition root. Shutdown stops admission,
 /// requests cancellation, and drops the ledger on its blocking owner. It does not
 /// assert native absence; unfinished effects remain charged in the store.
 pub struct ServiceOwner {
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<Route>,
     finished: oneshot::Receiver<()>,
 }
 
 impl ServiceOwner {
     pub async fn shutdown(mut self) -> Result<(), ServiceError> {
-        drop(self.stop.take());
+        self.stop();
         (&mut self.finished)
             .await
             .map_err(|_| ServiceError::Unavailable)
+    }
+
+    fn stop(&mut self) {
+        if let Some(route) = self.stop.take() {
+            route.stop();
+        }
+    }
+}
+
+impl Drop for ServiceOwner {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
 impl Service {
     pub fn start(
+        runtime: &Runtime,
         engine: &EngineHandle,
-        tasks: &TaskSpawner,
         ledger: Ledger,
         policy: Option<AdmissionPolicy>,
         limits: Limits,
@@ -359,46 +375,47 @@ impl Service {
         {
             return Err(ServiceError::InvalidLimits);
         }
-        let wake = Arc::new(Notify::new());
-        let (requests, request_rx) = mpsc::channel(limits.requests);
-        let (control, control_rx) = mpsc::channel(limits.control);
-        let (status, status_rx) = mpsc::channel(limits.status);
-        let (stop, stop_rx) = oneshot::channel();
         let (done, finished) = oneshot::channel();
         let (recovery_tx, recovery) = watch::channel(Recovery::AwaitingFence);
         let (host_tx, host) = watch::channel(HostStatus::initial(policy));
-        let (work, ports) = work::ports(limits, &wake);
+        let (work, ports) = work::ports(limits);
+        #[cfg(feature = "fixture")]
+        let fixture_completed = ports.completed.clone();
+        let ledger = ledger_io::LedgerIo::new(ledger, engine.blocking_work_sender(), done);
+        let sender = runtime.create_sender();
+        let address = runtime
+            .spawn(controller::Controller::new(
+                engine.clone(),
+                sender.clone(),
+                move |route| {
+                    owner::Owner::new(
+                        ledger,
+                        refresh::Owner::new(host_tx),
+                        limits,
+                        ports,
+                        route,
+                        recovery_tx,
+                    )
+                },
+            ))
+            .map_err(|_| ServiceError::Unavailable)?;
+        let route = Route { sender, address };
         let service = Self {
             engine: engine.clone(),
-            wake: wake.clone(),
-            requests,
-            control,
-            status,
+            route: route.clone(),
+            requests: Arc::new(Semaphore::new(limits.requests)),
+            control: Arc::new(Semaphore::new(limits.control)),
+            status: Arc::new(Semaphore::new(limits.status)),
             host,
             recovery,
             #[cfg(feature = "fixture")]
-            fixture_completed: ports.completed.clone(),
+            fixture_completed,
         };
-        let refresh = refresh::Owner::new(host_tx);
-        let state = owner::Owner::new(
-            ledger,
-            refresh,
-            limits,
-            ports,
-            owner::Lanes {
-                requests: request_rx,
-                control: control_rx,
-                status: status_rx,
-            },
-            recovery_tx,
-        );
-        wake.notify_one(); // Begin fencing even if no client sends a request.
-        tasks.spawn(owner::run(engine.clone(), wake, state, stop_rx, done));
         Ok((
             service,
             work,
             ServiceOwner {
-                stop: Some(stop),
+                stop: Some(route),
                 finished,
             },
         ))
@@ -426,17 +443,15 @@ impl Service {
         report: CleanupReport,
         attempt: u64,
     ) -> Result<(), ServiceError> {
-        let permit = self
-            .fixture_completed
-            .try_reserve()
-            .map_err(channel_error)?;
+        let permit = reserve(&self.fixture_completed)?;
         let (done, _acknowledged) = oneshot::channel();
-        permit.send(work::Completion::FixtureDelivery(
-            Box::new(work::Completion::Cleanup(intent, report, attempt)),
-            done,
-        ));
-        self.wake.notify_one();
-        Ok(())
+        self.route.send(
+            Event::Completed(work::Completion::FixtureDelivery(
+                Box::new(work::Completion::Cleanup(intent, report, attempt)),
+                done,
+            )),
+            permit,
+        )
     }
 
     #[cfg(feature = "fixture")]
@@ -457,13 +472,12 @@ impl Service {
 
     #[cfg(feature = "fixture")]
     async fn fixture_deliver(&self, event: work::Completion) -> Result<(), ServiceError> {
-        let permit = self
-            .fixture_completed
-            .try_reserve()
-            .map_err(channel_error)?;
+        let permit = reserve(&self.fixture_completed)?;
         let (done, observed) = oneshot::channel();
-        permit.send(work::Completion::FixtureDelivery(Box::new(event), done));
-        self.wake.notify_one();
+        self.route.send(
+            Event::Completed(work::Completion::FixtureDelivery(Box::new(event), done)),
+            permit,
+        )?;
         observed.await.map_err(|_| ServiceError::Unavailable)
     }
 
@@ -515,12 +529,14 @@ impl Service {
     }
 
     pub fn terminate(&self, budget: Budget, id: InstanceId) -> Result<Reply<Phase>, ServiceError> {
-        self.enqueue(budget, &self.control, |response| (budget, id, response))
+        self.enqueue(budget, &self.control, |response| {
+            Event::Terminate(budget, id, response)
+        })
     }
 
     pub fn describe(&self, budget: Budget, id: InstanceId) -> Result<Reply<Status>, ServiceError> {
         self.enqueue(budget, &self.status, |response| {
-            (budget, StatusRequest::Describe(id, response))
+            Event::Status(budget, StatusRequest::Describe(id, response))
         })
     }
 
@@ -531,7 +547,7 @@ impl Service {
         query: ResourceQuery,
     ) -> Result<Reply<Resources>, ServiceError> {
         self.enqueue(budget, &self.status, |response| {
-            (budget, StatusRequest::Resources(query, response))
+            Event::Status(budget, StatusRequest::Resources(query, response))
         })
     }
 
@@ -540,22 +556,23 @@ impl Service {
         budget: Budget,
         item: impl FnOnce(Response<T>) -> Request,
     ) -> Result<Reply<T>, ServiceError> {
-        self.enqueue(budget, &self.requests, |response| (budget, item(response)))
+        self.enqueue(budget, &self.requests, |response| {
+            Event::Request(budget, item(response))
+        })
     }
 
-    fn enqueue<V, T>(
+    fn enqueue<T>(
         &self,
         budget: Budget,
-        lane: &mpsc::Sender<V>,
-        item: impl FnOnce(Response<T>) -> V,
+        lane: &Arc<Semaphore>,
+        item: impl FnOnce(Response<T>) -> Event,
     ) -> Result<Reply<T>, ServiceError> {
         if budget.remaining(&self.engine).is_zero() {
             return Err(ServiceError::Deadline);
         }
-        let permit = lane.try_reserve().map_err(channel_error)?;
+        let permit = reserve(lane)?;
         let (send, receive) = oneshot::channel();
-        permit.send(item(send));
-        self.wake.notify_one();
+        self.route.send(item(send), permit)?;
         Ok(Reply(receive))
     }
 }

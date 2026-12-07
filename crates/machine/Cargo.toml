@@ -6,8 +6,6 @@ license = "AGPL-3.0-only"
 publish = false
 
 # These binaries are composition roots with no test targets of their own.
-# Compiling them under a test harness erases the compiler-identified entrypoint,
-# so the actor lint cannot recognize Engine::task_spawner() there.
 [[bin]]
 name = "swactor-machine-init"
 path = "src/bin/swactor-machine-init.rs"

@@ -842,16 +842,10 @@ fn main() -> Result<()> {
     .map_err(|error| anyhow::anyhow!("start distribution actors: {error:?}"))?;
     let driver = Arc::new(driver);
     #[cfg(feature = "machine")]
-    let machine_deadlines = switchboard::machine::Deadlines::new(&runtime, clock.clone())?;
-    #[cfg(feature = "machine")]
     let machine_client = if is_operator {
         Some(
-            switchboard::machine::Client::new(
-                driver.endpoint(),
-                operator,
-                machine_deadlines.clone(),
-            )
-            .map_err(|error| anyhow::anyhow!(error.detail))?,
+            switchboard::machine::Client::new(driver.endpoint(), operator, clock.clone())
+                .map_err(|error| anyhow::anyhow!(error.detail))?,
         )
     } else {
         None
@@ -860,7 +854,7 @@ fn main() -> Result<()> {
     let machine_transport = switchboard::machine::Server::new(
         driver.clone(),
         operator,
-        machine_deadlines.clone(),
+        clock.clone(),
         engine.task_spawner().with_label(TaskKind::Transport),
     );
     #[cfg(all(feature = "machine", target_os = "linux"))]
@@ -904,7 +898,7 @@ fn main() -> Result<()> {
     let machine_controls = dashboard::DashboardPlugin::new(switchboard::machine_control::routes(
         browser_auth.clone(),
         machine_client,
-        machine_deadlines,
+        clock.clone(),
         relay.clone(),
     ));
     #[cfg(feature = "machine")]

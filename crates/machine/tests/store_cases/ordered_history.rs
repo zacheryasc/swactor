@@ -10,8 +10,8 @@ use swactor_machine::store::StoreError;
 
 use super::super::request;
 use super::{
-    Engine, Fixture, Harness, IMAGE, Ledger, Limits, PAGE, Phase, RuntimeConfig, RuntimeParts,
-    SteppingBackend, metadata, private_tempdir, raw, start, token,
+    Fixture, Harness, IMAGE, Ledger, Limits, PAGE, Phase, metadata, private_tempdir, raw, start,
+    token,
 };
 
 // The two SMT groups in the isolated fixture (the third, single-CPU group
@@ -579,11 +579,7 @@ fn m04_m06_ordered_service_histories() {
                 vec![fixture.cores[0].clone()]
             };
             let offer = fixture.offer(&selected, quota.ram, quota.workspace);
-            let clock = SteppingBackend::new();
-            let engine =
-                Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-            let tasks = engine.task_spawner();
-            let mut actor = start(engine, clock, &tasks, ledger, fixture, Limits::default());
+            let mut actor = start(ledger, fixture, Limits::default());
             let mut history = History::default();
             let mut work = Vec::new();
 

@@ -146,7 +146,7 @@ impl NativeEvidence {
         std::array::from_fn(|i| self.peak[i].observe(self.pids[i], self.base[i]))
     }
 
-    async fn recovered(mut self, clock: &Deadlines, layer: &str) {
+    async fn recovered(mut self, clock: &FixtureClock, layer: &str) {
         let begin = Instant::now();
         step(clock, RECOVERY, "process FD recovery", async {
             loop {
@@ -184,13 +184,13 @@ impl NativeEvidence {
 }
 
 async fn step<T>(
-    clock: &Deadlines,
+    clock: &FixtureClock,
     limit: Duration,
     label: &str,
     work: impl Future<Output = T>,
 ) -> T {
     clock
-        .within(limit, work)
+        .fuse(limit, work)
         .await
         .unwrap_or_else(|_| panic!("P06 {label} exceeded {limit:?}"))
 }
@@ -528,10 +528,7 @@ pub(super) async fn contract(
     let mut waiting = waiting_bodies(browser, headers, &work_exec, HTTP_EXEC - 1).await;
     native.sample();
     let first = http_overflow(browser, headers, &work_exec, HTTP_BURST).await;
-    let _ = browser
-        .clock
-        .within(PRESSURE_WINDOW, std::future::pending::<()>())
-        .await;
+    browser.clock.pause(PRESSURE_WINDOW).await;
     let second = http_overflow(browser, headers, &work_exec, HTTP_BURST).await;
     assert_eq!(
         observed(cgroup),
@@ -732,7 +729,7 @@ async fn iroh_close(peer: &HeldPeer, code: u64, reason: &[u8]) {
 }
 
 async fn iroh_record(
-    clock: &Deadlines,
+    clock: &FixtureClock,
     client: &Client,
     member: &EndpointAddr,
     guest: &Guest,
@@ -924,10 +921,7 @@ pub(super) async fn iroh(
         )
         .await,
     );
-    let _ = browser
-        .clock
-        .within(HEADER_OBSERVATION, std::future::pending::<()>())
-        .await;
+    browser.clock.pause(HEADER_OBSERVATION).await;
     native.sample();
     let over_header = Instant::now();
     step(
@@ -967,10 +961,7 @@ pub(super) async fn iroh(
             async {
                 // Give the transport a bounded close-propagation interval; then make
                 // exactly one new Exec call, not a retried mutation/admission probe.
-                let _ = browser
-                    .clock
-                    .within(HEADER_OBSERVATION, std::future::pending::<()>())
-                    .await;
+                browser.clock.pause(HEADER_OBSERVATION).await;
                 let useful = iroh_record(browser.clock, client, member, &sibling).await;
                 assert!(header_recovery.elapsed() <= RECOVERY);
                 useful
@@ -1111,10 +1102,7 @@ pub(super) async fn sustained_dispatch(
             let mut maxima = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
             for round in 0..DISPATCH_ROUNDS {
                 if let Some(remaining) = (DISPATCH_PERIOD * round).checked_sub(window.elapsed()) {
-                    let _ = browser
-                        .clock
-                        .within(remaining, std::future::pending::<()>())
-                        .await;
+                    browser.clock.pause(remaining).await;
                 }
                 let (http, iroh) = tokio::join!(http_overflow(browser, headers, &exec, 1), async {
                     let begin = Instant::now();
@@ -1249,10 +1237,7 @@ pub(super) async fn sustained_dispatch(
         RECOVERY,
         "released Iroh status sessions",
         async {
-            let _ = browser
-                .clock
-                .within(HEADER_OBSERVATION, std::future::pending::<()>())
-                .await;
+            browser.clock.pause(HEADER_OBSERVATION).await;
             iroh_status(client, member, work).await
         },
     )

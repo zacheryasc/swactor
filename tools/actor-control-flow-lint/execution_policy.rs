@@ -1,5 +1,6 @@
 /// Resolved actor and composition-root identities, collected once per crate.
 struct ExecutionPolicy {
+    test_build: bool,
     entrypoint: Option<DefId>,
     test_roots: HashSet<LocalDefId>,
     actor_handlers: HashSet<LocalDefId>,
@@ -9,7 +10,15 @@ struct ExecutionPolicy {
 impl ExecutionPolicy {
     fn collect(tcx: TyCtxt<'_>, test_build: bool) -> Self {
         let mut policy = Self {
-            entrypoint: tcx.entry_fn(()).map(|(def_id, _)| def_id),
+            test_build,
+            // --all-targets also compiles binary sources with rustc's test
+            // harness. In that mode entry_fn is the generated test runner;
+            // the resolver retains the source binary's main separately.
+            entrypoint: if test_build && env::var_os("CARGO_BIN_NAME").is_some() {
+                tcx.resolutions(()).main_def.and_then(|main| main.opt_fn_def_id())
+            } else {
+                tcx.entry_fn(()).map(|(def_id, _)| def_id)
+            },
             test_roots: HashSet::new(),
             actor_handlers: HashSet::new(),
             actor_types: HashSet::new(),

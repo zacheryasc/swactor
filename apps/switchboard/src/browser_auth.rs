@@ -230,7 +230,7 @@ mod tests {
     use tokio::net::TcpStream;
     use tower::ServiceExt;
 
-    use crate::{machine::Deadlines, machine_control};
+    use crate::machine_control;
 
     #[test]
     fn expired_session_loses_authority_and_is_pruned_on_next_authorization() {
@@ -298,10 +298,9 @@ mod tests {
     #[test]
     fn expired_session_rejects_machine_requests_over_loopback_http() {
         let parts = RuntimeParts::new(Default::default());
-        let runtime = parts.runtime().clone();
         let engine =
             Engine::new(parts, TokioBackend::new(TokioConfig::default()).unwrap()).unwrap();
-        let deadlines = Deadlines::new(&runtime, engine.handle()).unwrap();
+        let clock = engine.handle();
         let completion = ActorCompletion::new();
         let finish = completion.clone();
         engine.task_spawner().spawn(async move {
@@ -313,7 +312,7 @@ mod tests {
             let auth = BrowserAuth::new(true);
             let routes =
                 auth.routes()
-                    .merge(machine_control::routes(auth.clone(), None, deadlines, None));
+                    .merge(machine_control::routes(auth.clone(), None, clock, None));
             let (_, result) = tokio::join!(
                 dashboard.http_server_with_plugins(vec![DashboardPlugin::new(routes)]),
                 async {

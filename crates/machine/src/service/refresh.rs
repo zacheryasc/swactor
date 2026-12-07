@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use swactor_engine::EngineHandle;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
-use super::{AdmissionPolicy, Budget, Reply, Response, ServiceError, channel_error};
+use super::{AdmissionPolicy, Budget, Event, Reply, Response, Route, ServiceError, reserve};
 use crate::protocol::workspace::Key;
 use crate::store::{Metadata, ReadyHost};
 
@@ -45,7 +45,7 @@ impl HostStatus {
     }
 }
 
-struct Completion {
+pub(super) struct Completion {
     sequence: i64,
     budget: Budget,
     result: Result<AdmissionPolicy, String>,
@@ -56,8 +56,8 @@ struct Completion {
 pub struct RefreshProbe {
     key: Key,
     budget: Budget,
-    slot: Option<mpsc::OwnedPermit<Completion>>,
-    wake: Arc<Notify>,
+    slot: Option<OwnedSemaphorePermit>,
+    route: Route,
 }
 
 impl RefreshProbe {
@@ -77,13 +77,15 @@ impl RefreshProbe {
         reply: Option<Response<HostStatus>>,
     ) {
         if let Some(slot) = self.slot.take() {
-            slot.send(Completion {
-                sequence: self.key.sequence,
-                budget: self.budget,
-                result,
-                reply,
-            });
-            self.wake.notify_one();
+            let _ = self.route.send(
+                Event::Refreshed(Completion {
+                    sequence: self.key.sequence,
+                    budget: self.budget,
+                    result,
+                    reply,
+                }),
+                slot,
+            );
         }
     }
 }
@@ -99,19 +101,16 @@ impl Drop for RefreshProbe {
 pub(super) struct Owner {
     status: HostStatus,
     publish: watch::Sender<HostStatus>,
-    submit: mpsc::Sender<Completion>,
-    completed: mpsc::Receiver<Completion>,
+    slots: Arc<Semaphore>,
 }
 
 impl Owner {
     pub(super) fn new(publish: watch::Sender<HostStatus>) -> Self {
-        let (submit, completed) = mpsc::channel(PROBES);
         let status = publish.borrow().clone();
         Self {
             status,
             publish,
-            submit,
-            completed,
+            slots: Arc::new(Semaphore::new(PROBES)),
         }
     }
 
@@ -123,7 +122,7 @@ impl Owner {
         &mut self,
         budget: Budget,
         meta: Metadata,
-        wake: &Arc<Notify>,
+        route: &Route,
     ) -> Result<RefreshProbe, ServiceError> {
         let sequence = self
             .status
@@ -134,11 +133,7 @@ impl Owner {
         if self.status.revision > u64::MAX - 2 {
             return Err(ServiceError::SequenceExhausted);
         }
-        let slot = self
-            .submit
-            .clone()
-            .try_reserve_owned()
-            .map_err(channel_error)?;
+        let slot = reserve(&self.slots)?;
         self.status = HostStatus {
             refresh: sequence,
             revision: self.status.revision + 1,
@@ -153,14 +148,11 @@ impl Owner {
             },
             budget,
             slot: Some(slot),
-            wake: wake.clone(),
+            route: route.clone(),
         })
     }
 
-    pub(super) fn apply(&mut self, engine: &EngineHandle) -> bool {
-        let Ok(completion) = self.completed.try_recv() else {
-            return false;
-        };
+    pub(super) fn apply(&mut self, engine: &EngineHandle, completion: Completion) {
         let result = if completion.sequence != self.status.refresh {
             Err(ServiceError::ProbeSuperseded)
         } else {
@@ -181,6 +173,5 @@ impl Owner {
         if let Some(reply) = completion.reply {
             let _ = reply.send(result);
         }
-        true
     }
 }

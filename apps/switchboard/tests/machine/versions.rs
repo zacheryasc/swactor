@@ -8,7 +8,7 @@ use super::*;
 
 const WORKSPACE_V2: &str = "/state/workspace-v2.sock";
 
-pub(super) async fn contract(clock: &Deadlines, client: &Client, cgroup: &Path) {
+pub(super) async fn contract(clock: &FixtureClock, client: &Client, cgroup: &Path) {
     let baseline = observed(cgroup);
     let original = fs::read(MEMBER_CONFIG).unwrap();
     let mut config: Value = serde_json::from_slice(&original).unwrap();
@@ -25,7 +25,7 @@ pub(super) async fn contract(clock: &Deadlines, client: &Client, cgroup: &Path) 
         panic!("expected Create to reserve its allocation before the runtime Hello");
     };
     let elapsed = clock
-        .within(CALL, async {
+        .fuse(CALL, async {
             loop {
                 let Outcome::Instance(row) =
                     control(client, &member, Operation::Instance { id }).await
@@ -131,7 +131,7 @@ pub(super) async fn contract(clock: &Deadlines, client: &Client, cgroup: &Path) 
         );
     };
     clock
-        .within(CALL, async {
+        .fuse(CALL, async {
             tokio::select! {
                 biased;
                 () = witness => unreachable!(),
@@ -159,7 +159,7 @@ pub(super) async fn contract(clock: &Deadlines, client: &Client, cgroup: &Path) 
     );
 }
 
-async fn restart(clock: &Deadlines) -> EndpointAddr {
+async fn restart(clock: &FixtureClock) -> EndpointAddr {
     systemctl(&["restart", MEMBER]);
     let pid = systemctl(&["show", "-p", "MainPID", "--value", MEMBER])
         .trim()

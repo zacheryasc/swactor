@@ -60,9 +60,10 @@ fn host_refresh_member() {
                 .unwrap(),
         },
     });
-    let runtime = RuntimeParts::new(RuntimeConfig::default());
+    let parts = RuntimeParts::new(RuntimeConfig::default());
+    let runtime = parts.runtime().clone();
     let backend = TokioBackend::new(TokioConfig::default()).unwrap();
-    let engine = Engine::new(runtime, backend).unwrap();
+    let engine = Engine::new(parts, backend).unwrap();
     let ledger = Ledger::install(&home.join("member")).unwrap();
     let metadata = ledger.metadata().unwrap();
     println!("SWACTOR_HOST_STORE={}", hex(metadata.store_id.as_bytes()));
@@ -70,7 +71,7 @@ fn host_refresh_member() {
     let handle = engine.handle();
     let tasks = engine.task_spawner();
     let (service, work, _owner) =
-        Service::start(&handle, &tasks, ledger, None, Limits::default()).unwrap();
+        Service::start(&runtime, &handle, ledger, None, Limits::default()).unwrap();
     let mut fence_inbox = work.fence;
     tasks.spawn(async move {
         // The controller releases the installation barrier only after the

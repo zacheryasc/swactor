@@ -6,8 +6,10 @@ use std::sync::{
 };
 
 use swactor_engine::EngineHandle;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
+use super::controller::{Event, Route};
+use super::ledger_io::LedgerIo;
 use super::refresh;
 use super::work::{Completion, FenceResult, FenceWork, Ports, Slot, Source};
 use super::{
@@ -17,7 +19,7 @@ use super::{
 };
 use crate::model::{CreateRequest, CreateToken, Phase};
 use crate::store::{
-    CleanupIntent, CleanupResult, CreateOutcome, Instance, InstanceId, Ledger, LifecycleAction,
+    CleanupIntent, CleanupResult, CreateOutcome, Instance, InstanceId, LifecycleAction,
     OwnedResources, SetupIntent,
 };
 
@@ -55,22 +57,12 @@ impl Lease {
     }
 }
 
-type ControlLane = mpsc::Receiver<(Budget, InstanceId, Response<Phase>)>;
-
-pub(super) struct Lanes {
-    pub requests: mpsc::Receiver<(Budget, Request)>,
-    pub control: ControlLane,
-    pub status: mpsc::Receiver<(Budget, StatusRequest)>,
-}
-
 pub(super) struct Owner {
-    ledger: Ledger,
+    ledger: LedgerIo,
     refresh: refresh::Owner,
     limits: Limits,
     ports: Ports,
-    requests: mpsc::Receiver<(Budget, Request)>,
-    control: ControlLane,
-    status: mpsc::Receiver<(Budget, StatusRequest)>,
+    route: Route,
     live: BTreeMap<[u8; 16], Live>,
     pending_cleanup: VecDeque<CleanupIntent>,
     setup_used: usize,
@@ -82,63 +74,17 @@ pub(super) struct Owner {
     exec_used: usize,
     snapshot_seq: u64,
     recovery: watch::Sender<Recovery>,
-    fence_started: bool,
     fence_established: bool,
     recovery_scan: Option<i64>,
 }
 
-/// The cooperative task waits only for wake/stop and transfers the ledger to
-/// one finite blocking drain at a time. A wake is a hint; queues are the record.
-pub(super) async fn run(
-    engine: EngineHandle,
-    wake: Arc<Notify>,
-    mut owner: Owner,
-    mut stop: oneshot::Receiver<()>,
-    done: oneshot::Sender<()>,
-) {
-    let blocking = engine.blocking_work_sender();
-    let mut more = false;
-    loop {
-        if more {
-            if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-                break;
-            }
-        } else {
-            tokio::select! {
-                biased;
-                _ = &mut stop => break,
-                _ = wake.notified() => {}
-            }
-        }
-        let (return_owner, receive) = oneshot::channel();
-        if blocking
-            .submit_owned(
-                (owner, engine.clone(), return_owner),
-                |(mut owner, engine, reply)| {
-                    let more = owner.drain(&engine);
-                    let _ = reply.send((owner, more));
-                },
-            )
-            .is_err()
-        {
-            return;
-        }
-        let Ok(next) = receive.await else { return };
-        (owner, more) = next;
-    }
-    let _ = blocking.submit_owned((owner, done), |(owner, done)| {
-        drop(owner);
-        let _ = done.send(());
-    });
-}
-
 impl Owner {
     pub fn new(
-        ledger: Ledger,
+        ledger: LedgerIo,
         refresh: refresh::Owner,
         limits: Limits,
         ports: Ports,
-        lanes: Lanes,
+        route: Route,
         recovery: watch::Sender<Recovery>,
     ) -> Self {
         Self {
@@ -146,9 +92,7 @@ impl Owner {
             refresh,
             limits,
             ports,
-            requests: lanes.requests,
-            control: lanes.control,
-            status: lanes.status,
+            route,
             live: BTreeMap::new(),
             pending_cleanup: VecDeque::new(),
             setup_used: 0,
@@ -158,115 +102,104 @@ impl Owner {
             exec_used: 0,
             snapshot_seq: 0,
             recovery,
-            fence_started: false,
             fence_established: false,
             recovery_scan: None,
         }
     }
 
-    fn drain(&mut self, engine: &EngineHandle) -> bool {
-        if !self.fence_started {
-            self.fence_started = true;
-            if let Err(error) = self.request_fence() {
-                self.recovery_failed(error.to_string());
+    pub async fn handle(
+        &mut self,
+        engine: &EngineHandle,
+        event: Event,
+        slot: Option<OwnedSemaphorePermit>,
+    ) {
+        // A request admitted by this actor can still be waiting for a
+        // blocking worker. Don't start its transaction after the deadline.
+        self.ledger.first_access = match &event {
+            Event::Request(b, _) | Event::Status(b, _) | Event::Terminate(b, ..) => {
+                Some((engine.clone(), *b))
             }
-        }
-        // Visit each lane even when another is continuously replenished. Finite
-        // batches leave the engine blocking pool to other owners between drains.
-        for _ in 0..32 {
-            let mut progress = false;
-            if let Ok(result) = self.ports.fenced.try_recv() {
-                self.apply_fence(result);
-                progress = true;
+            _ => None,
+        };
+        match event {
+            Event::Start => {
+                if let Err(error) = self.request_fence().await {
+                    self.recovery_failed(error.to_string());
+                }
             }
-            if let Ok(event) = self.ports.liveness.try_recv() {
-                self.completed(event);
-                progress = true;
-            }
-            if let Ok(event) = self.ports.results.try_recv() {
-                self.completed(event);
-                progress = true;
-            }
-            let host_revision = self.refresh.status().revision;
-            if self.refresh.apply(engine) {
-                if self.refresh.status().revision != host_revision {
+            Event::Recover => {}
+            Event::Fenced(result) => self.apply_fence(result).await,
+            Event::Completed(event) => self.completed(event).await,
+            Event::Refreshed(event) => {
+                let revision = self.refresh.status().revision;
+                self.refresh.apply(engine, event);
+                if self.refresh.status().revision != revision {
                     self.changed();
                 }
-                progress = true;
             }
-            if let Ok((budget, request)) = self.status.try_recv() {
-                match request {
-                    StatusRequest::Describe(id, response) => {
-                        respond(engine, budget, response, || self.describe(id))
-                    }
-                    StatusRequest::Resources(query, response) => {
-                        respond(engine, budget, response, || self.resources(query))
-                    }
+            Event::Status(budget, StatusRequest::Describe(id, reply)) => {
+                respond(engine, budget, slot, reply, self.describe(id)).await;
+            }
+            Event::Status(budget, StatusRequest::Resources(query, reply)) => {
+                respond(engine, budget, slot, reply, self.resources(query)).await;
+            }
+            Event::Terminate(budget, id, reply) => {
+                respond(engine, budget, slot, reply, self.terminate(id)).await;
+            }
+            Event::Request(budget, request) => match request {
+                Request::Create(token, request, reply) => {
+                    respond(engine, budget, slot, reply, self.create(token, request)).await;
                 }
-                progress = true;
-            }
-            if let Ok((budget, id, response)) = self.control.try_recv() {
-                respond(engine, budget, response, || self.terminate(id));
-                progress = true;
-            }
-            progress |= self.recover_one();
-            self.dispatch_cleanup();
-            if let Ok((budget, request)) = self.requests.try_recv() {
-                match request {
-                    Request::Create(token, request, reply) => {
-                        respond(engine, budget, reply, || self.create(&token, &request))
-                    }
-                    Request::Offer(rev, offer, reply) => respond(engine, budget, reply, || {
-                        let result = self.ledger.put_offer(rev, &offer)?;
+                Request::Offer(rev, offer, reply) => {
+                    respond(engine, budget, slot, reply, async {
+                        let result = self
+                            .ledger
+                            .query(move |db| db.put_offer(rev, &offer))
+                            .await?;
                         self.changed();
                         Ok(result)
-                    }),
-                    Request::Exec(id, argv, reply) => {
-                        if !reply.is_closed() {
-                            respond(engine, budget, reply, || self.exec(id, argv));
-                        }
-                    }
-                    Request::Refresh(reply) => {
-                        if !reply.is_closed() {
-                            respond(engine, budget, reply, || {
-                                let probe = self.refresh.begin(
-                                    budget,
-                                    self.ledger.metadata()?,
-                                    &self.ports.wake,
-                                )?;
-                                self.changed();
-                                Ok(probe)
-                            });
-                        }
-                    }
-                    Request::RetryFence(reply) => {
-                        respond(engine, budget, reply, || self.retry_fence());
+                    })
+                    .await
+                }
+                Request::Exec(id, argv, reply) => {
+                    if !reply.is_closed() {
+                        respond(engine, budget, slot, reply, self.exec(id, argv)).await;
                     }
                 }
-                progress = true;
-            }
-            if !progress {
-                return false;
-            }
+                Request::Refresh(reply) => {
+                    if !reply.is_closed() {
+                        respond(engine, budget, slot, reply, async {
+                            let metadata = self.ledger.query(|db| db.metadata()).await?;
+                            let probe = self.refresh.begin(budget, metadata, &self.route)?;
+                            self.changed();
+                            Ok(probe)
+                        })
+                        .await;
+                    }
+                }
+                Request::RetryFence(reply) => {
+                    respond(engine, budget, slot, reply, self.retry_fence()).await
+                }
+            },
         }
-        true
+        self.ledger.first_access = None;
     }
 
-    fn request_fence(&self) -> Result<(), ServiceError> {
-        let metadata = self.ledger.metadata()?;
-        let slot = self
-            .ports
-            .fence_result
-            .clone()
-            .try_reserve_owned()
-            .map_err(channel_error)?;
+    pub async fn maintain(&mut self) -> bool {
+        let more = self.recover_one().await;
+        self.dispatch_cleanup().await;
+        more
+    }
+
+    async fn request_fence(&mut self) -> Result<(), ServiceError> {
+        let metadata = self.ledger.query(|db| db.metadata()).await?;
         self.ports
             .fence
-            .try_send(FenceWork::new(metadata, slot, self.ports.wake.clone()))
+            .try_send(FenceWork::new(metadata, self.route.clone()))
             .map_err(channel_error)
     }
 
-    fn retry_fence(&mut self) -> Result<(), ServiceError> {
+    async fn retry_fence(&mut self) -> Result<(), ServiceError> {
         if !matches!(*self.recovery.borrow(), Recovery::Failed(_)) {
             // Join work already owned by the current attempt.
             return Ok(());
@@ -276,13 +209,13 @@ impl Owner {
             // failure: the old startup inventory can no longer be trusted.
             return Err(ServiceError::Recovering);
         }
-        self.request_fence()?;
+        self.request_fence().await?;
         self.recovery.send_replace(Recovery::AwaitingFence);
         self.changed();
         Ok(())
     }
 
-    fn apply_fence(&mut self, result: FenceResult) {
+    async fn apply_fence(&mut self, result: FenceResult) {
         let (store_id, owner_epoch, inventory) = match result {
             FenceResult::Verified {
                 store_id,
@@ -294,13 +227,16 @@ impl Owner {
                 return;
             }
         };
-        let reconciled = (|| {
-            let meta = self.ledger.metadata()?;
-            if meta.store_id != store_id || meta.owner_epoch != owner_epoch {
-                return Err(super::StoreError::ForeignStore);
-            }
-            self.ledger.reconcile_epoch(owner_epoch, &inventory)
-        })();
+        let reconciled = self
+            .ledger
+            .query(move |db| {
+                let meta = db.metadata()?;
+                if meta.store_id != store_id || meta.owner_epoch != owner_epoch {
+                    return Err(super::StoreError::ForeignStore);
+                }
+                db.reconcile_epoch(owner_epoch, &inventory)
+            })
+            .await;
         match reconciled {
             Ok(()) => {
                 self.fence_established = true;
@@ -322,7 +258,7 @@ impl Owner {
         matches!(*self.recovery.borrow(), Recovery::Fenced { .. })
     }
 
-    fn recover_one(&mut self) -> bool {
+    async fn recover_one(&mut self) -> bool {
         let Some(epoch) = self.recovery_scan else {
             return false;
         };
@@ -334,15 +270,22 @@ impl Owner {
         {
             return false;
         }
-        match self.ledger.next_recovery(epoch) {
-            Ok(Some(id)) => match self.ledger.terminate(id) {
-                Ok(action @ LifecycleAction::Cleanup(_)) => {
+        match self
+            .ledger
+            .query(move |db| {
+                db.next_recovery(epoch)?
+                    .map(|id| db.terminate(id))
+                    .transpose()
+            })
+            .await
+        {
+            Ok(Some(action)) => match action {
+                action @ LifecycleAction::Cleanup(_) => {
                     self.schedule(action);
                     self.changed();
                     return true;
                 }
-                Ok(_) => self.recovery_failed("recovery did not produce a cleanup intent".into()),
-                Err(error) => self.recovery_failed(error.to_string()),
+                _ => self.recovery_failed("recovery did not produce a cleanup intent".into()),
             },
             Ok(None) => self.recovery_scan = None,
             Err(error) => self.recovery_failed(error.to_string()),
@@ -362,12 +305,16 @@ impl Owner {
         Ok(self.snapshot_seq)
     }
 
-    fn describe(&self, id: InstanceId) -> Result<Status, ServiceError> {
+    async fn describe(&mut self, id: InstanceId) -> Result<Status, ServiceError> {
         let snapshot_seq = self.view_sequence()?;
+        let (stored, revisions) = self
+            .ledger
+            .query(move |db| Ok((db.describe_instance(id)?, db.metadata()?)))
+            .await?;
         let live = self.live.get(&id.0);
         Ok(Status {
-            stored: self.ledger.describe_instance(id)?,
-            revisions: self.ledger.metadata()?,
+            stored,
+            revisions,
             snapshot_seq,
             exec_busy: live.is_some_and(|live| live.exec.is_some()),
             worker_lost: live.is_some_and(|live| live.worker_lost)
@@ -382,21 +329,28 @@ impl Owner {
         })
     }
 
-    fn resources(&self, query: ResourceQuery) -> Result<Resources, ServiceError> {
+    async fn resources(&mut self, query: ResourceQuery) -> Result<Resources, ServiceError> {
         let snapshot_seq = self.view_sequence()?;
-        let revisions = self.ledger.metadata()?;
-        let content = match query {
-            ResourceQuery::Summary => ResourceContent::Summary {
-                offer: self.ledger.offer()?,
-                recovery: self.recovery.borrow().clone(),
-            },
-            ResourceQuery::Topology => ResourceContent::Topology,
-            ResourceQuery::Offered => ResourceContent::Offered(self.ledger.offer()?),
-            ResourceQuery::Held(after) => {
-                let (instance, more) = self.ledger.held_after(after)?;
-                ResourceContent::Held { instance, more }
-            }
-        };
+        let recovery = self.recovery.borrow().clone();
+        let (revisions, content) = self
+            .ledger
+            .query(move |db| {
+                let revisions = db.metadata()?;
+                let content = match query {
+                    ResourceQuery::Summary => ResourceContent::Summary {
+                        offer: db.offer()?,
+                        recovery,
+                    },
+                    ResourceQuery::Topology => ResourceContent::Topology,
+                    ResourceQuery::Offered => ResourceContent::Offered(db.offer()?),
+                    ResourceQuery::Held(after) => {
+                        let (instance, more) = db.held_after(after)?;
+                        ResourceContent::Held { instance, more }
+                    }
+                };
+                Ok((revisions, content))
+            })
+            .await?;
         Ok(Resources {
             revisions,
             snapshot_seq,
@@ -405,31 +359,33 @@ impl Owner {
         })
     }
 
-    fn create(
+    async fn create(
         &mut self,
-        token: &CreateToken,
-        request: &CreateRequest,
+        token: CreateToken,
+        request: CreateRequest,
     ) -> Result<Created, ServiceError> {
-        if !self.is_fenced() {
-            return self
-                .ledger
-                .replay_create(token, request)?
-                .map(|instance| created(&instance, true))
-                .ok_or(ServiceError::Recovering);
-        }
-        let resources = self.reserve_setup();
+        let resources = if self.is_fenced() {
+            self.reserve_setup()
+        } else {
+            Err(ServiceError::Recovering)
+        };
         let (worker, slot, init) = match resources {
             Ok(resources) => resources,
             Err(error) => {
                 return self
                     .ledger
-                    .replay_create(token, request)?
+                    .query(move |db| db.replay_create(&token, &request))
+                    .await?
                     .map(|instance| created(&instance, true))
                     .ok_or(error);
             }
         };
-        let readiness = self.refresh.status();
-        match self.ledger.create(token, request, readiness.policy())? {
+        let readiness = self.refresh.status().clone();
+        match self
+            .ledger
+            .query(move |db| db.create(&token, &request, readiness.policy()))
+            .await?
+        {
             CreateOutcome::Replay(instance) => Ok(created(&instance, true)),
             CreateOutcome::Accepted { instance, setup } => {
                 let reply = created(&instance, false);
@@ -474,13 +430,16 @@ impl Owner {
             .clone()
             .try_reserve_owned()
             .map_err(channel_error)?;
-        let slot = Slot::reserve(&self.ports.completed, &self.ports.wake)?;
-        let init = Slot::reserve(&self.ports.init, &self.ports.wake)?;
+        let slot = Slot::reserve(&self.ports.completed, &self.route)?;
+        let init = Slot::reserve(&self.ports.init, &self.route)?;
         Ok((worker, slot, init))
     }
 
-    fn terminate(&mut self, id: InstanceId) -> Result<Phase, ServiceError> {
-        let before = self.ledger.describe_instance(id)?.instance.phase;
+    async fn terminate(&mut self, id: InstanceId) -> Result<Phase, ServiceError> {
+        let before = self
+            .ledger
+            .query(move |db| Ok(db.describe_instance(id)?.instance.phase))
+            .await?;
         if before == Phase::Terminated {
             return Ok(before);
         }
@@ -492,7 +451,7 @@ impl Owner {
         if !self.live.contains_key(&id.0) && self.pending_cleanup.len() >= self.limits.instances {
             return Err(ServiceError::Busy);
         }
-        let action = self.ledger.terminate(id)?;
+        let action = self.ledger.query(move |db| db.terminate(id)).await?;
         self.cancel_exec(id);
         if before != Phase::ShuttingDown || matches!(action, LifecycleAction::Cleanup(_)) {
             self.changed();
@@ -504,25 +463,20 @@ impl Owner {
             && let Some((stored, report, resources)) = self.retry_setup.remove(&id.0)
         {
             if stored == source {
-                let init_alive = self
-                    .live
-                    .get(&id.0)
-                    .is_some_and(|live| live.init_alive.load(Ordering::Acquire));
-                match self.ledger.setup_finished(
-                    id,
-                    source,
-                    report.as_result(init_alive),
-                    resources,
-                ) {
-                    Ok(next) if next != LifecycleAction::Stale => {
+                let init_alive = self.live.get(&id.0).map(|live| live.init_alive.clone());
+                match self
+                    .record_setup(source, report, resources, init_alive)
+                    .await
+                {
+                    Ok(Ok(next)) if next != LifecycleAction::Stale => {
                         self.changed();
                         self.schedule(next);
                     }
-                    Ok(_) => self.mark_lost(id),
-                    Err(_) => {
+                    Ok(Err(report)) => {
                         // Still failing: keep the receipt for the next explicit retry.
                         self.retry_setup.insert(id.0, (stored, report, resources));
                     }
+                    _ => self.mark_lost(id),
                 }
             } else {
                 self.retry_setup.insert(id.0, (stored, report, resources));
@@ -577,7 +531,7 @@ impl Owner {
             .is_some_and(|lease| lease.terminal.is_some())
     }
 
-    fn dispatch_cleanup(&mut self) {
+    async fn dispatch_cleanup(&mut self) {
         // Wait for the stream owner to settle after the leaf stop requested
         // by schedule(). A lost owner cannot settle; verified whole-instance
         // removal can. Rotate blocked intents to let unrelated work proceed.
@@ -601,11 +555,19 @@ impl Owner {
                     break;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    match self.ledger.cleanup_finished(
-                        id,
-                        intent,
-                        CleanupResult::Failed("native cleanup owner unavailable before dispatch"),
-                    ) {
+                    match self
+                        .ledger
+                        .query(move |db| {
+                            db.cleanup_finished(
+                                id,
+                                intent,
+                                CleanupResult::Failed(
+                                    "native cleanup owner unavailable before dispatch",
+                                ),
+                            )
+                        })
+                        .await
+                    {
                         Ok(_) => {
                             self.active_cleanup.remove(&id.0);
                             self.changed();
@@ -615,11 +577,11 @@ impl Owner {
                     continue;
                 }
             };
-            let Ok(slot) = Slot::reserve(&self.ports.completed, &self.ports.wake) else {
+            let Ok(slot) = Slot::reserve(&self.ports.completed, &self.route) else {
                 self.pending_cleanup.push_front(intent);
                 break;
             };
-            match self.ledger.describe_instance(id) {
+            match self.ledger.query(move |db| db.describe_instance(id)).await {
                 Ok(status) => {
                     self.active_cleanup.insert(
                         id.0,
@@ -645,8 +607,17 @@ impl Owner {
         }
     }
 
-    fn exec(&mut self, id: InstanceId, argv: Vec<OsString>) -> Result<ExecTicket, ServiceError> {
-        if self.ledger.describe_instance(id)?.instance.phase != Phase::Running {
+    async fn exec(
+        &mut self,
+        id: InstanceId,
+        argv: Vec<OsString>,
+    ) -> Result<ExecTicket, ServiceError> {
+        if self
+            .ledger
+            .query(move |db| Ok(db.describe_instance(id)?.instance.phase))
+            .await?
+            != Phase::Running
+        {
             return Err(ServiceError::NotRunning);
         }
         let live = self.live.get_mut(&id.0).ok_or(ServiceError::NotRunning)?;
@@ -666,7 +637,7 @@ impl Owner {
             .clone()
             .try_reserve_owned()
             .map_err(channel_error)?;
-        let slot = Slot::reserve(&self.ports.completed, &self.ports.wake)?;
+        let slot = Slot::reserve(&self.ports.completed, &self.route)?;
         let (terminal, receive) = oneshot::channel();
         let (output, frames) = mpsc::channel(EXEC_OUTPUT_SLOTS);
         let (stop, cancel) = watch::channel(false);
@@ -693,7 +664,30 @@ impl Owner {
         })
     }
 
-    fn completed(&mut self, event: Completion) {
+    // Preserve ownership of the failed receipt; a retry must not launch a new creator.
+    async fn record_setup(
+        &mut self,
+        source: SetupIntent,
+        report: SetupReport,
+        resources: OwnedResources,
+        init_alive: Option<Arc<AtomicBool>>,
+    ) -> Result<Result<LifecycleAction, SetupReport>, ServiceError> {
+        self.ledger
+            .query(move |db| {
+                // The init supervisor can disappear while this write is queued.
+                // Its live observation is evidence for this transaction, not
+                // a snapshot of when the actor dispatched the receipt.
+                let result =
+                    db.setup_finished_observed(source.instance_id, source, resources, || {
+                        let alive = init_alive.is_some_and(|flag| flag.load(Ordering::Acquire));
+                        report.as_result(alive)
+                    });
+                Ok(result.map_err(|_| report))
+            })
+            .await
+    }
+
+    async fn completed(&mut self, event: Completion) {
         match event {
             Completion::Setup(source, report, resources) => {
                 let id = source.instance_id;
@@ -704,9 +698,9 @@ impl Owner {
                 else {
                     return;
                 };
-                let result = report.as_result(live.init_alive.load(Ordering::Acquire));
-                match self.ledger.setup_finished(id, source, result, resources) {
-                    Ok(action) if action != LifecycleAction::Stale => {
+                let alive = Some(live.init_alive.clone());
+                match self.record_setup(source, report, resources, alive).await {
+                    Ok(Ok(action)) if action != LifecycleAction::Stale => {
                         self.live
                             .get_mut(&id.0)
                             .expect("tracked setup")
@@ -715,8 +709,7 @@ impl Owner {
                         self.changed();
                         self.schedule(action);
                     }
-                    Ok(_) => self.mark_lost(id),
-                    Err(_) => {
+                    Ok(Err(report)) => {
                         // The creator has settled but its durable result was
                         // rolled back. Free the setup lane for unrelated work,
                         // keep the allocation charged, and retry the same
@@ -729,6 +722,7 @@ impl Owner {
                         self.retry_setup.insert(id.0, (source, report, resources));
                         self.changed();
                     }
+                    _ => self.mark_lost(id),
                 }
             }
             Completion::Cleanup(intent, report, attempt) => {
@@ -741,14 +735,19 @@ impl Owner {
                     // whose retry is merely queued behind another cleanup.
                     return;
                 }
-                match self.ledger.cleanup_finished(id, intent, report.as_result()) {
+                match self
+                    .ledger
+                    .query(move |db| db.cleanup_finished(id, intent, report.as_result()))
+                    .await
+                {
                     Ok(action) if action != LifecycleAction::Stale => {
                         self.active_cleanup.remove(&id.0);
                         self.changed();
                         if self.live.contains_key(&id.0)
                             && self
                                 .ledger
-                                .describe_instance(id)
+                                .query(move |db| db.describe_instance(id))
+                                .await
                                 .is_ok_and(|status| status.instance.phase == Phase::Terminated)
                         {
                             let live = self.live.remove(&id.0).expect("tracked instance");
@@ -770,7 +769,7 @@ impl Owner {
             }
             #[cfg(feature = "fixture")]
             Completion::FixtureDelivery(event, done) => {
-                self.completed(*event);
+                Box::pin(self.completed(*event)).await;
                 let _ = done.send(());
             }
             Completion::Exec(id, result) => {
@@ -789,15 +788,16 @@ impl Owner {
                 self.exec_used -= 1;
                 self.changed();
                 if let ExecEnd::InitLost(reason) = &result {
-                    self.init_lost(setup, reason);
+                    self.init_lost(setup, reason.clone()).await;
                 }
                 if let Some(reply) = lease.terminal {
                     let _ = reply.send(result);
                 }
             }
-            Completion::InitLost(source, reason) => self.init_lost(source, &reason),
+            Completion::InitLost(source, reason) => self.init_lost(source, reason).await,
             Completion::Lost(Source::Setup(source)) => {
-                self.init_lost(source, "setup owner disappeared without settlement");
+                self.init_lost(source, "setup owner disappeared without settlement".into())
+                    .await;
                 self.mark_lost(source.instance_id);
             }
             Completion::Lost(Source::Cleanup(intent, attempt)) => {
@@ -822,19 +822,24 @@ impl Owner {
                 lease.terminal = None;
                 live.worker_lost = true;
                 let setup = live.setup;
-                self.init_lost(setup, "Exec owner disappeared without settlement");
+                self.init_lost(setup, "Exec owner disappeared without settlement".into())
+                    .await;
             }
         }
     }
 
-    fn init_lost(&mut self, source: SetupIntent, reason: &str) {
+    async fn init_lost(&mut self, source: SetupIntent, reason: String) {
         let id = source.instance_id;
         let Some(live) = self.live.get(&id.0).filter(|live| live.setup == source) else {
             return;
         };
         live.init_alive.store(false, Ordering::Release);
         self.cancel_exec(id);
-        match self.ledger.init_lost(id, source, reason) {
+        match self
+            .ledger
+            .query(move |db| db.init_lost(id, source, &reason))
+            .await
+        {
             Ok(action) if action != LifecycleAction::Stale => {
                 self.changed();
                 self.schedule(action);
@@ -889,17 +894,20 @@ fn created(instance: &Instance, replay: bool) -> Created {
     }
 }
 
-fn respond<T>(
+async fn respond<T>(
     engine: &EngineHandle,
     budget: Budget,
+    slot: Option<OwnedSemaphorePermit>,
     reply: Response<T>,
-    decision: impl FnOnce() -> Result<T, ServiceError>,
+    decision: impl Future<Output = Result<T, ServiceError>>,
 ) {
     if budget.remaining(engine).is_zero() {
+        drop(slot);
         let _ = reply.send(Err(ServiceError::Deadline));
         return;
     }
-    let result = decision();
+    let result = decision.await;
+    drop(slot);
     if budget.remaining(engine).is_zero() {
         drop(result);
         let _ = reply.send(Err(ServiceError::Deadline));

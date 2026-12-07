@@ -261,9 +261,26 @@ struct ActorControlFlowCallbacks {
     package: String,
     test_build: bool,
     trace: bool,
+    audit: bool,
 }
 
 impl Callbacks for ActorControlFlowCallbacks {
+    fn config(&mut self, config: &mut rustc_interface::interface::Config) {
+        // Cargo must revisit checked workspace units after a policy change,
+        // but registry dependencies need neither rebuilding nor new RUSTFLAGS.
+        let inputs = env::var_os("SWACTOR_POLICY_INPUTS").expect("workspace wrapper inputs");
+        config.psess_created = Some(Box::new(move |session| {
+            let mut files = session.file_depinfo.lock();
+            for path in env::split_paths(&inputs) {
+                files.insert(Symbol::intern(path.to_str().expect("UTF-8 compiler input path")));
+            }
+            let trace = "MYELIN_ACTOR_LINT_TRACE";
+            session.env_depinfo.lock().insert((
+                Symbol::intern(trace), env::var(trace).ok().map(|value| Symbol::intern(&value)),
+            ));
+        }));
+    }
+
     fn after_analysis<'tcx>(&mut self, _compiler: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         if self.package == "myelin" {
             check_myelin_time_declarations(tcx);
@@ -291,6 +308,7 @@ impl Callbacks for ActorControlFlowCallbacks {
                 execution_policy: &execution_policy,
                 reported_actor_capability: false,
                 trace: self.trace,
+                audit: self.audit,
                 timing_counts: Vec::new(),
             };
             visitor.visit_body(body);
@@ -326,6 +344,7 @@ struct CapabilityVisitor<'a, 'tcx> {
     execution_policy: &'a ExecutionPolicy,
     reported_actor_capability: bool,
     trace: bool,
+    audit: bool,
     timing_counts: Vec<(String, usize)>,
 }
 
@@ -349,7 +368,7 @@ impl<'tcx> Visitor<'tcx> for CapabilityVisitor<'_, 'tcx> {
         match &expr.kind {
             hir::ExprKind::MethodCall(..) => {
                 if let Some(def_id) = self.typeck.type_dependent_def_id(expr.hir_id) {
-                    self.check(def_id, expr.span);
+                    self.check(def_id, expr);
                 }
             }
             hir::ExprKind::Path(qpath) => {
@@ -367,7 +386,7 @@ impl<'tcx> Visitor<'tcx> for CapabilityVisitor<'_, 'tcx> {
                         );
                         return;
                     }
-                    self.check(def_id, expr.span);
+                    self.check(def_id, expr);
                 }
             }
             _ => {}
@@ -377,7 +396,8 @@ impl<'tcx> Visitor<'tcx> for CapabilityVisitor<'_, 'tcx> {
 }
 
 impl CapabilityVisitor<'_, '_> {
-    fn check(&mut self, def_id: rustc_hir::def_id::DefId, span: Span) {
+    fn check(&mut self, def_id: DefId, expr: &hir::Expr<'_>) {
+        let span = expr.span;
         let path = self.tcx.def_path_str(def_id);
         let normalized_path = normalize_def_path(&path);
         let item_name = self.tcx.item_name(def_id);
@@ -391,6 +411,31 @@ impl CapabilityVisitor<'_, '_> {
                 "actor-control-flow trace: package=`{}` caller=`{}` callee=`{path}`",
                 self.package, self.caller
             );
+        }
+
+        // Inspect the resolved type argument, including UFCS and renamed imports.
+        // Test fuses still need their own exact timing allowance.
+        if !self.execution_policy.test_build {
+            if is_engine_method(self.tcx, def_id, "EngineHandle", "timeout")
+                && self.typeck.node_args(expr.hir_id).types().any(|ty| matches!(ty.kind(), ty::Param(_)))
+            {
+                self.tcx.dcx().span_err(span,
+                    "generic engine timeout wrapper: bound a concrete external I/O operation at its audited call site, not a caller-supplied future");
+                return;
+            }
+            if matches!(item_name.as_str(), "send_after" | "send_every")
+                && is_engine_method(self.tcx, def_id, "EngineHandle", item_name.as_str())
+                && self.typeck.node_args(expr.hir_id).types().any(|ty| {
+                    matches!(ty.kind(), ty::Adt(arc, args)
+                        if is_named_item(self.tcx, arc.did(), "alloc", "sync", "Arc")
+                            && matches!(args.type_at(0).kind(), ty::Adt(notify, _)
+                                if is_named_item(self.tcx, notify.did(), "tokio", "notify", "Notify")))
+                })
+            {
+                self.tcx.dcx().span_err(span,
+                    "actor timer relay: deliver a domain event to the actor that decides expiry; use an audited timeout for external I/O");
+                return;
+            }
         }
 
         if is_engine_method(self.tcx, def_id, "Engine", "task_spawner")
@@ -414,6 +459,17 @@ impl CapabilityVisitor<'_, '_> {
         } else {
             None
         };
+        if self.audit && (allowance.is_some() || matches!(normalized_path.as_str(),
+            "swactor_engine::Engine::task_spawner" | "swactor_engine::TaskSpawner::spawn"
+            | "swactor_engine::TaskSpawner::spawn_labeled" | "swactor_engine::EngineHandle::send_after"
+            | "swactor_engine::EngineHandle::send_every" | "swactor_engine::BlockingWorkSender::submit"
+            | "swactor_engine::BlockingWorkSender::submit_owned" | "swactor_engine::BlockingWorkSender::submit_joinable"
+            | "swactor_engine::BlockingWorkSender::spawn_owned_thread"))
+        {
+            let purpose = allowance.map_or("engine capability", |entry| entry.purpose);
+            self.tcx.dcx().span_note(span, format!(
+                "actor boundary: {} -> {normalized_path} ({purpose})", self.caller));
+        }
         if guarded_timing || allowance.is_some() {
             let occurrence = self.next_timing_occurrence(&normalized_path);
             match allowance {
@@ -582,11 +638,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let package = env::var("MYELIN_ACTOR_LINT_PACKAGE").unwrap_or_else(|_| "unknown".to_owned());
     let test_build = env::var_os("MYELIN_ACTOR_LINT_TEST_BUILD").is_some();
-    let trace = env::var_os("MYELIN_ACTOR_LINT_TRACE").is_some();
+    let mode = env::var("MYELIN_ACTOR_LINT_TRACE").ok();
+    let audit = mode.as_deref().and_then(|mode| mode.strip_prefix("audit:")) == Some(&package);
+    let trace = mode.is_some_and(|mode| !mode.starts_with("audit:"));
     let mut callbacks = ActorControlFlowCallbacks {
         package,
         test_build,
         trace,
+        audit,
     };
     rustc_driver::catch_with_exit_code(|| rustc_driver::run_compiler(&args, &mut callbacks))
 }

@@ -12,13 +12,15 @@ use iroh::endpoint::{ConnectionError, Endpoint, presets};
 use iroh::{EndpointAddr, PublicKey, RelayMode, SecretKey};
 use rusqlite::{Connection, OpenFlags};
 use swactor::runtime::RuntimeParts;
-use swactor_engine::{ActorCompletion, Engine, TaskSpawner, TokioBackend, TokioConfig};
+use swactor_engine::{
+    ActorCompletion, Engine, EngineHandle, TaskSpawner, TokioBackend, TokioConfig,
+};
 use swactor_process::command_output;
 use switchboard::machine::wire::{
     self, Code, ExecEnd, ExecEvent, ExecFrame, ExecKey, Id, Key, Operation, Outcome, Page, Phase,
     Readiness, Request, Resources, Response, Section,
 };
-use switchboard::machine::{Call, Client, Deadlines};
+use switchboard::machine::{Call, Client};
 
 #[path = "machine/http.rs"]
 mod http;
@@ -37,6 +39,19 @@ const CALL: Duration = Duration::from_secs(5);
 const RAM: i64 = 32 * 1024 * 1024;
 const WORKSPACE: i64 = 64 * 1024 * 1024;
 
+#[derive(Clone)]
+struct FixtureClock(EngineHandle);
+
+impl FixtureClock {
+    fn fuse<F: Future>(&self, delay: Duration, operation: F) -> swactor_engine::Timeout<F> {
+        self.0.timeout(delay, operation)
+    }
+
+    fn pause(&self, delay: Duration) -> swactor_engine::Timer {
+        self.0.timer(delay)
+    }
+}
+
 #[test]
 #[ignore = "requires independently supervised isolated systemd VM"]
 fn authenticated_machine_member() {
@@ -53,7 +68,6 @@ fn authenticated_machine_member() {
         .unwrap();
     assert!(pid > 1);
     let parts = RuntimeParts::new(Default::default());
-    let runtime = parts.runtime().clone();
     let engine = Engine::new(
         parts,
         TokioBackend::new(TokioConfig {
@@ -63,7 +77,7 @@ fn authenticated_machine_member() {
         .unwrap(),
     )
     .unwrap();
-    let clock = Deadlines::new(&runtime, engine.handle()).unwrap();
+    let clock = FixtureClock(engine.handle());
     let done = ActorCompletion::new();
     let finish = Completion(done.clone());
     let tasks = engine.task_spawner();
@@ -194,7 +208,7 @@ fn install_member(operator: PublicKey, enrolled: PublicKey, substitute: PublicKe
     )).unwrap();
 }
 
-async fn member_address(clock: &Deadlines, pid: u32) -> EndpointAddr {
+async fn member_address(clock: &FixtureClock, pid: u32) -> EndpointAddr {
     let node = fs::read_to_string(Path::new(FIXTURE).join("transport-node"))
         .unwrap()
         .parse()
@@ -234,10 +248,8 @@ async fn member_address(clock: &Deadlines, pid: u32) -> EndpointAddr {
     }
 }
 
-async fn tick(clock: &Deadlines) {
-    let _ = clock
-        .within(Duration::from_millis(25), std::future::pending::<()>())
-        .await;
+async fn tick(clock: &FixtureClock) {
+    clock.pause(Duration::from_millis(25)).await;
 }
 
 async fn endpoint(key: SecretKey, alpns: &[&[u8]]) -> Endpoint {
@@ -282,7 +294,7 @@ fn summary() -> Operation {
     }
 }
 
-async fn ready(client: &Client, member: &EndpointAddr, clock: &Deadlines) -> Resources {
+async fn ready(client: &Client, member: &EndpointAddr, clock: &FixtureClock) -> Resources {
     let end = Instant::now() + CALL;
     loop {
         if let Ok(Call::Response(Outcome::Resources(resources))) =
@@ -309,7 +321,13 @@ fn create(token: &str) -> Operation {
     }
 }
 
-async fn phase(client: &Client, member: &EndpointAddr, clock: &Deadlines, id: Id, expected: Phase) {
+async fn phase(
+    client: &Client,
+    member: &EndpointAddr,
+    clock: &FixtureClock,
+    id: Id,
+    expected: Phase,
+) {
     let end = Instant::now() + CALL;
     loop {
         let Outcome::Instance(row) = control(client, member, Operation::Instance { id }).await
@@ -444,7 +462,7 @@ struct Peers {
 }
 
 async fn contract(
-    clock: &Deadlines,
+    clock: &FixtureClock,
     tasks: &TaskSpawner,
     member: EndpointAddr,
     peers: Peers,
@@ -454,9 +472,9 @@ async fn contract(
     let stranger = endpoint(peers.stranger, &[]).await;
     let enrolled = endpoint(peers.enrolled, &[]).await;
     let substitute = endpoint(peers.substitute, &[]).await;
-    let client = Client::new(operator.clone(), operator.id(), clock.clone()).unwrap();
+    let client = Client::new(operator.clone(), operator.id(), clock.0.clone()).unwrap();
     assert!(
-        matches!(Client::new(enrolled.clone(), operator.id(), clock.clone()), Err(error) if error.code == Code::Unauthorized)
+        matches!(Client::new(enrolled.clone(), operator.id(), clock.0.clone()), Err(error) if error.code == Code::Unauthorized)
     );
     let initial = ready(&client, &member, clock).await;
     let Page::Summary(summary_row) = initial.page else {
@@ -562,13 +580,13 @@ async fn contract(
     for (peer, code) in [(&stranger, 0), (&enrolled, 1), (&substitute, 1)] {
         for op in denied.clone() {
             clock
-                .within(CALL, declined(peer, &member, op, 1, code))
+                .fuse(CALL, declined(peer, &member, op, 1, code))
                 .await
                 .unwrap();
         }
     }
     clock
-        .within(CALL, declined(&operator, &member, denied[2].clone(), 2, 3))
+        .fuse(CALL, declined(&operator, &member, denied[2].clone(), 2, 3))
         .await
         .unwrap();
     assert_eq!(observed(cgroup), before);
@@ -705,7 +723,7 @@ fn pattern(len: usize, seed: usize) -> Vec<u8> {
         .collect()
 }
 
-async fn refuses_handshake(clock: &Deadlines, peer: &Endpoint, call: impl Future<Output = ()>) {
+async fn refuses_handshake(clock: &FixtureClock, peer: &Endpoint, call: impl Future<Output = ()>) {
     let reject = async {
         while let Some(incoming) = peer.accept().await {
             assert!(incoming.await.is_err(), "unexpected successful handshake");
@@ -719,14 +737,14 @@ async fn refuses_handshake(clock: &Deadlines, peer: &Endpoint, call: impl Future
     }
     assert!(
         clock
-            .within(Duration::from_millis(200), &mut reject)
+            .fuse(Duration::from_millis(200), &mut reject)
             .await
             .is_err()
     );
 }
 
 async fn correlation(
-    clock: &Deadlines,
+    clock: &FixtureClock,
     client: &Client,
     operator: PublicKey,
     original: PublicKey,
@@ -743,7 +761,7 @@ async fn correlation(
     // Use a fresh caller, so no previously authenticated direct path is cached.
     let isolated = endpoint(key(), &[]).await;
     let identity = isolated.id();
-    let isolated = Client::new(isolated, identity, clock.clone()).unwrap();
+    let isolated = Client::new(isolated, identity, clock.0.clone()).unwrap();
     refuses_handshake(
         clock,
         &decoy,
@@ -832,7 +850,7 @@ async fn correlation(
             }
         };
         clock
-            .within(CALL, async {
+            .fuse(CALL, async {
                 tokio::join!(respond, call);
             })
             .await

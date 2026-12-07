@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::time::Duration;
 
-use swactor::runtime::{RuntimeConfig, RuntimeParts};
+use swactor::runtime::{Runtime, RuntimeConfig, RuntimeParts};
 use swactor_engine::{Engine, SteppingBackend};
 use swactor_machine::model::{CreateRequest, PlacementError, RootfsId};
 use swactor_machine::protocol::init;
@@ -27,6 +27,7 @@ use super::{
 struct Harness {
     _engine: Engine,
     clock: SteppingBackend,
+    runtime: Runtime,
     service: Service,
     work: NativeWork,
     owner: ServiceOwner,
@@ -34,12 +35,7 @@ struct Harness {
 
 impl Harness {
     fn step(&self) {
-        // Every blocking drain is joined before the next scheduling turn. The
-        // native receipt is an explicit barrier, not a wall-clock sleep.
-        for _ in 0..8 {
-            self.clock.step();
-            self.clock.join_blocking().unwrap();
-        }
+        drain(&self.clock, &self.runtime);
     }
 
     fn budget(&self) -> Budget {
@@ -66,20 +62,36 @@ impl Harness {
 
     fn shutdown(self) {
         drop(self.owner);
-        self.clock.step();
-        self.clock.join_blocking().unwrap();
+        drain(&self.clock, &self.runtime);
     }
 }
 
-fn start(
-    engine: Engine,
-    clock: SteppingBackend,
-    tasks: &swactor_engine::TaskSpawner,
-    ledger: Ledger,
-    fixture: Fixture,
-    limits: Limits,
-) -> Harness {
-    let mut harness = start_unfenced(engine, clock, tasks, ledger, fixture, limits);
+// A joined ledger operation can produce another actor transition. Stop on an
+// actual idle turn after all previously submitted blocking I/O has returned.
+fn drain(clock: &SteppingBackend, runtime: &Runtime) {
+    let busy_ticks = || {
+        runtime
+            .metrics()
+            .workers
+            .iter()
+            .map(|w| w.busy_ticks)
+            .sum::<u64>()
+    };
+    let mut previous = busy_ticks();
+    for _ in 0..1024 {
+        clock.step();
+        clock.join_blocking().unwrap();
+        let now = busy_ticks();
+        if now == previous {
+            return;
+        }
+        previous = now;
+    }
+    panic!("service did not reach an idle turn");
+}
+
+fn start(ledger: Ledger, fixture: Fixture, limits: Limits) -> Harness {
+    let mut harness = start_unfenced(ledger, fixture, limits);
     harness.step();
     let fence = harness.work.fence.try_recv().unwrap();
     let meta = fence.metadata();
@@ -88,24 +100,22 @@ fn start(
     harness
 }
 
-fn start_unfenced(
-    engine: Engine,
-    clock: SteppingBackend,
-    tasks: &swactor_engine::TaskSpawner,
-    ledger: Ledger,
-    fixture: Fixture,
-    limits: Limits,
-) -> Harness {
+fn start_unfenced(ledger: Ledger, fixture: Fixture, limits: Limits) -> Harness {
+    let clock = SteppingBackend::new();
+    let parts = RuntimeParts::new(RuntimeConfig::default());
+    let runtime = parts.runtime().clone();
+    let engine = Engine::new(parts, clock.clone()).unwrap();
     let policy = AdmissionPolicy {
         capacity: fixture.host,
         rootfs: fixture.roots.into(),
         pid_limit: 67.try_into().unwrap(),
     };
     let (service, work, owner) =
-        Service::start(&engine.handle(), tasks, ledger, Some(policy), limits).unwrap();
+        Service::start(&runtime, &engine.handle(), ledger, Some(policy), limits).unwrap();
     Harness {
         _engine: engine,
         clock,
+        runtime,
         service,
         work,
         owner,
@@ -149,11 +159,7 @@ fn m01_create_boundaries_preserve_ledger_and_dispatch() {
         let fixture = Fixture::new();
         let offer = fixture.offer(&fixture.cores[..1], ram, workspace);
         let ledger = Ledger::install(directory.path()).unwrap();
-        let clock = SteppingBackend::new();
-        let engine =
-            Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-        let tasks = engine.task_spawner();
-        let mut actor = start(engine, clock, &tasks, ledger, fixture, Limits::default());
+        let mut actor = start(ledger, fixture, Limits::default());
         let db = raw(directory.path());
         let assert_clean = |actor: &mut Harness, before| {
             assert_eq!(metadata(&db), before);
@@ -280,11 +286,7 @@ fn m03_exact_fit_and_overage_with_pending_and_failed_cleanup() {
                 &fixture.offer(&fixture.cores, ram_offer * PAGE, disk_offer * IMAGE),
             )
             .unwrap();
-        let clock = SteppingBackend::new();
-        let engine =
-            Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-        let tasks = engine.task_spawner();
-        let mut actor = start(engine, clock, &tasks, ledger, fixture, Limits::default());
+        let mut actor = start(ledger, fixture, Limits::default());
         let submit = |actor: &Harness, key, cores, ram, disk| {
             let request = super::request("test", cores, ram, disk);
             actor.reply(
@@ -408,13 +410,7 @@ fn m13_all_reserved_capacity_held_refuses_admission_without_a_row_and_keeps_cont
     ledger
         .put_offer(0, &fixture.offer(&fixture.cores, 4 * PAGE, 4 * IMAGE))
         .unwrap();
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
     let mut actor = start(
-        engine,
-        clock,
-        &tasks,
         ledger,
         fixture,
         Limits {
@@ -654,13 +650,7 @@ fn m10_rejected_release_receipt_frees_the_lane_and_allows_explicit_retry() {
     ledger
         .put_offer(0, &fixture.offer(&fixture.cores, 3 * PAGE, 3 * IMAGE))
         .unwrap();
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
     let mut actor = start(
-        engine,
-        clock,
-        &tasks,
         ledger,
         fixture,
         Limits {
@@ -958,13 +948,7 @@ fn m14_settled_setup_rollback_frees_the_lane_and_retries_without_relaunch() {
     ledger
         .put_offer(0, &fixture.offer(&fixture.cores, 3 * PAGE, 3 * IMAGE))
         .unwrap();
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
     let mut actor = start(
-        engine,
-        clock,
-        &tasks,
         ledger,
         fixture,
         Limits {
@@ -1114,13 +1098,7 @@ fn m13_new_work_saturation_does_not_lose_completion_control_or_status() {
     ledger
         .put_offer(0, &fixture.offer(&fixture.cores, 3 * PAGE, 3 * IMAGE))
         .unwrap();
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
     let mut actor = start(
-        engine,
-        clock,
-        &tasks,
         ledger,
         fixture,
         Limits {
@@ -1223,10 +1201,7 @@ fn m11_exec_one_lease_and_output_credit_never_blocks_termination() {
     ledger
         .put_offer(0, &fixture.offer(&fixture.cores, 2 * PAGE, 2 * IMAGE))
         .unwrap();
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
-    let mut actor = start(engine, clock, &tasks, ledger, fixture, Limits::default());
+    let mut actor = start(ledger, fixture, Limits::default());
     let service = actor.service.clone();
     let work = actor.admit("target");
     let id = work.intent().instance_id;
@@ -1358,13 +1333,7 @@ fn m11_exec_owner_loss_releases_only_after_verified_teardown() {
     ledger
         .put_offer(0, &fixture.offer(&fixture.cores, 3 * PAGE, 3 * IMAGE))
         .unwrap();
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
     let mut actor = start(
-        engine,
-        clock,
-        &tasks,
         ledger,
         fixture,
         Limits {
@@ -1507,13 +1476,7 @@ fn m13_elapsed_budget_or_missing_native_owner_never_proves_absence() {
     ledger
         .put_offer(0, &fixture.offer(&fixture.cores, 3 * PAGE, 3 * IMAGE))
         .unwrap();
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
     let mut actor = start(
-        engine,
-        clock,
-        &tasks,
         ledger,
         fixture,
         Limits {
@@ -1564,6 +1527,111 @@ fn m13_elapsed_budget_or_missing_native_owner_never_proves_absence() {
 }
 
 #[test]
+fn init_lost_while_ready_write_is_queued_cannot_establish_readiness() {
+    use swactor_engine::{ActorCompletion, TokioBackend, TokioConfig};
+    use tokio::sync::oneshot;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    let directory = private_tempdir();
+    let fixture = Fixture::new();
+    let mut ledger = Ledger::install(directory.path()).unwrap();
+    ledger
+        .put_offer(0, &fixture.offer(&fixture.cores, PAGE, IMAGE))
+        .unwrap();
+    let policy = AdmissionPolicy {
+        capacity: fixture.host,
+        rootfs: fixture.roots.into(),
+        pid_limit: 67.try_into().unwrap(),
+    };
+    let parts = RuntimeParts::new(RuntimeConfig::default());
+    let runtime = parts.runtime().clone();
+    let backend = TokioBackend::new(TokioConfig {
+        max_blocking_threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let engine = Engine::new(parts, backend).unwrap();
+    let clock = engine.handle();
+    let (service, mut native, owner) =
+        Service::start(&runtime, &clock, ledger, Some(policy), Limits::default()).unwrap();
+    let prepared = ActorCompletion::new();
+    let result = ActorCompletion::new();
+    let (inspect, inspect_rx) = oneshot::channel();
+    let (send_setup, send_status, handle) = (prepared.clone(), result.clone(), clock.clone());
+    engine.task_spawner().spawn(async move {
+        let fence = native.fence.recv().await.unwrap();
+        let meta = fence.metadata();
+        fence.verified(meta.store_id, meta.owner_epoch, Box::new([]));
+        service
+            .recovery()
+            .wait_for(|r| matches!(r, swactor_machine::service::Recovery::Fenced { .. }))
+            .await
+            .unwrap();
+        let budget = || Budget::from_remaining(&handle, LIMIT).unwrap();
+        let id = service
+            .create(budget(), token("lost-before-write"), minimal())
+            .unwrap()
+            .receive()
+            .await
+            .unwrap()
+            .instance_id;
+        assert!(
+            send_setup
+                .complete(native.setup.recv().await.unwrap())
+                .is_ok()
+        );
+        inspect_rx.await.unwrap();
+        let status = service
+            .describe(budget(), id)
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+        owner.shutdown().await.unwrap();
+        assert!(send_status.complete(status).is_ok());
+    });
+    let work = prepared.wait_deadline(LIMIT).expect("setup dispatched");
+    // Occupy the only blocking worker before delivering the native receipt.
+    let entered = ActorCompletion::new();
+    let worker_entered = entered.clone();
+    let (release, hold) = oneshot::channel::<()>();
+    let blocker = clock
+        .blocking_work_sender()
+        .submit_joinable(move || {
+            worker_entered.complete(()).unwrap();
+            let _ = hold.blocking_recv();
+        })
+        .unwrap();
+    entered
+        .wait_deadline(LIMIT)
+        .expect("blocking worker occupied");
+    let init = setup_ready(work, RESOURCES);
+    let limit = Budget::from_remaining(&clock, LIMIT).unwrap();
+    while clock.ownership_snapshot().blocking != 2 {
+        assert!(
+            !limit.remaining(&clock).is_zero(),
+            "setup receipt never submitted its write"
+        );
+        std::thread::yield_now();
+    }
+    // The actor has submitted the write, but SQLite cannot have started it.
+    drop(init);
+    release.send(()).unwrap();
+    blocker.join().unwrap();
+    inspect.send(()).unwrap();
+    let status = result
+        .wait_deadline(LIMIT)
+        .expect("settled readiness receipt");
+    assert_eq!(status.stored.instance.phase, Phase::ShuttingDown);
+    assert_eq!(
+        status.stored.startup_error.as_deref(),
+        Some("setup did not establish verified limits, funded workspace and live matching init"),
+        "the setup itself must fail readiness, not briefly commit Running before a later init-loss event"
+    );
+}
+
+#[test]
 fn m11_init_loss_without_a_command_enters_teardown() {
     let directory = private_tempdir();
     let fixture = Fixture::new();
@@ -1571,10 +1639,7 @@ fn m11_init_loss_without_a_command_enters_teardown() {
     ledger
         .put_offer(0, &fixture.offer(&fixture.cores, PAGE, IMAGE))
         .unwrap();
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
-    let mut actor = start(engine, clock, &tasks, ledger, fixture, Limits::default());
+    let mut actor = start(ledger, fixture, Limits::default());
     let work = actor.admit("init-lost");
     let id: InstanceId = work.intent().instance_id;
     let init = setup_ready(work, RESOURCES);
@@ -1612,10 +1677,7 @@ fn m07_l11_refresh_orders_probes_without_changing_held_allocations() {
         rootfs: fixture.roots.clone().into(),
         pid_limit: 67.try_into().unwrap(),
     };
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    let tasks = engine.task_spawner();
-    let mut actor = start(engine, clock, &tasks, ledger, fixture, Limits::default());
+    let mut actor = start(ledger, fixture, Limits::default());
     let held = actor.admit("already-held");
     let id = held.instance().id;
     let allocation = held.instance().allocation.clone();

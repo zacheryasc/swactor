@@ -9,32 +9,14 @@ fn repository_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn driver_revision(root: &Path) -> String {
-    let mut hash = 0xcbf29ce484222325_u64;
-    for path in [
-        "driver.rs",
-        "timing_policy.rs",
-        "execution_policy.rs",
-        "myelin_time_policy.rs",
-    ] {
-        let source = std::fs::read(root.join("tools/actor-control-flow-lint").join(path))
-            .expect("read compiler policy source");
-        for byte in source {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        }
-    }
-    format!("--cfg=actor_lint_driver_{hash:016x}")
-}
-
 fn cargo_check_command(fixture: &str, extra_args: &[&str]) -> Command {
     let root = repository_root();
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(fixture);
-    // The single contract test visits fixtures serially. Reuse dependency
-    // artifacts, but salt all compilations with every compiler-policy source.
+    // The driver records policy sources in each workspace unit's dep-info.
     let target_dir = root.join("target/actor-control-flow-contracts");
-    let wrapper = root.join("tools/actor-control-flow-lint/rustc-wrapper.py");
+    let wrapper = root.join("tools/actor-control-flow-lint/workspace-rustc.py");
 
     let mut command = Command::new(env!("CARGO"));
     command
@@ -45,7 +27,6 @@ fn cargo_check_command(fixture: &str, extra_args: &[&str]) -> Command {
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_TERM_COLOR", "never")
         .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
-        .env("RUSTFLAGS", driver_revision(&root))
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("MAKEFLAGS");
     command
@@ -148,6 +129,7 @@ fn compiler_policy_contracts() {
                 "OS thread creation",
                 "unapproved timing primitive",
                 "direct timer driving",
+                "generic engine timeout wrapper",
                 "runtime construction or driving",
                 "blocking receive used as a controller",
                 "process creation",
@@ -249,6 +231,11 @@ fn compiler_policy_contracts() {
             &["task-capability minting violation"],
         ),
         (
+            "fail-binary-helper-mint",
+            &["--tests"],
+            &["task-capability minting violation"],
+        ),
+        (
             "fail-minting-function-pointer",
             &[],
             &["task-capability minting violation"],
@@ -300,7 +287,10 @@ fn compiler_policy_contracts() {
         (
             "fail-actor-message",
             &[],
-            &["incoming-message type must not carry TaskSpawner"],
+            &[
+                "incoming-message type must not carry TaskSpawner",
+                "actor timer relay",
+            ],
         ),
         (
             "fail-actor-nested-message",
@@ -355,6 +345,7 @@ fn compiler_policy_contracts() {
         ("pass-actor-domain", &[][..]),
         ("pass-execution-owner", &[][..]),
         ("pass-binary-root", &[][..]),
+        ("pass-binary-root", &["--tests"][..]),
         ("pass-diagnostic-writer", &[][..]),
         ("pass-test-composition", &["--tests"][..]),
         ("pass-test-wait", &["--tests"][..]),

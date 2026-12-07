@@ -19,9 +19,9 @@ use swactor_machine::store::Ledger;
 use tokio::sync::oneshot;
 
 use super::{
-    Command, Connection, Deadlines, Duration, Engine, FIXTURE, Instant, Ipv4Addr, JOURNAL, MEMBER,
-    OpenFlags, Path, PublicKey, RAM, RuntimeParts, STORE, TokioBackend, TokioConfig, WORKSPACE,
-    command_output, fs, require_vm, stage_identity, systemctl,
+    Command, Connection, Duration, Engine, FIXTURE, FixtureClock, Instant, Ipv4Addr, JOURNAL,
+    MEMBER, OpenFlags, Path, PublicKey, RAM, RuntimeParts, STORE, TokioBackend, TokioConfig,
+    WORKSPACE, command_output, fs, require_vm, stage_identity, systemctl,
 };
 
 const MODE: &str = "resources-browser";
@@ -165,7 +165,6 @@ fn two_member_browser_fixture() {
         .parse()
         .unwrap();
     let parts = RuntimeParts::new(Default::default());
-    let runtime = parts.runtime().clone();
     let engine = Engine::new(
         parts,
         TokioBackend::new(TokioConfig {
@@ -175,7 +174,7 @@ fn two_member_browser_fixture() {
         .unwrap(),
     )
     .unwrap();
-    let clock = Deadlines::new(&runtime, engine.handle()).unwrap();
+    let clock = FixtureClock(engine.handle());
     let tasks = engine.task_spawner();
     let receive = ActorCompletion::new();
     let send = receive.clone();
@@ -543,7 +542,7 @@ impl WorkspacePause {
         let clock = api.clock.clone();
         pidfd_send_signal(&process, Signal::STOP).unwrap();
         api.tasks.spawn(async move {
-            let _ = clock.within(WORKSPACE_PAUSE_LIMIT, wait).await;
+            let _ = clock.fuse(WORKSPACE_PAUSE_LIMIT, wait).await;
             let _ = report.complete(pidfd_send_signal(&process, Signal::CONT));
         });
         let pause = Self {
@@ -817,7 +816,7 @@ fn member_path(node: PublicKey) -> String {
 
 struct FixtureApi<'a> {
     tasks: &'a TaskSpawner,
-    clock: Deadlines,
+    clock: FixtureClock,
     origin: String,
     cookie: String,
     csrf: String,
@@ -831,20 +830,11 @@ impl<'a> FixtureApi<'a> {
                 return item;
             }
             assert!(Instant::now() < end, "fixture deadline waiting for {what}");
-            let clock = self.clock.clone();
-            let waited = ActorCompletion::new();
-            let done = waited.clone();
-            self.tasks.spawn(async move {
-                let _ = clock
-                    .within(Duration::from_millis(100), std::future::pending::<()>())
-                    .await;
-                let _ = done.complete(());
-            });
-            waited.wait_deadline(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
-    fn connect(port: u16, tasks: &'a TaskSpawner, clock: Deadlines) -> Self {
+    fn connect(port: u16, tasks: &'a TaskSpawner, clock: FixtureClock) -> Self {
         let mut api = Self {
             tasks,
             clock,

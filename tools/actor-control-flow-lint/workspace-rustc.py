@@ -22,11 +22,12 @@ def main() -> None:
 
     real_rustc = sys.argv[1]
     rustc_args = sys.argv[2:]
-    root = Path(__file__).resolve().parents[2]
-    source = Path(__file__).with_name("driver.rs")
-    policy = Path(__file__).with_name("timing_policy.rs")
-    execution_policy = Path(__file__).with_name("execution_policy.rs")
-    myelin_time_policy = Path(__file__).with_name("myelin_time_policy.rs")
+    wrapper = Path(__file__).resolve()
+    root = wrapper.parents[2]
+    source = wrapper.with_name("driver.rs")
+    inputs = (wrapper, source, *(wrapper.with_name(name) for name in (
+        "execution_policy.rs", "timing_policy.rs", "myelin_time_policy.rs",
+    )))
     target_root = Path(os.environ.get("CARGO_TARGET_DIR", root / "target"))
     if not target_root.is_absolute():
         target_root = root / target_root
@@ -54,9 +55,7 @@ def main() -> None:
         fail(f"cannot inspect pinned rustc: {error}")
 
     digest = hashlib.sha256(
-        source.read_bytes() + b"\0" + policy.read_bytes() + b"\0"
-        + execution_policy.read_bytes() + b"\0" + myelin_time_policy.read_bytes()
-        + b"\0" + version.encode()
+        b"\0".join(path.read_bytes() for path in inputs) + b"\0" + version.encode()
     ).hexdigest()[:20]
     driver = cache / f"driver-{digest}"
     lock_path = cache / "build.lock"
@@ -90,6 +89,7 @@ def main() -> None:
     test_build = "--test" in rustc_args
     child_env = os.environ.copy()
     child_env["MYELIN_ACTOR_LINT_PACKAGE"] = package
+    child_env["SWACTOR_POLICY_INPUTS"] = os.pathsep.join(map(str, inputs))
     if test_build:
         child_env["MYELIN_ACTOR_LINT_TEST_BUILD"] = "1"
     else:

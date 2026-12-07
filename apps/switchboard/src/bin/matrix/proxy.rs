@@ -45,7 +45,7 @@ pub(super) async fn request(
         }
         Ok::<_, io::Error>(result)
     };
-    let rejection = match super::io_deadline(clock, HEADER_TIMEOUT, handshake).await {
+    let rejection = match clock.timeout(HEADER_TIMEOUT, handshake).await {
         Ok(Ok(Ok(()))) => return Ok(socket),
         Ok(Ok(Err(rejection))) => rejection,
         Ok(Err(error)) => return Err(error.into()),

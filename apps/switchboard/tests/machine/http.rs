@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::{
-    CALL, Call, Client, Connection, Deadlines, Endpoint, EndpointAddr, ExecEvent, Id, Ipv4Addr,
+    CALL, Call, Client, Connection, Endpoint, EndpointAddr, ExecEvent, FixtureClock, Id, Ipv4Addr,
     Observed, OpenFlags, Operation, Outcome, Path, Phase, PublicKey, RAM, Request, Response, STORE,
     TaskSpawner, WORKSPACE, address, create, endpoint, key, observed, phase, systemctl, tick, wire,
 };
@@ -28,7 +28,7 @@ const AUTHORIZATION: &str = "/api/switchboard/authorization";
 const EXACT_RAM: i64 = (1_i64 << 53) + 3;
 
 pub(super) async fn contract(
-    clock: &Deadlines,
+    clock: &FixtureClock,
     tasks: &TaskSpawner,
     operator: &Endpoint,
     client: &Client,
@@ -82,7 +82,7 @@ pub(super) async fn contract(
         })
         .await;
     }
-    let wrong_operator = Client::new(enrolled.clone(), enrolled.id(), clock.clone()).unwrap();
+    let wrong_operator = Client::new(enrolled.clone(), enrolled.id(), clock.0.clone()).unwrap();
     {
         let browser = dashboard(Ipv4Addr::LOCALHOST, &auth, &wrong_operator, clock, tasks).await;
         let session = browser.authorize().await;
@@ -145,7 +145,7 @@ async fn dashboard<'a>(
     bind: Ipv4Addr,
     auth: &BrowserAuth,
     client: &Client,
-    clock: &'a Deadlines,
+    clock: &'a FixtureClock,
     tasks: &TaskSpawner,
 ) -> Browser<'a> {
     let dashboard = DashboardHandle::new(DashboardConfig {
@@ -156,12 +156,12 @@ async fn dashboard<'a>(
     let routes = auth.routes().merge(machine_control::routes(
         auth.clone(),
         Some(client.clone()),
-        clock.clone(),
+        clock.0.clone(),
         None,
     ));
     dashboard.spawn_with_plugins(tasks, vec![DashboardPlugin::new(routes)]);
     let bound = clock
-        .within(CALL, dashboard.wait_until_ready())
+        .fuse(CALL, dashboard.wait_until_ready())
         .await
         .unwrap()
         .unwrap();
@@ -174,7 +174,7 @@ async fn dashboard<'a>(
 }
 
 struct Browser<'a> {
-    clock: &'a Deadlines,
+    clock: &'a FixtureClock,
     address: SocketAddr,
     dashboard: DashboardHandle,
 }
@@ -257,7 +257,7 @@ impl Browser<'_> {
     ) -> Reply {
         let bytes = self
             .clock
-            .within(HTTP_CALL, async {
+            .fuse(HTTP_CALL, async {
                 let mut stream = self.open_request(method, path, headers, body, len).await;
                 let mut response = Vec::new();
                 stream.read_to_end(&mut response).await.unwrap();
@@ -377,7 +377,7 @@ fn create_body(token: &str) -> Value {
 }
 
 async fn no_machine_session(
-    clock: &Deadlines,
+    clock: &FixtureClock,
     peer: &Endpoint,
     scenario: impl Future<Output = ()>,
 ) {
@@ -390,7 +390,7 @@ async fn no_machine_session(
     }
     assert!(
         clock
-            .within(Duration::from_millis(200), incoming)
+            .fuse(Duration::from_millis(200), incoming)
             .await
             .is_err(),
         "late machine session"
@@ -653,7 +653,7 @@ async fn live_cursor(
     assert_eq!(
         browser
             .clock
-            .within(CALL, exec.next())
+            .fuse(CALL, exec.next())
             .await
             .unwrap()
             .unwrap(),
@@ -690,7 +690,7 @@ async fn live_cursor(
     drop(exec);
     let settled = browser
         .clock
-        .within(CALL, async {
+        .fuse(CALL, async {
             loop {
                 let state = browser
                     .request("GET", &instance_route, reads, None)
@@ -736,7 +736,7 @@ enum Cut {
 struct PausedWorkspace(OwnedFd);
 
 impl PausedWorkspace {
-    async fn new(clock: &Deadlines) -> Self {
+    async fn new(clock: &FixtureClock) -> Self {
         let value = systemctl(&[
             "show",
             "-p",
@@ -748,7 +748,7 @@ impl PausedWorkspace {
         let guard = Self(pidfd_open(pid, PidfdFlags::empty()).unwrap());
         pidfd_send_signal(&guard.0, Signal::STOP).unwrap();
         clock
-            .within(CALL, async {
+            .fuse(CALL, async {
                 loop {
                     let status =
                         std::fs::read_to_string(format!("/proc/{}/status", pid.as_raw_pid()))
@@ -866,7 +866,7 @@ async fn ambiguous_create(
     };
     let (response, (original, committed)) = browser
         .clock
-        .within(HTTP_CALL, async {
+        .fuse(HTTP_CALL, async {
             tokio::join!(
                 browser.request("POST", &route, headers, Some(&body)),
                 relay_once
@@ -920,7 +920,7 @@ async fn ambiguous_create(
     };
     let (response, resolved) = browser
         .clock
-        .within(HTTP_CALL, async {
+        .fuse(HTTP_CALL, async {
             tokio::join!(
                 browser.request("POST", &route, headers, Some(&body)),
                 relay_replay
@@ -1027,7 +1027,7 @@ async fn wait_phase(
     let route = path(node, &format!("instances/{id}"));
     browser
         .clock
-        .within(CALL, async {
+        .fuse(CALL, async {
             loop {
                 let status = browser
                     .request("GET", &route, headers, None)

@@ -4,10 +4,11 @@ use std::future::{Future, pending};
 use std::io;
 use std::time::Duration;
 
+use swactor_engine::{EngineHandle, Timer};
 use swactor_process::{ProcessOutput, ProcessOutputStream, ProcessStdin};
 use tokio::sync::{mpsc, watch};
 
-use super::{Guest, Launcher, StartDeadline};
+use super::{Guest, Launcher};
 use crate::linux::{host::Diagnostic, init::KILL_SETTLEMENT_LIMIT};
 use crate::protocol::{
     Decoder, MAX_CONTROL_FRAME,
@@ -114,12 +115,15 @@ async fn run(
     command: CommandId,
     cancel: watch::Receiver<bool>,
 ) -> Result<ExecEnd, Diagnostic> {
+    let limit = launcher.timing.startup;
+    let budget = Budget::from_remaining(&launcher.clock, limit).map_err(failure)?;
     let mut state = Command {
-        deadline: Some(deadline(
-            launcher,
-            launcher.timing.startup,
-            "waiting for Exec start",
-        )?),
+        deadline: Some(Deadline {
+            budget,
+            timer: launcher.clock.timer(budget.remaining(&launcher.clock)),
+            limit,
+            stage: "waiting for Exec start",
+        }),
         cancel,
         cancelling: false,
         cancel_sent: false,
@@ -138,7 +142,7 @@ async fn run(
     // command before these bytes arrive, and the write owns an ordered slot.
     tokio::select! {
         biased;
-        error = expired(state.deadline.as_ref()) => return Err(error),
+        error = expired(&launcher.clock, state.deadline.as_mut()) => return Err(error),
         written = input.write_all(bytes) => written.map_err(failure)?,
     }
 
@@ -170,7 +174,9 @@ async fn run(
             loop {
                 // Keep draining process observations while its stdin writer is
                 // in progress. Do not restart a possibly accepted write.
-                let event = state.next(reader, work, write.as_mut(), false).await?;
+                let event = state
+                    .next(&launcher.clock, reader, work, write.as_mut(), false)
+                    .await?;
                 if matches!(event, Event::Written) {
                     break;
                 }
@@ -179,7 +185,9 @@ async fn run(
                 }
             }
         } else {
-            let event = state.next(reader, work, pending(), true).await?;
+            let event = state
+                .next(&launcher.clock, reader, work, pending(), true)
+                .await?;
             if let Some(end) = state.observe(launcher, event)? {
                 return Ok(end);
             }
@@ -199,29 +207,26 @@ fn encode(
     Ok(bytes.into())
 }
 
-type Deadline = (StartDeadline, Duration, &'static str);
-
-fn deadline(
-    launcher: &Launcher,
-    duration: Duration,
+// Only command startup and explicit cancellation have acknowledgment deadlines.
+// A running command can be silent indefinitely.
+struct Deadline {
+    budget: Budget,
+    timer: Timer,
+    limit: Duration,
     stage: &'static str,
-) -> Result<Deadline, Diagnostic> {
-    let budget = Budget::from_remaining(&launcher.clock, duration).map_err(failure)?;
-    Ok((launcher.deadline(budget), duration, stage))
 }
 
-async fn expired(deadline: Option<&Deadline>) -> Diagnostic {
+async fn expired(clock: &EngineHandle, deadline: Option<&mut Deadline>) -> Diagnostic {
     let Some(deadline) = deadline else {
         return pending().await;
     };
-    let (clock, _, _) = deadline;
-    if !clock.budget.remaining(&clock.clock).is_zero() {
-        clock.expiry.notified().await;
+    if !deadline.budget.remaining(clock).is_zero() {
+        (&mut deadline.timer).await;
     }
     too_late(deadline)
 }
 
-fn too_late((_, limit, stage): &Deadline) -> Diagnostic {
+fn too_late(Deadline { limit, stage, .. }: &Deadline) -> Diagnostic {
     failure(format_args!(
         "{stage}: {} ms deadline elapsed without guest settlement",
         limit.as_millis()
@@ -249,6 +254,7 @@ enum Event {
 impl Command {
     async fn next(
         &mut self,
+        clock: &EngineHandle,
         reader: &mut Reader<'_>,
         work: &ExecWork,
         write: impl Future<Output = io::Result<()>>,
@@ -256,7 +262,7 @@ impl Command {
     ) -> Result<Event, Diagnostic> {
         tokio::select! {
             biased;
-            error = expired(self.deadline.as_ref()) => Err(error),
+            error = expired(clock, self.deadline.as_mut()) => Err(error),
             changed = self.cancel.changed(), if !self.cancelling => {
                 if changed.is_err() || *self.cancel.borrow_and_update() {
                     Ok(Event::Cancel)
@@ -275,8 +281,8 @@ impl Command {
         launcher: &Launcher,
         event: Event,
     ) -> Result<Option<ExecEnd>, Diagnostic> {
-        if let Some(deadline @ (clock, _, _)) = &self.deadline
-            && clock.budget.remaining(&clock.clock).is_zero()
+        if let Some(deadline) = &self.deadline
+            && deadline.budget.remaining(&launcher.clock).is_zero()
         {
             return Err(too_late(deadline));
         }
@@ -287,11 +293,13 @@ impl Command {
                 let limit = launcher.timing.cancellation_grace
                     + KILL_SETTLEMENT_LIMIT
                     + launcher.timing.startup;
-                self.deadline = Some(deadline(
-                    launcher,
+                let budget = Budget::from_remaining(&launcher.clock, limit).map_err(failure)?;
+                self.deadline = Some(Deadline {
+                    budget,
+                    timer: launcher.clock.timer(budget.remaining(&launcher.clock)),
                     limit,
-                    "waiting for Exec cancellation cleanup",
-                )?);
+                    stage: "waiting for Exec cancellation cleanup",
+                });
             }
             Event::Payload(chunk) => self.received = chunk,
             Event::End(end) => return Ok(Some(end)),

@@ -15,11 +15,12 @@ use axum::routing::{get, post, put};
 use dashboard::{DashboardPlugin, PluginPage};
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
+use swactor_engine::EngineHandle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::browser_auth::BrowserAuth;
 use crate::machine::wire::{Code, Failure, Operation, Outcome};
-use crate::machine::{Call, Client, Deadlines};
+use crate::machine::{Call, Client};
 
 mod dto;
 mod exec;
@@ -32,7 +33,7 @@ type HttpResult<T = Response> = Result<T, HttpError>;
 pub fn routes(
     auth: BrowserAuth,
     client: Option<Client>,
-    deadlines: Deadlines,
+    clock: EngineHandle,
     relay: Option<RelayUrl>,
 ) -> Router {
     Router::new()
@@ -60,7 +61,7 @@ pub fn routes(
         .with_state(Arc::new(Api {
             auth,
             client,
-            deadlines,
+            clock,
             relay,
             inspect: Arc::new(Semaphore::new(8)),
             mutate: Arc::new(Semaphore::new(8)),
@@ -150,7 +151,7 @@ fn auth_error((status, detail): (StatusCode, &'static str)) -> HttpError {
 struct Api {
     auth: BrowserAuth,
     client: Option<Client>,
-    deadlines: Deadlines,
+    clock: EngineHandle,
     relay: Option<RelayUrl>,
     inspect: Arc<Semaphore>,
     mutate: Arc<Semaphore>,
@@ -203,7 +204,7 @@ impl Api {
             api: self,
             client,
             node,
-            deadline: self.deadlines.clock().now().to_instant() + CALL_BUDGET,
+            deadline: self.clock.now().to_instant() + CALL_BUDGET,
             permit,
         })
     }
@@ -212,7 +213,7 @@ impl Api {
 impl Invocation<'_> {
     fn remaining(&self) -> Duration {
         self.deadline
-            .saturating_duration_since(self.api.deadlines.clock().now().to_instant())
+            .saturating_duration_since(self.api.clock.now().to_instant())
     }
 
     fn validate<T>(&self, parsed: Result<T, &'static str>) -> HttpResult<T> {
@@ -253,10 +254,14 @@ impl Invocation<'_> {
         {
             return Err(HttpError::too_large().at(self.node));
         }
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return Err(HttpError::deadline().at(self.node));
+        }
         let bytes = self
             .api
-            .deadlines
-            .within(self.remaining(), to_bytes(request.into_body(), limit))
+            .clock
+            .timeout(remaining, to_bytes(request.into_body(), limit))
             .await
             .map_err(|_| HttpError::deadline().at(self.node))?
             .map_err(|error| {

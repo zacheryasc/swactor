@@ -4,18 +4,19 @@ use iroh::endpoint::{
     ConnectError, ConnectingError, Connection, ConnectionError, Endpoint, RecvStream, SendStream,
 };
 use iroh::{EndpointAddr, PublicKey};
+use swactor_engine::EngineHandle;
 
 use super::wire::{
     self, Code, ExecEvent, ExecKey, Failure, Key, Operation, Outcome, Page, Section,
 };
-use super::{BUSY, CLOSE_TIMEOUT, DENIED, Deadlines, MAX_BUDGET, UNSUPPORTED, expect_fin, failure};
+use super::{BUSY, CLOSE_TIMEOUT, DENIED, MAX_BUDGET, UNSUPPORTED, expect_fin, failure};
 
 /// The endpoint must possess the operator identity. The caller supplies the
 /// selected full node ID (and optional address hints), not a display name.
 #[derive(Clone)]
 pub struct Client {
     endpoint: Endpoint,
-    deadlines: Deadlines,
+    clock: EngineHandle,
 }
 
 pub enum Call {
@@ -27,7 +28,7 @@ impl Client {
     pub fn new(
         endpoint: Endpoint,
         operator: PublicKey,
-        deadlines: Deadlines,
+        clock: EngineHandle,
     ) -> Result<Self, Failure> {
         if endpoint.id() != operator {
             return Err(failure(
@@ -35,10 +36,7 @@ impl Client {
                 "pinned operator endpoint required",
             ));
         }
-        Ok(Self {
-            endpoint,
-            deadlines,
-        })
+        Ok(Self { endpoint, clock })
     }
 
     pub async fn call(
@@ -48,7 +46,10 @@ impl Client {
         budget: Duration,
     ) -> Result<Call, Failure> {
         let budget = budget.min(MAX_BUDGET);
-        let started = self.deadlines.clock().now().to_instant();
+        if budget.is_zero() {
+            return Err(deadline_failure(false));
+        }
+        let started = self.clock.now().to_instant();
         let peer = target.id;
         let key = Key {
             member: *peer.as_bytes(),
@@ -56,8 +57,8 @@ impl Client {
         };
         let mut submitted = false;
         let result = self
-            .deadlines
-            .within(
+            .clock
+            .timeout(
                 budget,
                 self.exchange(target, key, operation, started + budget, &mut submitted),
             )
@@ -95,8 +96,7 @@ impl Client {
             stream: send,
             finished: false,
         };
-        let remaining =
-            deadline.saturating_duration_since(self.deadlines.clock().now().to_instant());
+        let remaining = deadline.saturating_duration_since(self.clock.now().to_instant());
         let remaining_ms = remaining.as_millis() as u32;
         if remaining_ms == 0 {
             return Err(deadline_failure(false));
@@ -148,7 +148,7 @@ impl Client {
                     epoch,
                     sequence,
                 },
-                deadlines: self.deadlines.clone(),
+                clock: self.clock.clone(),
                 done: false,
             }));
         }
@@ -265,7 +265,7 @@ pub struct Exec {
     connection: Session,
     recv: RecvStream,
     key: ExecKey,
-    deadlines: Deadlines,
+    clock: EngineHandle,
     done: bool,
 }
 
@@ -294,8 +294,8 @@ impl Exec {
             return Err(lost(true, "machine Exec stream identity mismatch"));
         }
         if matches!(&frame.event, ExecEvent::Terminal(_)) {
-            self.deadlines
-                .within(CLOSE_TIMEOUT, expect_fin(&mut self.recv))
+            self.clock
+                .timeout(CLOSE_TIMEOUT, expect_fin(&mut self.recv))
                 .await
                 .map_err(|_| lost(true, "machine Exec ended without FIN"))?
                 .map_err(|error| lost(true, error.to_string()))?;
