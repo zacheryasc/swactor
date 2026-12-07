@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use data_plane::arena::{ArenaConfig, ArenaManager, NodeId};
-use data_plane::byte_ring::{ByteRingSpec, RecordKind, Role, attach, install};
+use data_plane::byte_ring::{ByteRingSpec, Endpoint, RecordKind, Role, attach, install};
 use data_plane::namespace::StreamIncarnation;
 use data_plane::stream_transport::{
     LocalStreamTransport, StreamSinkRequest, StreamSourceRequest, StreamTransport,
@@ -118,6 +118,19 @@ fn local_transport_preserves_order_backpressure_and_eof() {
         reader.recv_record().expect("read eof"),
         Some((RecordKind::Eof, Vec::new()))
     );
+    transport.terminate(incarnation);
+    transport.sink_progress(incarnation);
+    for events in [&source_events, &sink_events] {
+        let events = events.0.lock();
+        assert_eq!(events.last(), Some(&StreamTransportEvent::Quiesced));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == StreamTransportEvent::Quiesced)
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -204,6 +217,170 @@ fn local_transport_fault_reports_quiescence_once_and_releases_endpoints() {
         Some((RecordKind::Data, b"payload".to_vec()))
     );
     transport.terminate(incarnation);
+}
+
+fn pair(arena: &mut ArenaManager, request_id: u64) -> (Endpoint, Endpoint) {
+    let ring = install(
+        arena,
+        ByteRingSpec {
+            capacity: 64,
+            generation: 1,
+            alignment: 64,
+            request_id,
+        },
+    )
+    .unwrap();
+    (
+        attach(arena, ring, Role::Producer).unwrap(),
+        attach(arena, ring, Role::Consumer).unwrap(),
+    )
+}
+
+struct Callback<F>(F);
+
+impl<F: Fn(StreamTransportEvent) + Send + Sync + 'static> StreamTransportNotifier for Callback<F> {
+    fn notify(&self, event: StreamTransportEvent) {
+        self.0(event);
+    }
+}
+
+#[test]
+fn reentrant_terminate_cannot_overtake_committed_notifications() {
+    use StreamTransportEvent::{CapacityAvailable, DataAvailable, Quiesced, Ready};
+
+    let mut memory = arena(4);
+    let (mut writer, source) = pair(&mut memory, 1);
+    let (sink, mut reader) = pair(&mut memory, 2);
+    writer.send_record(RecordKind::Data, b"published").unwrap();
+    let incarnation = StreamIncarnation {
+        authority_epoch: 1,
+        revision: 1,
+    };
+    let transport = Arc::new(LocalStreamTransport::new());
+    let from_callback = Arc::downgrade(&transport);
+    let source_events = Arc::new(Events::default());
+    let observed = source_events.clone();
+    let sink_events = Arc::new(Events::default());
+    transport
+        .install_sink(StreamSinkRequest {
+            incarnation,
+            endpoint: sink,
+            notifier: sink_events.clone(),
+        })
+        .unwrap();
+    transport
+        .install_source(StreamSourceRequest {
+            incarnation,
+            peer: transport.descriptor().unwrap(),
+            endpoint: source,
+            notifier: Arc::new(Callback(move |event| {
+                let ready = event == Ready;
+                observed.notify(event);
+                if ready {
+                    from_callback.upgrade().unwrap().terminate(incarnation);
+                }
+            })),
+        })
+        .unwrap();
+    assert_eq!(
+        reader.recv_record().unwrap(),
+        Some((RecordKind::Data, b"published".to_vec()))
+    );
+    assert_eq!(*source_events.0.lock(), [Ready, CapacityAvailable, Quiesced]);
+    assert_eq!(*sink_events.0.lock(), [Ready, DataAvailable, Quiesced]);
+}
+
+#[test]
+fn reinstall_while_old_termination_is_delivering_quiescence() {
+    use StreamTransportEvent::{CapacityAvailable, DataAvailable, Quiesced, Ready};
+
+    let engine = swactor_engine::Engine::new(
+        swactor::runtime::RuntimeParts::new(swactor::config::RuntimeConfig::default()),
+        swactor_engine::TokioBackend::new(swactor_engine::TokioConfig::default()).unwrap(),
+    )
+    .unwrap();
+    let mut old_memory = arena(5);
+    let (_, old_source) = pair(&mut old_memory, 1);
+    let (old_sink, _) = pair(&mut old_memory, 2);
+    let incarnation = StreamIncarnation {
+        authority_epoch: 1,
+        revision: 1,
+    };
+    let transport = Arc::new(LocalStreamTransport::new());
+    let old_sink_events = Arc::new(Events::default());
+    transport
+        .install_sink(StreamSinkRequest {
+            incarnation,
+            endpoint: old_sink,
+            notifier: old_sink_events.clone(),
+        })
+        .unwrap();
+    let (entered, quiesced) = std::sync::mpsc::sync_channel(0);
+    let (resume, paused) = std::sync::mpsc::sync_channel(0);
+    let paused = Mutex::new(paused);
+    let old_source_events = Arc::new(Events::default());
+    let observed = old_source_events.clone();
+    transport
+        .install_source(StreamSourceRequest {
+            incarnation,
+            peer: transport.descriptor().unwrap(),
+            endpoint: old_source,
+            notifier: Arc::new(Callback(move |event| {
+                let terminal = event == Quiesced;
+                observed.notify(event);
+                if terminal {
+                    entered.send(()).unwrap();
+                    paused.lock().recv().unwrap();
+                }
+            })),
+        })
+        .unwrap();
+    let terminating = transport.clone();
+    let worker = engine
+        .handle()
+        .blocking_work_sender()
+        .submit_joinable(move || terminating.terminate(incarnation))
+        .unwrap();
+    quiesced.recv().unwrap();
+    assert!(!transport.source_has_capacity(incarnation));
+    assert!(!transport.sink_has_data(incarnation));
+    // The first Quiesced already permits reclaiming the old mapping even
+    // though the old termination call is still inside user code.
+    drop(old_memory);
+    let mut replacement = arena(6);
+    let (mut writer, source) = pair(&mut replacement, 1);
+    let (sink, mut reader) = pair(&mut replacement, 2);
+    let source_events = Arc::new(Events::default());
+    let sink_events = Arc::new(Events::default());
+    transport
+        .install_source(StreamSourceRequest {
+            incarnation,
+            peer: transport.descriptor().unwrap(),
+            endpoint: source,
+            notifier: source_events.clone(),
+        })
+        .unwrap();
+    transport
+        .install_sink(StreamSinkRequest {
+            incarnation,
+            endpoint: sink,
+            notifier: sink_events.clone(),
+        })
+        .unwrap();
+    resume.send(()).unwrap();
+    worker.join().unwrap();
+    writer.send_record(RecordKind::Data, b"replacement").unwrap();
+    transport.source_progress(incarnation);
+    assert_eq!(
+        reader.recv_record().unwrap(),
+        Some((RecordKind::Data, b"replacement".to_vec()))
+    );
+    transport.terminate(incarnation);
+    transport.terminate(incarnation);
+    assert_eq!(*old_source_events.0.lock(), [Ready, Quiesced]);
+    assert_eq!(*old_sink_events.0.lock(), [Ready, Quiesced]);
+    assert_eq!(*source_events.0.lock(), [Ready, CapacityAvailable, Quiesced]);
+    assert_eq!(*sink_events.0.lock(), [Ready, DataAvailable, Quiesced]);
 }
 
 #[test]

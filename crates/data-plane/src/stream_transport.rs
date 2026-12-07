@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::byte_ring::{Endpoint, FlowError};
@@ -58,27 +58,70 @@ pub trait StreamTransport: Send + Sync + 'static {
     fn terminate(&self, incarnation: StreamIncarnation);
 }
 
-struct LocalSource {
-    endpoint: Endpoint,
-    notifier: Arc<dyn StreamTransportNotifier>,
+#[derive(Default)]
+struct LocalPort {
+    // Quiescence drops the endpoint but keeps its notifier for final delivery.
+    endpoint: Option<Endpoint>,
+    notifier: Option<Arc<dyn StreamTransportNotifier>>,
 }
 
-struct LocalSink {
-    endpoint: Endpoint,
-    notifier: Arc<dyn StreamTransportNotifier>,
+// Ready can only precede progress, and fault/quiescence can only follow it.
+// Counting identical progress pairs preserves every wake without growing a
+// notification queue when a concurrent or reentrant callback is slow.
+#[derive(Default, PartialEq)]
+struct LocalEvents {
+    ready: bool,
+    progress: usize,
+    fault: Option<String>,
+    quiesced: bool,
 }
 
 #[derive(Default)]
 struct LocalTransfer {
-    source: Option<LocalSource>,
-    sink: Option<LocalSink>,
+    source: LocalPort,
+    sink: LocalPort,
     ready: bool,
+    retired: bool,
+    publishing: bool,
+    pending: LocalEvents,
 }
 
-#[derive(Default)]
-struct LocalState {
-    transfers: BTreeMap<StreamIncarnation, LocalTransfer>,
+impl LocalTransfer {
+    fn publish(mut state: MutexGuard<'_, Self>) {
+        if state.publishing || state.pending == LocalEvents::default() {
+            return;
+        }
+        state.publishing = true;
+        let (source, sink) = (state.source.notifier.clone(), state.sink.notifier.clone());
+        while state.pending != LocalEvents::default() {
+            let events = std::mem::take(&mut state.pending);
+            MutexGuard::unlocked(&mut state, || {
+                if let (Some(source), Some(sink)) = (&source, &sink) {
+                    if events.ready {
+                        source.notify(StreamTransportEvent::Ready);
+                        sink.notify(StreamTransportEvent::Ready);
+                    }
+                    for _ in 0..events.progress {
+                        source.notify(StreamTransportEvent::CapacityAvailable);
+                        sink.notify(StreamTransportEvent::DataAvailable);
+                    }
+                    if let Some(reason) = events.fault {
+                        source.notify(StreamTransportEvent::Fault(reason.clone()));
+                        sink.notify(StreamTransportEvent::Fault(reason));
+                    }
+                }
+                if events.quiesced {
+                    for notifier in [&source, &sink].into_iter().flatten() {
+                        notifier.notify(StreamTransportEvent::Quiesced);
+                    }
+                }
+            });
+        }
+        state.publishing = false;
+    }
 }
+
+type TransferSlot = Arc<Mutex<LocalTransfer>>;
 
 static NEXT_LOCAL_TRANSPORT: AtomicU64 = AtomicU64::new(1);
 
@@ -87,7 +130,7 @@ static NEXT_LOCAL_TRANSPORT: AtomicU64 = AtomicU64::new(1);
 /// the destination ring spans; no payload-sized staging allocation exists.
 pub struct LocalStreamTransport {
     id: u64,
-    state: Mutex<LocalState>,
+    transfers: Mutex<BTreeMap<StreamIncarnation, TransferSlot>>,
 }
 
 impl Default for LocalStreamTransport {
@@ -100,31 +143,74 @@ impl LocalStreamTransport {
     pub fn new() -> Self {
         Self {
             id: NEXT_LOCAL_TRANSPORT.fetch_add(1, Ordering::Relaxed),
-            state: Mutex::new(LocalState::default()),
+            transfers: Mutex::new(BTreeMap::new()),
         }
     }
 
-    fn drive(&self, incarnation: StreamIncarnation) {
-        let mut notifications = Vec::new();
+    fn lookup(&self, incarnation: StreamIncarnation) -> Option<TransferSlot> {
+        self.transfers.lock().get(&incarnation).cloned()
+    }
+
+    fn install(
+        &self,
+        incarnation: StreamIncarnation,
+        endpoint: Endpoint,
+        notifier: Arc<dyn StreamTransportNotifier>,
+        port: fn(&mut LocalTransfer) -> &mut LocalPort,
+        duplicate: &'static str,
+    ) -> Result<(), String> {
+        loop {
+            let slot = self
+                .transfers
+                .lock()
+                .entry(incarnation)
+                .or_default()
+                .clone();
+            // Never wait on a stream while holding the registry. If a
+            // terminator won this race, retry against the new registration.
+            let mut transfer = slot.lock();
+            if transfer.retired {
+                continue;
+            }
+            let port = port(&mut transfer);
+            if port.endpoint.is_some() {
+                return Err(duplicate.to_owned());
+            }
+            port.endpoint = Some(endpoint);
+            port.notifier = Some(notifier);
+            self.drive(incarnation, transfer);
+            return Ok(());
+        }
+    }
+
+    fn retire(&self, incarnation: StreamIncarnation, transfer: &mut LocalTransfer) {
+        // Only a live slot, under its own lock, can remove itself. Stale
+        // lookups cannot touch the endpoints or remove a replacement slot.
+        transfer.source.endpoint = None;
+        transfer.sink.endpoint = None;
+        transfer.retired = true;
+        transfer.pending.quiesced = true;
+        self.transfers.lock().remove(&incarnation);
+    }
+
+    fn drive(&self, incarnation: StreamIncarnation, mut state: MutexGuard<'_, LocalTransfer>) {
         let mut fault = None;
         let mut terminal_moved = false;
         {
-            let mut state = self.state.lock();
-            let Some(transfer) = state.transfers.get_mut(&incarnation) else {
-                return;
-            };
-            let (Some(source), Some(sink)) = (&mut transfer.source, &mut transfer.sink) else {
+            let transfer = &mut *state;
+            let (Some(source), Some(sink)) =
+                (&mut transfer.source.endpoint, &mut transfer.sink.endpoint)
+            else {
                 return;
             };
             if !transfer.ready {
                 transfer.ready = true;
-                notifications.push((Arc::clone(&source.notifier), StreamTransportEvent::Ready));
-                notifications.push((Arc::clone(&sink.notifier), StreamTransportEvent::Ready));
+                transfer.pending.ready = true;
             }
 
             let mut moved = false;
             loop {
-                let meta = match source.endpoint.next_record_meta() {
+                let meta = match source.next_record_meta() {
                     Ok(Some(meta)) => meta,
                     Ok(None) => break,
                     Err(error) => {
@@ -132,7 +218,7 @@ impl LocalStreamTransport {
                         break;
                     }
                 };
-                let mut destination = match sink.endpoint.reserve_record(meta.kind, meta.len) {
+                let mut destination = match sink.reserve_record(meta.kind, meta.len) {
                     Ok(destination) => destination,
                     Err(FlowError::InsufficientSpace { .. }) => break,
                     Err(error) => {
@@ -140,7 +226,7 @@ impl LocalStreamTransport {
                         break;
                     }
                 };
-                let source_view = match source.endpoint.peek_record() {
+                let source_view = match source.peek_record() {
                     Ok(Some(view)) => view,
                     Ok(None) => {
                         fault = Some("source record disappeared after inspection".to_owned());
@@ -178,36 +264,14 @@ impl LocalStreamTransport {
             }
 
             if moved {
-                notifications.push((
-                    Arc::clone(&source.notifier),
-                    StreamTransportEvent::CapacityAvailable,
-                ));
-                notifications.push((
-                    Arc::clone(&sink.notifier),
-                    StreamTransportEvent::DataAvailable,
-                ));
-            }
-            if let Some(reason) = &fault {
-                notifications.push((
-                    Arc::clone(&source.notifier),
-                    StreamTransportEvent::Fault(reason.clone()),
-                ));
-                notifications.push((
-                    Arc::clone(&sink.notifier),
-                    StreamTransportEvent::Fault(reason.clone()),
-                ));
+                transfer.pending.progress += 1;
             }
             if terminal_moved || fault.is_some() {
-                notifications.push((Arc::clone(&source.notifier), StreamTransportEvent::Quiesced));
-                notifications.push((Arc::clone(&sink.notifier), StreamTransportEvent::Quiesced));
-                // Release both endpoint owners before publishing quiescence.
-                // Fault observers may synchronously request termination again.
-                state.transfers.remove(&incarnation);
+                transfer.pending.fault = fault;
+                self.retire(incarnation, transfer);
             }
         }
-        for (notifier, event) in notifications {
-            notifier.notify(event);
-        }
+        LocalTransfer::publish(state);
     }
 }
 
@@ -217,86 +281,66 @@ impl StreamTransport for LocalStreamTransport {
     }
 
     fn install_source(&self, request: StreamSourceRequest) -> Result<(), String> {
-        if request.peer != self.descriptor()? {
+        if request.peer.0.as_slice() != self.id.to_le_bytes() {
             return Err("local stream peer belongs to a different transport instance".to_owned());
         }
-        let incarnation = request.incarnation;
-        let mut state = self.state.lock();
-        let transfer = state.transfers.entry(incarnation).or_default();
-        if transfer.source.is_some() {
-            return Err("stream source is already installed".to_owned());
-        }
-        transfer.source = Some(LocalSource {
-            endpoint: request.endpoint,
-            notifier: request.notifier,
-        });
-        drop(state);
-        self.drive(incarnation);
-        Ok(())
+        self.install(
+            request.incarnation,
+            request.endpoint,
+            request.notifier,
+            |transfer| &mut transfer.source,
+            "stream source is already installed",
+        )
     }
 
     fn install_sink(&self, request: StreamSinkRequest) -> Result<(), String> {
-        let incarnation = request.incarnation;
-        let mut state = self.state.lock();
-        let transfer = state.transfers.entry(incarnation).or_default();
-        if transfer.sink.is_some() {
-            return Err("stream sink is already installed".to_owned());
-        }
-        transfer.sink = Some(LocalSink {
-            endpoint: request.endpoint,
-            notifier: request.notifier,
-        });
-        drop(state);
-        self.drive(incarnation);
-        Ok(())
+        self.install(
+            request.incarnation,
+            request.endpoint,
+            request.notifier,
+            |transfer| &mut transfer.sink,
+            "stream sink is already installed",
+        )
     }
 
     fn source_progress(&self, incarnation: StreamIncarnation) {
-        self.drive(incarnation);
+        if let Some(slot) = self.lookup(incarnation) {
+            self.drive(incarnation, slot.lock());
+        }
     }
 
     fn sink_progress(&self, incarnation: StreamIncarnation) {
-        self.drive(incarnation);
+        self.source_progress(incarnation);
     }
 
     fn source_has_capacity(&self, incarnation: StreamIncarnation) -> bool {
-        self.state
-            .lock()
-            .transfers
-            .get(&incarnation)
-            .and_then(|transfer| transfer.source.as_ref())
-            .is_some_and(|source| source.endpoint.probe().has_capacity())
+        self.lookup(incarnation).is_some_and(|slot| {
+            slot.lock()
+                .source
+                .endpoint
+                .as_ref()
+                .is_some_and(|source| source.probe().has_capacity())
+        })
     }
 
     fn sink_has_data(&self, incarnation: StreamIncarnation) -> bool {
-        self.state
-            .lock()
-            .transfers
-            .get(&incarnation)
-            .and_then(|transfer| transfer.sink.as_ref())
-            .is_some_and(|sink| sink.endpoint.probe().has_data())
+        self.lookup(incarnation).is_some_and(|slot| {
+            slot.lock()
+                .sink
+                .endpoint
+                .as_ref()
+                .is_some_and(|sink| sink.probe().has_data())
+        })
     }
 
     fn terminate(&self, incarnation: StreamIncarnation) {
-        let transfer = self.state.lock().transfers.remove(&incarnation);
-        if let Some(transfer) = transfer {
-            let source = transfer.source.map(|source| {
-                let LocalSource {
-                    endpoint: _endpoint,
-                    notifier,
-                } = source;
-                notifier
-            });
-            let sink = transfer.sink.map(|sink| {
-                let LocalSink {
-                    endpoint: _endpoint,
-                    notifier,
-                } = sink;
-                notifier
-            });
-            for notifier in [source, sink].into_iter().flatten() {
-                notifier.notify(StreamTransportEvent::Quiesced);
-            }
+        let Some(slot) = self.lookup(incarnation) else {
+            return;
+        };
+        let mut transfer = slot.lock();
+        if !transfer.retired {
+            self.retire(incarnation, &mut transfer);
+            LocalTransfer::publish(transfer);
         }
     }
 }
