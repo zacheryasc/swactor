@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use telemetry::ChannelContent;
 use telemetry::hardware::cpu::{
     CpuCoreSample, CpuHostSample, CpuProcessSample, HOST_CPU_CHANNEL, HostCpuSample,
 };
@@ -49,7 +51,7 @@ impl NodeHardwareState {
             net: None,
             storage: None,
             process: None,
-            history: VecDeque::with_capacity(HISTORY_CAP),
+            history: VecDeque::new(),
         }
     }
 
@@ -62,43 +64,43 @@ impl NodeHardwareState {
         let channel = event.channel.as_str();
         self.last_seen = now;
         match channel {
-            HOST_CPU_CHANNEL => match Self::decode_sample(decoded_payload) {
+            HOST_CPU_CHANNEL => match Self::decode_sample(event) {
                 Ok(sample) => {
                     self.cpu = Some(sample);
                     self.decode_errors.remove(HOST_CPU_CHANNEL);
-                    self.update_history(now);
+                    self.update_history(now, true);
                 }
                 Err(error) => self.store_decode_error(HOST_CPU_CHANNEL, error),
             },
-            HOST_GPU_CHANNEL => match Self::decode_sample(decoded_payload) {
+            HOST_GPU_CHANNEL => match Self::decode_sample(event) {
                 Ok(sample) => {
                     self.gpu = Some(sample);
                     self.decode_errors.remove(HOST_GPU_CHANNEL);
-                    self.update_history(now);
+                    self.update_history(now, false);
                 }
                 Err(error) => self.store_decode_error(HOST_GPU_CHANNEL, error),
             },
-            HOST_MEMORY_CHANNEL => match Self::decode_sample(decoded_payload) {
+            HOST_MEMORY_CHANNEL => match Self::decode_sample(event) {
                 Ok(sample) => {
                     self.memory = Some(sample);
                     self.decode_errors.remove(HOST_MEMORY_CHANNEL);
-                    self.update_history(now);
+                    self.update_history(now, false);
                 }
                 Err(error) => self.store_decode_error(HOST_MEMORY_CHANNEL, error),
             },
-            HOST_NET_CHANNEL => match Self::decode_sample(decoded_payload) {
+            HOST_NET_CHANNEL => match Self::decode_sample(event) {
                 Ok(sample) => {
                     self.net = Some(NetSnapshot::from_sample(sample, self.net.as_ref()));
                     self.decode_errors.remove(HOST_NET_CHANNEL);
-                    self.update_history(now);
+                    self.update_history(now, false);
                 }
                 Err(error) => self.store_decode_error(HOST_NET_CHANNEL, error),
             },
-            HOST_STORAGE_CHANNEL => match Self::decode_sample(decoded_payload) {
+            HOST_STORAGE_CHANNEL => match Self::decode_sample(event) {
                 Ok(sample) => {
                     self.storage = Some(sample);
                     self.decode_errors.remove(HOST_STORAGE_CHANNEL);
-                    self.update_history(now);
+                    self.update_history(now, false);
                 }
                 Err(error) => self.store_decode_error(HOST_STORAGE_CHANNEL, error),
             },
@@ -118,12 +120,18 @@ impl NodeHardwareState {
         }
     }
 
-    fn decode_sample<'a, T>(payload: Option<&'a Value>) -> Result<T, String>
-    where
-        T: Deserialize<'a>,
-    {
-        let payload = payload.ok_or_else(|| "payload codec decode failed".to_owned())?;
-        T::deserialize(payload).map_err(|error| error.to_string())
+    fn decode_sample<T: DeserializeOwned>(event: &FrameEvent) -> Result<T, String> {
+        if matches!(event.content, ChannelContent::MessagePackRecord { .. })
+            && let Ok(sample) = telemetry::decode_record(&event.payload)
+        {
+            return Ok(sample);
+        }
+        // JSON and unusual/malformed records keep the existing tolerant
+        // generic decode and its diagnostics.
+        let value = event
+            .decoded_payload()
+            .ok_or_else(|| "payload codec decode failed".to_owned())?;
+        serde_json::from_value(value).map_err(|error| error.to_string())
     }
 
     fn store_decode_error(&mut self, channel: &'static str, error: impl Display) {
@@ -131,23 +139,23 @@ impl NodeHardwareState {
             .insert(channel, format!("{channel} decode error: {error}"));
     }
 
-    pub(crate) fn summary(&self) -> HardwareSummary {
+    fn update_history(&mut self, now: Instant, cpu_changed: bool) {
         let cpu_total_percent = self
             .cpu
             .as_ref()
             .and_then(|sample| sample.host.as_ref())
             .and_then(|host| host.total_percent);
-        let cpu_cores_percent = self
-            .cpu
-            .as_ref()
-            .map(|sample| {
-                sample
-                    .cores
-                    .iter()
-                    .map(|core| core.total_percent)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let cpu_cores_percent = if cpu_changed {
+            self.cpu
+                .as_ref()
+                .map(|sample| sample.cores.iter().map(|core| core.total_percent).collect())
+                .unwrap_or_default()
+        } else {
+            self.history
+                .back()
+                .map(|last| Arc::clone(&last.cpu_cores_percent))
+                .unwrap_or_default()
+        };
         let memory_used_percent = self.memory.as_ref().and_then(|sample| {
             Some(sample.used_bytes? as f64 * 100.0 / sample.total_bytes?.max(1) as f64)
         });
@@ -191,7 +199,8 @@ impl NodeHardwareState {
             })
         });
 
-        HardwareSummary {
+        let mut point = HardwareHistoryState {
+            at: now,
             sample_unix_ms: self.last_sample_unix_ms(),
             cpu_total_percent,
             cpu_cores_percent,
@@ -204,47 +213,19 @@ impl NodeHardwareState {
             memory_pressure_some_avg10,
             storage_used_percent,
             io_pressure_some_avg10,
-        }
-    }
-
-    fn update_history(&mut self, now: Instant) {
-        let summary = self.summary();
+        };
         if let Some(last) = self.history.back_mut()
             && now.duration_since(last.at) < HISTORY_MIN_INTERVAL
         {
-            last.sample_unix_ms = summary.sample_unix_ms;
-            last.cpu_total_percent = summary.cpu_total_percent;
-            last.cpu_cores_percent = summary.cpu_cores_percent.clone();
-            last.gpu_max_percent = summary.gpu_max_percent;
-            last.gpu_memory_used_mib = summary.gpu_memory_used_mib;
-            last.gpu_memory_total_mib = summary.gpu_memory_total_mib;
-            last.net_rx_bps = summary.net_rx_bps;
-            last.net_tx_bps = summary.net_tx_bps;
-            last.memory_used_percent = summary.memory_used_percent;
-            last.memory_pressure_some_avg10 = summary.memory_pressure_some_avg10;
-            last.storage_used_percent = summary.storage_used_percent;
-            last.io_pressure_some_avg10 = summary.io_pressure_some_avg10;
+            point.at = last.at;
+            *last = point;
             return;
         }
 
         if self.history.len() == HISTORY_CAP {
             self.history.pop_front();
         }
-        self.history.push_back(HardwareHistoryState {
-            at: now,
-            sample_unix_ms: summary.sample_unix_ms,
-            cpu_total_percent: summary.cpu_total_percent,
-            cpu_cores_percent: summary.cpu_cores_percent,
-            gpu_max_percent: summary.gpu_max_percent,
-            gpu_memory_used_mib: summary.gpu_memory_used_mib,
-            gpu_memory_total_mib: summary.gpu_memory_total_mib,
-            net_rx_bps: summary.net_rx_bps,
-            net_tx_bps: summary.net_tx_bps,
-            memory_used_percent: summary.memory_used_percent,
-            memory_pressure_some_avg10: summary.memory_pressure_some_avg10,
-            storage_used_percent: summary.storage_used_percent,
-            io_pressure_some_avg10: summary.io_pressure_some_avg10,
-        });
+        self.history.push_back(point);
     }
 
     pub(crate) fn last_sample_unix_ms(&self) -> Option<u64> {
@@ -339,6 +320,8 @@ pub(crate) fn decode_process_snapshot(value: &Value) -> Option<ProcessSnapshot> 
 #[derive(Clone, Serialize)]
 pub(crate) struct NetSnapshot {
     seq: u64,
+    #[serde(skip)]
+    sampling_epoch: u64,
     sample_unix_ms: u64,
     pub(crate) interfaces: Vec<NetInterfaceSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -347,6 +330,7 @@ pub(crate) struct NetSnapshot {
 
 impl NetSnapshot {
     fn from_sample(sample: HostNetSample, previous: Option<&Self>) -> Self {
+        let previous = previous.filter(|net| net.sampling_epoch == sample.sampling_epoch);
         let previous_interfaces = previous
             .map(|net| {
                 net.interfaces
@@ -373,6 +357,7 @@ impl NetSnapshot {
 
         Self {
             seq: sample.seq,
+            sampling_epoch: sample.sampling_epoch,
             sample_unix_ms: sample.sample_unix_ms,
             interfaces,
             error: sample.error,
@@ -436,27 +421,11 @@ impl NetInterfaceSnapshot {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct HardwareSummary {
-    pub(crate) sample_unix_ms: Option<u64>,
-    pub(crate) cpu_total_percent: Option<f64>,
-    pub(crate) cpu_cores_percent: Vec<Option<f64>>,
-    pub(crate) gpu_max_percent: Option<u64>,
-    pub(crate) gpu_memory_used_mib: u64,
-    pub(crate) gpu_memory_total_mib: u64,
-    pub(crate) net_rx_bps: f64,
-    pub(crate) net_tx_bps: f64,
-    pub(crate) memory_used_percent: Option<f64>,
-    pub(crate) memory_pressure_some_avg10: Option<f64>,
-    pub(crate) storage_used_percent: Option<f64>,
-    pub(crate) io_pressure_some_avg10: Option<f64>,
-}
-
 pub(crate) struct HardwareHistoryState {
     pub(crate) at: Instant,
     pub(crate) sample_unix_ms: Option<u64>,
     pub(crate) cpu_total_percent: Option<f64>,
-    pub(crate) cpu_cores_percent: Vec<Option<f64>>,
+    pub(crate) cpu_cores_percent: Arc<[Option<f64>]>,
     pub(crate) gpu_max_percent: Option<u64>,
     pub(crate) gpu_memory_used_mib: u64,
     pub(crate) gpu_memory_total_mib: u64,

@@ -202,15 +202,7 @@ impl ProcessInput {
         stdin: ChildStdin,
     ) -> io::Result<ProcessInputWriter> {
         #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let fd = stdin.as_raw_fd();
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        crate::supervisor_common::set_nonblocking(&stdin)?;
         self.spawn_target(blocking, InputTarget::Pipe(stdin))
     }
 

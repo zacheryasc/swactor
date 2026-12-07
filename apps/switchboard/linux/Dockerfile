@@ -1,4 +1,4 @@
-# Build from the repository root after: cargo build --locked --profile switchboard-dist -p switchboard --bin switchboard
+# Build from the repository root after: cargo switchboard-dist
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash bubblewrap ca-certificates libgcc-s1 \

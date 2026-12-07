@@ -18,6 +18,7 @@ import {readExec} from './resources-exec.mjs';
   const createKey = 'switchboard.resources.pending-create.v1';
   let pendingCreate = restoreCreate(), createJob = null, offerDirty = false;
   let selectedId = null, instance = null, instanceJob = null, poll = null, execJob = null, instanceStale = false;
+  let visit = null, nextVisit = null;
 
   class HttpError extends Error {
     constructor(response, data) {
@@ -124,13 +125,13 @@ import {readExec} from './resources-exec.mjs';
     return true;
   }
 
-  async function inventory(token) {
+  async function inventory(token, signal) {
     const select = element('member');
     select.options.length = 1;
     text('inventory-status', 'Loading pinned members…');
     try {
-      const {members: rows} = await request(members);
-      if (csrf !== token) return;
+      const {members: rows} = await request(members, {signal});
+      if (signal.aborted || csrf !== token) return;
       for (const {node: id, name} of rows) {
         if (!nodeId.test(id) || [...select.options].some(option => option.value === id)) continue;
         select.add(new Option(name ? `${name} — ${id}` : id, id));
@@ -138,7 +139,7 @@ import {readExec} from './resources-exec.mjs';
       select.value = [...select.options].some(option => option.value === node) ? node : '';
       text('inventory-status', select.options.length > 1 ? '' : 'No pinned members. You can use a verified full node ID.');
     } catch (error) {
-      if (csrf !== token) return;
+      if (signal.aborted || csrf !== token) return;
       if (expired(error)) text('inventory-status', '');
       else text('inventory-status', `Pinned members unavailable: ${error.message}. You can use a verified full node ID.`);
     } finally {
@@ -146,19 +147,20 @@ import {readExec} from './resources-exec.mjs';
     }
   }
 
-  async function authorize(explicit) {
+  async function authorize(explicit, signal) {
     authorizing = true;
     controls();
     try {
       const data = await request(authority, explicit
-        ? {method: 'POST', body: {}, headers: {'X-Switchboard-Authorize': '1'}} : {});
+        ? {method: 'POST', body: {}, headers: {'X-Switchboard-Authorize': '1'}} : {signal});
+      if (signal?.aborted) return;
       authAvailable = explicit || data.available === true;
       csrf = data.authorized ? data.csrf_token : null;
       text('auth-status', csrf ? 'Browser authorized on the local operator dashboard.' : authAvailable
         ? 'Authorize this browser on the local operator dashboard.' : 'Resources requires the local operator dashboard.');
-      if (csrf) void inventory(csrf);
+      if (csrf && visit) void inventory(csrf, visit);
     } catch (error) {
-      text('auth-status', `Browser authorization unavailable: ${error.message}`);
+      if (!signal?.aborted) text('auth-status', `Browser authorization unavailable: ${error.message}`);
     } finally {
       authorizing = false;
       controls();
@@ -197,7 +199,23 @@ import {readExec} from './resources-exec.mjs';
     controls();
   }
   const path = (job, suffix) => `${members}/${job.node}/${suffix}`;
-  const get = (job, suffix) => request(path(job, suffix), {signal: job.controller.signal});
+  async function get(job, suffix) {
+    // A multi-page read (including a post-mutation confirmation) can span a
+    // visibility change. Pause it, not the mutation; resume only GETs.
+    for (;;) {
+      job.controller.signal.throwIfAborted();
+      if (!visit) {
+        await (nextVisit ??= Promise.withResolvers()).promise;
+        continue;
+      }
+      const visible = visit;
+      try {
+        return await request(path(job, suffix), {signal: AbortSignal.any([job.controller.signal, visible])});
+      } catch (error) {
+        if (!visible.aborted || job.controller.signal.aborted) throw error;
+      }
+    }
+  }
   const mutate = (job, suffix, method, body) => request(path(job, suffix), {
     method, body, signal: job.controller.signal, headers: {'X-Switchboard-CSRF': csrf},
   });
@@ -758,7 +776,7 @@ import {readExec} from './resources-exec.mjs';
   }
 
   async function readInstance(terminate = false) {
-    if (!csrf || !node || !selectedId || instanceJob) return;
+    if (!visit || !csrf || !node || !selectedId || instanceJob) return;
     clearTimeout(poll);
     const job = {node, id: selectedId, terminating: terminate, controller: new AbortController()};
     instanceJob = job;
@@ -781,6 +799,7 @@ import {readExec} from './resources-exec.mjs';
         }
       }
       job.terminating = false;
+      if (!visit) return;
       row = await describeInstance(job);
     } catch (error) {
       if (instanceJob !== job) return;
@@ -795,7 +814,7 @@ import {readExec} from './resources-exec.mjs';
       if (instanceJob === job) {
         instanceJob = null;
         controls();
-        if (row && (row.phase === 'pending' || (row.phase === 'shutting_down' && !row.cleanup_error) || row.exec_busy)) {
+        if (visit && row && (row.phase === 'pending' || (row.phase === 'shutting_down' && !row.cleanup_error) || row.exec_busy)) {
           poll = setTimeout(() => void readInstance(), 750);
         }
       }
@@ -918,5 +937,21 @@ import {readExec} from './resources-exec.mjs';
     execJob?.controller.abort();
     lifecycleControls();
   });
-  void authorize(false);
+  window.dashboardWhileVisible(signal => {
+    visit = signal;
+    nextVisit?.resolve();
+    nextVisit = null;
+    void authorize(false, signal);
+    if (selectedId) void readInstance();
+    signal.addEventListener('abort', () => {
+      visit = null;
+      clearTimeout(poll);
+      // Leave explicit mutations and command output owned by their handlers.
+      if (instanceJob && !instanceJob.terminating) {
+        instanceJob.controller.abort();
+        instanceJob = null;
+        controls();
+      }
+    }, {once: true});
+  });
 })();

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use crossbeam_channel::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, bounded};
+use crossbeam_channel::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, unbounded};
 
 use serde::{Deserialize, Serialize};
 use swactor::process_observer::ProcessOutputObserver;
@@ -19,7 +19,8 @@ use swactor::stats::{ActorSnapshot, StatsHook, StatsSnapshotKind};
 use crate::emit::ProcessChannelRouter;
 use crate::frame::{
     ChannelContent, ChannelDescriptor, ChannelFilter, ChannelId, ChannelRef, FrameDelivery,
-    SourceFilter, StreamDescriptor, StreamId, StreamOrigin, SubscriptionRequest, TelemetryEvent,
+    Position, SourceFilter, StreamDescriptor, StreamId, StreamOrigin, SubscriptionRequest,
+    TelemetryEvent,
 };
 use crate::mux::Mux;
 use crate::record::{Record, encode_record};
@@ -82,9 +83,9 @@ pub struct TelemetrySubscription {
     name: String,
     request: SubscriptionRequest,
     snapshot: TelemetrySnapshot,
-    replay: Option<Mutex<VecDeque<Arc<TelemetryEvent>>>>,
-    rx: Receiver<TelemetryEvent>,
+    replay: Option<Replay>,
     catalog: Option<Arc<Mutex<ChannelCatalogState>>>,
+    rx: Receiver<TelemetryEvent>,
     wake: Arc<Mutex<SubscriptionWake>>,
     fanout: Weak<Mutex<FanoutState>>,
 }
@@ -127,12 +128,24 @@ impl TelemetrySubscription {
     }
 
     fn pop_replay(&self) -> Option<TelemetryEvent> {
-        self.replay
-            .as_ref()?
-            .lock()
-            .expect("telemetry replay poisoned")
-            .pop_front()
-            .map(|event| (*event).clone())
+        let replay = self.replay.as_ref()?;
+        let frame = {
+            let mut frames = replay.frames.lock().expect("telemetry replay poisoned");
+            let frame = frames.pop_front()?;
+            // A long-lived collector no longer needs its snapshot allocation.
+            if frames.is_empty() {
+                *frames = VecDeque::new();
+            }
+            frame
+        };
+        Some(TelemetryEvent::Frame(FrameDelivery {
+            channel: ChannelRef {
+                stream: replay.stream.clone(),
+                channel: frame.channel,
+            },
+            position: frame.position,
+            payload: frame.payload.to_vec(),
+        }))
     }
 
     pub fn try_recv(&self) -> Result<TelemetryEvent, TryRecvError> {
@@ -155,29 +168,29 @@ impl TelemetrySubscription {
         ctx: &mut Context<'_>,
         acknowledged_drops: u64,
     ) -> Poll<Result<TelemetryEvent, SubscriptionRecvError>> {
-        let mut wake = self
+        let mut state = self
             .wake
             .lock()
             .expect("telemetry subscription wake poisoned");
-        let result = if wake.dropped > acknowledged_drops {
-            Err(SubscriptionRecvError::Dropped(wake.dropped))
+        let result = if state.dropped > acknowledged_drops {
+            Err(SubscriptionRecvError::Dropped(state.dropped))
         } else {
             match self.try_recv() {
                 Ok(event) => Ok(event),
                 Err(TryRecvError::Disconnected) => Err(SubscriptionRecvError::Disconnected),
                 Err(TryRecvError::Empty) => {
-                    if wake
+                    if state
                         .waker
                         .as_ref()
                         .is_none_or(|w| !w.will_wake(ctx.waker()))
                     {
-                        wake.waker = Some(ctx.waker().clone());
+                        state.waker = Some(ctx.waker().clone());
                     }
                     return Poll::Pending;
                 }
             }
         };
-        wake.waker = None;
+        state.waker = None;
         Poll::Ready(result)
     }
 
@@ -219,29 +232,22 @@ struct SubscriptionWake {
 struct SubscriptionSender {
     tx: Option<Sender<TelemetryEvent>>,
     wake: Arc<Mutex<SubscriptionWake>>,
-}
-
-impl SubscriptionSender {
-    fn notify(&self, dropped: usize) {
-        let wake = {
-            let mut wake = self
-                .wake
-                .lock()
-                .expect("telemetry subscription wake poisoned");
-            wake.dropped = wake.dropped.saturating_add(dropped as u64);
-            wake.waker.take()
-        };
-        if let Some(wake) = wake {
-            wake.wake();
-        }
-    }
+    capacity: usize,
 }
 
 impl Drop for SubscriptionSender {
     fn drop(&mut self) {
-        // Close the queue before waking a receiver so it cannot miss EOF.
+        // Close the underlying receiver before waking its async consumer.
         drop(self.tx.take());
-        self.notify(0);
+        let waker = self
+            .wake
+            .lock()
+            .expect("telemetry subscription wake poisoned")
+            .waker
+            .take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
@@ -256,18 +262,27 @@ fn publish_to_target(
 ) -> (usize, usize) {
     let mut delivered = 0;
     let mut dropped = 0;
-    for event in events {
-        match target
-            .tx
-            .as_ref()
-            .expect("live subscription sender")
-            .try_send(event)
-        {
-            Ok(()) => delivered += 1,
-            Err(_) => dropped += 1,
+    let waker = {
+        // Serialize producers, not receivers. Only this critical section can
+        // increase the queue length; a concurrent receive can only free space.
+        let mut state = target
+            .wake
+            .lock()
+            .expect("telemetry subscription wake poisoned");
+        let tx = target.tx.as_ref().expect("live subscription sender");
+        for event in events {
+            if tx.len() < target.capacity && tx.try_send(event).is_ok() {
+                delivered += 1;
+            } else {
+                dropped += 1;
+            }
         }
+        state.dropped = state.dropped.saturating_add(dropped as u64);
+        state.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
     }
-    target.notify(dropped);
     (delivered, dropped)
 }
 
@@ -318,11 +333,14 @@ impl DeliveryFanout {
         capacity: usize,
     ) -> TelemetrySubscription {
         let name = name.into();
-        let (tx, rx) = bounded(capacity.max(1));
+        // The segment queue obtains storage as needed. `publish_to_target`
+        // enforces the exact same per-subscriber bound even for racing publishers.
+        let (sender, rx) = unbounded();
         let wake = Arc::new(Mutex::new(SubscriptionWake::default()));
         let tx = Arc::new(SubscriptionSender {
-            tx: Some(tx),
+            tx: Some(sender),
             wake: Arc::clone(&wake),
+            capacity: capacity.max(1),
         });
         let mut state = self.state.lock().expect("telemetry fanout poisoned");
         let id = SubscriptionId(state.next_id);
@@ -340,8 +358,8 @@ impl DeliveryFanout {
             request,
             snapshot,
             replay: None,
-            rx,
             catalog: None,
+            rx,
             wake,
             fanout: Arc::downgrade(&self.state),
         }
@@ -539,12 +557,27 @@ impl ChannelCatalogState {
     }
 }
 
+// A retained suffix belongs to one stream and contains only frames. Store
+// the payload and its Arc header together rather than retaining an entire
+// catalog-capable event and a second allocation for its Vec.
+#[derive(Clone)]
+struct RetainedFrame {
+    channel: ChannelId,
+    position: Position,
+    payload: Arc<[u8]>,
+}
+
+struct Replay {
+    stream: StreamId,
+    frames: Mutex<VecDeque<RetainedFrame>>,
+}
+
 #[derive(Default)]
 struct EndpointDelivery {
     frame_capacity: usize,
     byte_capacity: usize,
     retained_bytes: usize,
-    retained: VecDeque<Arc<TelemetryEvent>>,
+    retained: VecDeque<RetainedFrame>,
 }
 
 impl EndpointDelivery {
@@ -561,17 +594,18 @@ impl EndpointDelivery {
                 && (self.retained.len() >= self.frame_capacity
                     || bytes > self.byte_capacity.saturating_sub(self.retained_bytes))
             {
-                if let Some(event) = self.retained.pop_front()
-                    && let TelemetryEvent::Frame(frame) = event.as_ref()
-                {
-                    self.retained_bytes -= frame.payload.len();
-                }
+                let evicted = self.retained.pop_front().expect("nonempty retained queue");
+                self.retained_bytes -= evicted.payload.len();
             }
             // An oversize frame cannot fit. Keep its original missing position,
             // rather than renumbering or fabricating an event during replay.
             if bytes <= self.byte_capacity {
                 self.retained_bytes += bytes;
-                self.retained.push_back(Arc::new(event.clone()));
+                self.retained.push_back(RetainedFrame {
+                    channel: frame.channel.channel,
+                    position: frame.position,
+                    payload: Arc::from(frame.payload.as_slice()),
+                });
             }
         }
     }
@@ -727,7 +761,10 @@ impl TelemetryEndpoint {
         let mut subscription = self.fanout.subscribe(name, request, snapshot);
         subscription.catalog = Some(Arc::clone(&self.catalog));
         if !delivery.retained.is_empty() {
-            subscription.replay = Some(Mutex::new(delivery.retained.clone()));
+            subscription.replay = Some(Replay {
+                stream: self.stream.clone(),
+                frames: Mutex::new(delivery.retained.clone()),
+            });
         }
         subscription
     }

@@ -129,7 +129,7 @@ not yet a repository-wide one-command deployer. For an existing Linux fleet:
    rev=$(git rev-parse HEAD)
    work=$(mktemp -d)
    git worktree add --detach "$work" "$rev"
-   (cd "$work" && cargo build --locked --profile switchboard-dist -p switchboard --bin switchboard)
+   (cd "$work" && cargo switchboard-dist)
    bin="$work/target/switchboard-dist/switchboard"
    test "$("$bin" --version)" = "$rev"
    ```

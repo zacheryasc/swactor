@@ -43,6 +43,7 @@ pub struct Lifecycle {
     timer: Option<ActorTimer>,
     telemetry_timer: Option<ActorTimer>,
     echo_timer: Option<ActorTimer>,
+    is_operator: bool,
     observing: bool,
     stopped: bool,
 }
@@ -53,12 +54,14 @@ impl Lifecycle {
         sender: ExternalSender,
         effects: UnboundedSender<Effect>,
         completion: ActorCompletion<Result<(), String>>,
+        is_operator: bool,
     ) -> Self {
         Self {
             clock,
             sender,
             effects,
             completion,
+            is_operator,
             timer: None,
             telemetry_timer: None,
             observing: false,
@@ -112,7 +115,9 @@ impl ActorInterface for Lifecycle {
     fn on_start(&mut self, ctx: &Ctx<'_>) {
         self.observe();
         self.emit_telemetry(ctx);
-        self.schedule_echo(ctx);
+        if self.is_operator {
+            self.schedule_echo(ctx);
+        }
     }
 
     fn handle(&mut self, ctx: &Ctx<'_>, message: NodeIn) {

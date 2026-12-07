@@ -356,7 +356,7 @@ impl Case {
                     at_ms,
                 } => {
                     let event = event_for(*node, *life, *channel, *position, *payload, *content);
-                    view.ingest_at(&event, instant(start, *at_ms));
+                    view.ingest_at(std::sync::Arc::new(event), instant(start, *at_ms));
                     Step::Ingest
                 }
                 Op::Snapshot { at_ms } => {

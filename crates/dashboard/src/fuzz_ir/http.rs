@@ -9,10 +9,9 @@ use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use tower::ServiceExt;
 
-use crate::server::{self, AppState};
+use crate::server;
 use crate::{DashboardConfig, DashboardHandle, FrameEvent, StreamEvent};
 
 use super::support::*;
@@ -558,15 +557,7 @@ impl Case {
             raw_frame_history: self.raw_history as usize,
             ..DashboardConfig::default()
         });
-        let state = AppState {
-            frames: handle.frames.clone(),
-            store: handle.store.clone(),
-            views: handle.views.clone(),
-            plugin_pages: Arc::new(Vec::new()),
-            page_script_urls: handle.page_script_urls.clone(),
-            shutdown_requested: handle.shutdown_requested.clone(),
-            ready: handle.ready.clone(),
-        };
+        let state = handle.server_state(Vec::new());
         let app = server::router(state);
         let frames = handle.frames.clone();
         let mut sse: Option<(SseStream, Vec<u8>)> = None;
@@ -1380,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_with_open_sse_client_completes_after_disconnect() {
+    fn disconnect_releases_open_sse_demand_and_allows_shutdown() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1393,6 +1384,7 @@ mod tests {
                 ..DashboardConfig::default()
             });
             let client = async {
+                let mut demand = handle.sampling_demand().subscribe();
                 let address = handle.wait_until_ready().await.expect("listener ready");
                 let mut stream = tokio::net::TcpStream::connect(address)
                     .await
@@ -1413,8 +1405,19 @@ mod tests {
                 let headers = String::from_utf8_lossy(&headers);
                 assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
                 assert!(headers.contains("text/event-stream"), "{headers}");
-                handle.shutdown();
+                assert!(
+                    *demand.borrow(),
+                    "SSE headers sent without a sampling watcher"
+                );
                 drop(stream);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    demand.wait_for(|active| !*active),
+                )
+                .await
+                .expect("disconnected SSE kept hardware sampling active")
+                .expect("dashboard closed demand channel");
+                handle.shutdown();
             };
             tokio::join!(handle.http_server(), client);
         });

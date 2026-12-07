@@ -285,9 +285,9 @@ fn sessions_are_cumulative_bounded_and_uncorrelated() {
         let guard = obs.session("peer".into(), true);
         assert_ne!(guard.id(), 0);
         guard.ready();
-        guard.forwarded(&Frame::Stdin(vec![0; 17]));
-        guard.forwarded(&Frame::Stdout(vec![0; 23]));
-        guard.forwarded(&Frame::Stderr(vec![0; 5]));
+        guard.forwarded(&SessionKind::Stdin, 17);
+        guard.forwarded(&SessionKind::Stdout, 23);
+        guard.forwarded(&SessionKind::Stderr, 5);
         let snapshot = obs.snapshots(1, 1);
         let row = &snapshot[1].1["rows"][0];
         assert_eq!(row["stdin_bytes"], 17);
@@ -295,7 +295,7 @@ fn sessions_are_cumulative_bounded_and_uncorrelated() {
         assert_eq!(row["stderr_bytes"], 5);
         assert!(row["last_response_latency_ns"].is_null());
         assert_eq!(row["state"], "running");
-        guard.forwarded(&Frame::Exit(0));
+        guard.forwarded(&SessionKind::Control(Frame::Exit(0)), 0);
         drop(guard);
         assert_eq!(obs.snapshots(2, 2)[1].1["rows"][0]["state"], "exited");
         let guards: Vec<_> = (0..1200)
@@ -627,12 +627,10 @@ fn cancelling_live_responder_and_mid_upload_disconnect_release_permit() {
 #[test]
 fn passive_tick_never_dials_an_empty_fleet() {
     run!(|obs| async move {
-        obs.tick_passive_echo();
-        let refreshed = obs.0.passive.lock().refreshed.unwrap();
+        let snapshot = obs.snapshots(1, 1);
+        assert_eq!(snapshot[0].1["rows"], json!([]));
         obs.tick_passive_echo();
         let passive = obs.0.passive.lock();
-        assert_eq!(passive.refreshed, Some(refreshed));
-        assert!(passive.snapshots.is_empty());
         assert!(passive.outstanding.is_empty());
         assert!(passive.last_admission.is_none());
         assert!(obs.0.driver.transport_observer().snapshot().is_empty());

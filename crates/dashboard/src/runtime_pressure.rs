@@ -54,8 +54,15 @@ struct Group {
     active_since: Option<u64>,
     activity: Option<u64>,
     rates: Option<[f64; 4]>,
-    trend: VecDeque<Value>,
+    trend: VecDeque<TrendPoint>,
     trend_mono: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct TrendPoint {
+    sample_mono_ns: u64,
+    active: Option<u64>,
+    churn_per_sec: Option<[f64; 4]>,
 }
 
 impl RuntimePressure {
@@ -170,7 +177,11 @@ impl RuntimePressure {
                 if group.trend.len() == 60 {
                     group.trend.pop_front();
                 }
-                group.trend.push_back(json!({"sample_mono_ns":mono,"active":row["active"],"churn_per_sec":group.rates}));
+                group.trend.push_back(TrendPoint {
+                    sample_mono_ns: mono,
+                    active: row["active"].as_u64(),
+                    churn_per_sec: group.rates,
+                });
                 group.trend_mono = Some(mono);
             }
             group.row = row;

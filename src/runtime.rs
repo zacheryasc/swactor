@@ -14,7 +14,7 @@ use crate::admin::{
     InspectActorResponse, ListActorsAccumulator, ListActorsRequest, ListActorsResponse,
     ListActorsState, OperationResult, RuntimeAdmin,
 };
-use crate::channel::{AsyncReceiver, Receiver, Sender};
+use crate::channel::{Receiver, Sender};
 // Re-export config types so existing code using `runtime::RuntimeConfig` still works
 pub use crate::config::RuntimeConfig;
 use crate::delivery::{AddressMap, Envelope, InboxRegistry, WorkerId};
@@ -29,7 +29,7 @@ use crate::worker::Worker;
 /// Generic message inbox for receiving messages outside of the runtime.
 pub struct Inbox<M: Message> {
     addr: ActorAddress,
-    inner: AsyncReceiver<M>,
+    inner: Receiver<M>,
     runtime: Weak<RuntimeShared>,
 }
 
@@ -452,7 +452,7 @@ impl Runtime {
         addr: ActorAddress,
         msg_builder: impl FnOnce(ActorAddress) -> Req,
     ) -> Result<Ask<Resp>, Error> {
-        let inbox = self.new_inbox::<Resp>()?;
+        let inbox = self.inbox_with_capacity::<Resp>(1);
         let msg = msg_builder(*inbox.addr());
         self.send_to(addr, msg)?;
         Ok(Ask { inbox })
@@ -483,15 +483,19 @@ impl Runtime {
 
     /// Create an external inbox for receiving messages in the outer process containing the runtime
     pub fn new_inbox<M: Message>(&self) -> Result<Inbox<M>, Error> {
+        Ok(self.inbox_with_capacity(self.shared.config.channel_buffer_size))
+    }
+
+    fn inbox_with_capacity<M: Message>(&self, capacity: usize) -> Inbox<M> {
         let addr = ActorAddress::new_random();
-        let receiver = AsyncReceiver::<M>::new(self.shared.config.channel_buffer_size);
+        let receiver = Receiver::<M>::new(capacity);
         let sender = receiver.new_sender();
         self.shared.inbox_registry.register(addr, Arc::new(sender));
-        Ok(Inbox {
+        Inbox {
             addr,
             inner: receiver,
             runtime: Arc::downgrade(&self.shared),
-        })
+        }
     }
 
     /// Create an [`ExternalSender`] handle for injecting messages from any thread.
@@ -618,14 +622,14 @@ impl Runtime {
 }
 
 impl RuntimeAdmin<'_> {
-    fn new_admin<T: Message>(&self) -> Result<(Admin<T>, ActorAddress), Error> {
-        let inbox = self.runtime.new_inbox::<AdminResult<T>>()?;
+    fn new_admin<T: Message>(&self) -> (Admin<T>, ActorAddress) {
+        let inbox = self.runtime.inbox_with_capacity::<AdminResult<T>>(1);
         let reply_to = *inbox.addr();
-        Ok((Admin::new(inbox), reply_to))
+        (Admin::new(inbox), reply_to)
     }
 
     fn ready<T: Message>(&self, result: AdminResult<T>) -> Result<Admin<T>, Error> {
-        let (admin, reply_to) = self.new_admin::<T>()?;
+        let (admin, reply_to) = self.new_admin::<T>();
         let _ = self
             .runtime
             .shared
@@ -644,7 +648,7 @@ impl RuntimeAdmin<'_> {
     }
 
     pub fn list_actors(&self) -> Result<Admin<ListActorsResponse>, Error> {
-        let (mut admin, reply_to) = self.new_admin::<ListActorsResponse>()?;
+        let (mut admin, reply_to) = self.new_admin::<ListActorsResponse>();
         admin.list_actors_request = Some(
             self.start_actor_census(reply_to, |response| Box::new(Ok::<_, AdminError>(response))),
         );
@@ -695,7 +699,7 @@ impl RuntimeAdmin<'_> {
         let Some(tx) = self.admin_tx_for(actor) else {
             return self.ready::<InspectActorResponse>(Err(AdminError::ActorNotFound { actor }));
         };
-        let (admin, reply_to) = self.new_admin::<InspectActorResponse>()?;
+        let (admin, reply_to) = self.new_admin::<InspectActorResponse>();
         tx.send(AdminCommand::InspectActor { actor, reply_to });
         Ok(admin)
     }
@@ -711,7 +715,7 @@ impl RuntimeAdmin<'_> {
             return self
                 .ready::<GetActorStateResponse<A>>(Err(AdminError::ActorNotFound { actor }));
         };
-        let (admin, reply_to) = self.new_admin::<GetActorStateResponse<A>>()?;
+        let (admin, reply_to) = self.new_admin::<GetActorStateResponse<A>>();
 
         let get = Box::new(
             |actor: ActorAddress,
@@ -789,7 +793,7 @@ impl RuntimeAdmin<'_> {
         let Some(tx) = self.admin_tx_for(actor) else {
             return self.ready::<OperationResult>(Err(AdminError::ActorNotFound { actor }));
         };
-        let (admin, reply_to) = self.new_admin::<OperationResult>()?;
+        let (admin, reply_to) = self.new_admin::<OperationResult>();
 
         let actor_instance = state.actor_instance;
         let replace = Box::new(
@@ -835,7 +839,7 @@ impl RuntimeAdmin<'_> {
         let Some(tx) = self.admin_tx_for(actor) else {
             return self.ready::<OperationResult>(Err(AdminError::ActorNotFound { actor }));
         };
-        let (admin, reply_to) = self.new_admin::<OperationResult>()?;
+        let (admin, reply_to) = self.new_admin::<OperationResult>();
         tx.send(AdminCommand::StopActor { actor, reply_to });
         Ok(admin)
     }
@@ -844,7 +848,7 @@ impl RuntimeAdmin<'_> {
         let Some(tx) = self.admin_tx_for(actor) else {
             return self.ready::<OperationResult>(Err(AdminError::ActorNotFound { actor }));
         };
-        let (admin, reply_to) = self.new_admin::<OperationResult>()?;
+        let (admin, reply_to) = self.new_admin::<OperationResult>();
         tx.send(AdminCommand::SuspendActor { actor, reply_to });
         Ok(admin)
     }
@@ -853,7 +857,7 @@ impl RuntimeAdmin<'_> {
         let Some(tx) = self.admin_tx_for(actor) else {
             return self.ready::<OperationResult>(Err(AdminError::ActorNotFound { actor }));
         };
-        let (admin, reply_to) = self.new_admin::<OperationResult>()?;
+        let (admin, reply_to) = self.new_admin::<OperationResult>();
         tx.send(AdminCommand::ResumeActor { actor, reply_to });
         Ok(admin)
     }

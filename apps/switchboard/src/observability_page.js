@@ -160,6 +160,7 @@
   const age = n => n == null ? 'unknown age' : number(n/1000) + 's ago';
   const bytes = n => n == null ? '—' : n<1024 ? number(n,0)+' B' : n<1048576 ? number(n/1024)+' KiB' : number(n/1048576)+' MiB';
   let data = {producers:[]}, fleet = null, selector = null, csrf = null, busy = false, detailBusy = false, names = new Map();
+  let visit = null;
   const nodeLabel = id => names.get(id) || data.producers.find(p=>p.node===id)?.label || (id?.length>24?id.slice(0,8)+'…'+id.slice(-6):id || 'Unknown node');
   const nodeText = id => `<span title="${esc(id)}">${esc(nodeLabel(id))}</span>`;
   const metric = (label,value,note='') => `<div class="sb-metric" data-sb-key="${esc(label)}"><span>${esc(label)}</span><strong>${esc(value)}</strong>${note?`<small>${esc(note)}</small>`:''}</div>`;
@@ -280,13 +281,13 @@
     }
     for (const form of document.querySelectorAll('[data-sb-sample]')) form.querySelector('button').disabled = !authorization.authorized;
   }
-  async function auth() {
-    try { const response=await fetch('/api/switchboard/authorization'); authorization=await response.json();csrf=authorization.csrf_token || null; }
-    catch { authorization={available:false,authorized:false,reason:'Authorization endpoint unreachable'};csrf=null; }
+  async function auth(signal) {
+    try { const response=await fetch('/api/switchboard/authorization',{signal}); authorization=await response.json();csrf=authorization.csrf_token || null; }
+    catch { if(signal.aborted)return;authorization={available:false,authorized:false,reason:'Authorization endpoint unreachable'};csrf=null; }
     renderAuthorization();
   }
-  async function request(url, method, body, headers={}) {
-    const response=await fetch(url,{method,credentials:'same-origin',headers:{'Content-Type':'application/json',...(csrf?{'X-Switchboard-CSRF':csrf}:{}),...headers},...(body?{body:JSON.stringify(body)}:{})});
+  async function request(url, method, body, headers={}, signal) {
+    const response=await fetch(url,{method,signal,credentials:'same-origin',headers:{'Content-Type':'application/json',...(csrf?{'X-Switchboard-CSRF':csrf}:{}),...headers},...(body?{body:JSON.stringify(body)}:{})});
     const text=await response.text();
     let value; try {value=JSON.parse(text);} catch {value={error:text};}
     if (!response.ok) throw new Error(value.error || value.message || `${response.status} ${response.statusText}`);
@@ -308,7 +309,7 @@
     selector=selection;document.getElementById('sb-detail').replaceChildren();document.getElementById('sb-detail-error').textContent='';
     if (!dialog.open) dialog.showModal();dialog.scrollTop=0;await refreshDetail();
   }
-  async function fetchDetails(family, references, id) {
+  async function fetchDetails(signal, family, references, id) {
     const sources = new Map();
     for (const {source,row} of references) {
       if (!source) continue;
@@ -318,15 +319,15 @@
     return Promise.all([...sources].map(async ([source,ids])=>{
       const query = new URLSearchParams({stream:source.stream,family});
       if (id) query.set('id',id);
-      const response = await fetch('/api/view/switchboard/observability/detail?'+query);
+      const response = await window.dashboardSnapshot('/api/view/switchboard/observability/detail?'+query,signal);
       if (!response.ok) throw new Error(family==='sessions'?'Session observation expired':'Wire observations unavailable');
       const detail = await response.json();
       detail.rows = detail.rows.filter(row=>ids.has(row.id));
       return {source,detail};
     }));
   }
-  async function refreshDetail() {
-    if (!selector || detailBusy) return;
+  async function refreshDetail(signal = visit) {
+    if (!signal || signal.aborted || !selector || detailBusy) return;
     detailBusy=true;
     const selection=selector;
     try {
@@ -338,8 +339,8 @@
           const target=producer(selection.ownerStream);
           references=target?sessionRows(data.producers,target):[];
         }
-        const details=await fetchDetails('sessions',references,selection.id);
-        if(selector!==selection)return;
+        const details=await fetchDetails(signal,'sessions',references,selection.id);
+        if(signal.aborted||selector!==selection)return;
         const sessionTable=details.map(({source,detail})=>detail.rows.map(r=>{
           const s=r.observation;
           return `<tr data-sb-key="${esc(JSON.stringify([source.stream,r.id]))}"><td><button data-sb-session="${esc(r.id)}" data-sb-stream="${esc(source.stream)}" title="${esc(s.target)}">${esc(nodeLabel(s.target))}</button><small>${esc(s.mode)} · via ${nodeText(source.node)}</small></td><td>${esc(s.state)}${r.stale?' <span class="sb-warning">Stale</span>':''}</td><td>${rate(r.rates?.stdin_bytes)}<small>${bytes(s.stdin_bytes)} total</small></td><td>${rate(r.rates?.stdout_bytes)}<small>${bytes(s.stdout_bytes)} total</small></td><td>${rate(r.rates?.stderr_bytes)}<small>${bytes(s.stderr_bytes)} total</small></td><td>${ms(s.idle_ns)}</td></tr>`;
@@ -348,8 +349,8 @@
         updateMarkup(slot,`<h2>Session I/O</h2><div class="sb-context">Session in → target · Session out ← target</div><div data-sb-key="session-health">${details.map(({source,detail})=>`<div data-sb-key="${esc(source.stream)}">${familyWarnings(detail)?`<div class="sb-context">${nodeText(source.node)}</div>${warnings(detail)}`:''}</div>`).join('')}</div><div class="sb-table-wrap"><table><thead><tr><th>Target</th><th>State</th><th>Session in</th><th>Session out</th><th>Stderr</th><th>Idle</th></tr></thead><tbody>${sessionTable}</tbody></table></div>${sessionTable?'':'<div class="sb-context">No operator-observed sessions</div>'}${selected?`<div class="sb-metrics">${metric('Startup',ms(selected.observation.startup_ready_ns))}${metric('Response latency',ms(selected.observation.last_response_latency_ns))}</div>`:''}<details data-sb-key="session-details"><summary>Details</summary><p>Only operator forwarding observations are listed, once per source/session. Uncorrelated terminal output has no invented response latency.</p>${details.map(({source,detail})=>`<h3>${nodeText(source.node)}</h3>${fields(detail)}`).join('')}</details>`);
       } else {
         const rows=chosenRows(selection);
-        const details=await fetchDetails('wire',rows);
-        if(selector!==selection)return;
+        const details=await fetchDetails(signal,'wire',rows);
+        if(signal.aborted||selector!==selection)return;
         let numbers=slot.querySelector('[data-sb-numbers]');
         if(!numbers){slot.innerHTML='<div data-sb-numbers></div><div data-sb-sample-host></div>';numbers=slot.querySelector('[data-sb-numbers]');}
         updateMarkup(numbers,`<h2>${selection.relay?'Relay paths':'Wire vitals'}</h2><div class="sb-context">${selection.relay?esc(selection.relay):selection.peer?nodeText(selection.peer):''}</div>${details.some(({detail})=>detail.rows.length)?'':'<div class="sb-context">No current observed paths</div>'}${details.map(({source:p,detail})=>`<section data-sb-key="${esc(p.stream)}">${warnings(detail)}${detail.rows.map(r=>{
@@ -363,7 +364,7 @@
         if(target && host.dataset.peer!==target){host.dataset.peer=target;renderSampleControls(host,target);}
       }
       document.getElementById('sb-detail-error').textContent='';
-    } catch(error) { if(selector===selection) document.getElementById('sb-detail-error').textContent=error.message; }
+    } catch(error) { if(!signal.aborted && selector===selection) document.getElementById('sb-detail-error').textContent=error.message; }
     finally {detailBusy=false;}
   }
   function drawTopology() {
@@ -381,17 +382,18 @@
     updateMarkup(slot,html);
     slot.graph=graph;
   }
-  async function refresh() {
+  async function refresh(signal) {
     if(busy)return;busy=true;
     try {
-      const response=await fetch('/api/view/switchboard/observability');if(!response.ok)throw new Error('Observations unavailable');
-      data=await response.json();decorateFleet();drawTopology();await refreshDetail();
+      const response=await window.dashboardSnapshot('/api/view/switchboard/observability',signal);if(!response.ok)throw new Error('Observations unavailable');
+      data=await response.json();if(signal.aborted)return;decorateFleet();drawTopology();await refreshDetail(signal);
       for(const [id,sample] of activeSamples)if(sample.state==='running'){
-        try{activeSamples.set(id,await request('/api/switchboard/wire-samples/'+encodeURIComponent(id),'GET'));}catch(error){activeSamples.set(id,{...sample,state:'unavailable',error:error.message});}
+        if(signal.aborted)return;
+        try{activeSamples.set(id,await request('/api/switchboard/wire-samples/'+encodeURIComponent(id),'GET',undefined,{},signal));}catch(error){if(signal.aborted)return;activeSamples.set(id,{...sample,state:'unavailable',error:error.message});}
       }
       renderResults();
       const status=document.getElementById('sb-status');if(status)status.textContent='Live';
-    }catch(error){const status=document.getElementById('sb-status');if(status)status.textContent=error.message;}
+    }catch(error){if(!signal.aborted){const status=document.getElementById('sb-status');if(status)status.textContent=error.message;}}
     finally{busy=false;}
   }
   document.addEventListener('click',async event=>{
@@ -437,5 +439,9 @@
   });
   window.addEventListener('dashboard-fleet-render',event=>{fleet=event.detail;names=fleetNames(fleet.snapshot || fleet);decorateFleet();});
   if(location.pathname==='/'||location.pathname==='/view/fleet')fleet={stream:new URLSearchParams(location.search).get('stream')};
-  auth();refresh();setInterval(refresh,1000);setInterval(auth,30000);
+  window.dashboardWhileVisible(signal=>{
+    visit=signal;auth(signal);refresh(signal);
+    const observations=setInterval(()=>refresh(signal),1000), authorization=setInterval(()=>auth(signal),30000);
+    signal.addEventListener('abort',()=>{visit=null;clearInterval(observations);clearInterval(authorization);},{once:true});
+  });
 })();

@@ -4,39 +4,30 @@
 //! payloads into a bounded queue first, then assigns a single monotonic position
 //! sequence while draining accepted payloads.
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::frame::{ChannelId, Frame, Position, StreamId};
-
-struct PendingFrame {
-    channel: ChannelId,
-    payload: Vec<u8>,
-}
 
 /// A node's single position authority and outgoing telemetry queue.
 pub struct Mux {
     stream: StreamId,
     next: AtomicU64,
     dropped: AtomicU64,
-    drain_lock: Mutex<()>,
-    tx: Sender<PendingFrame>,
-    rx: Receiver<PendingFrame>,
+    capacity: usize,
+    pending: Mutex<Vec<Frame>>,
 }
 
 impl Mux {
     /// Create a mux for `stream` with a bounded outgoing queue.
     pub fn new(stream: StreamId, capacity: usize) -> Self {
         let capacity = capacity.clamp(1, 1_048_576);
-        let (tx, rx) = bounded(capacity);
         Mux {
             stream,
             next: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
-            drain_lock: Mutex::new(()),
-            tx,
-            rx,
+            capacity,
+            pending: Mutex::new(Vec::new()),
         }
     }
 
@@ -52,27 +43,30 @@ impl Mux {
 
     /// Submit opaque bytes on a registered channel id.
     pub fn submit(&self, channel: ChannelId, payload: Vec<u8>) -> bool {
-        match self.tx.try_send(PendingFrame { channel, payload }) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
+        let mut pending = self.pending.lock().expect("telemetry mux poisoned");
+        if pending.len() == self.capacity {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
+        pending.push(Frame {
+            channel,
+            position: Position(0),
+            payload,
+        });
+        true
     }
 
     /// Pull all currently queued frames in mux queue order.
     pub fn drain(&self) -> Vec<Frame> {
-        let _drain = self.drain_lock.lock().expect("telemetry mux poisoned");
-        let mut frames = Vec::with_capacity(self.rx.len());
-        while let Ok(pending) = self.rx.try_recv() {
-            frames.push(Frame {
-                channel: pending.channel,
-                position: Position(0),
-                payload: pending.payload,
-            });
-        }
-        let start = self.next.fetch_add(frames.len() as u64, Ordering::Relaxed);
+        let (mut frames, start) = {
+            let mut pending = self.pending.lock().expect("telemetry mux poisoned");
+            if pending.is_empty() {
+                return Vec::new();
+            }
+            let frames = std::mem::take(&mut *pending);
+            let start = self.next.fetch_add(frames.len() as u64, Ordering::Relaxed);
+            (frames, start)
+        };
         for (offset, frame) in frames.iter_mut().enumerate() {
             frame.position = Position(start + offset as u64);
         }

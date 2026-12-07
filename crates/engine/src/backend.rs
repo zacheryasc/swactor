@@ -34,13 +34,11 @@ pub trait ExecutionBackend: Send + Sync + 'static {
     fn now(&self) -> EngineInstant;
     /// Report the substrate's advertised capabilities.
     fn capabilities(&self) -> Capabilities;
-    /// How long the core driver parks between ticks when its worker is idle.
+    /// How often to check an idle worker's extension for external work.
     ///
-    /// `Duration::ZERO` (the default) re-arms the driver immediately after
-    /// every tick — a poll loop at scheduler speed. Backends with real timers
-    /// return a small interval so an idle core parks instead of spinning;
-    /// newly delivered work is observed within one interval. Every poll still
-    /// runs one tick, so this only bounds idle wakeup latency.
+    /// `Duration::ZERO` (the default) re-arms immediately after every
+    /// tick. Otherwise core drivers park on ingress and only schedule timers
+    /// for observer deadlines or extensions that require polling.
     fn core_idle_poll(&self) -> Duration {
         Duration::ZERO
     }

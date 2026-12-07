@@ -359,7 +359,7 @@ mod tests {
         fanout: DeliveryFanout,
         remote: Option<RemoteTelemetry>,
         headers: mpsc::UnboundedSender<TelemetryQuicHeader>,
-        frames: broadcast::Receiver<FrameEvent>,
+        frames: broadcast::Receiver<Arc<FrameEvent>>,
     }
 
     impl Observer {

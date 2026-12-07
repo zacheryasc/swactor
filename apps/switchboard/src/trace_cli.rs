@@ -137,7 +137,8 @@ impl Drop for Artifacts {
 }
 const PROBE_PRE_SLEEP_MS: u64 = 3000;
 const PROBE_POST_SLEEP_MS: u64 = 5000;
-const REPORT_SCRIPT: &str = include_str!("../../../tools/trace-report.py");
+const REPORT_SCRIPT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trace-report.py.zst"));
+const REPORT_SCRIPT_LEN: usize = include_bytes!("../../../tools/trace-report.py").len();
 
 #[cfg(not(test))]
 #[derive(Default)]
@@ -1097,7 +1098,9 @@ fn generate_report(traces: &[PathBuf], report: &Path) -> Result<String> {
     let script_name = report.with_file_name(format!("report-worker-{}.py", run_id()));
     let script_artifacts = Artifacts::new(&script_name)?;
     let script = script_artifacts.path(&script_name)?;
-    fs::write(&script, REPORT_SCRIPT).context("stage report generator")?;
+    let source = zstd::bulk::decompress(REPORT_SCRIPT, REPORT_SCRIPT_LEN)
+        .context("unpack embedded report generator")?;
+    fs::write(&script, source).context("stage report generator")?;
     let mut last_error = String::new();
     for program in ["python3", "python"] {
         let mut command = Command::new(program);

@@ -13,6 +13,7 @@ use std::process::Command;
 pub struct ProcessSpawnResources {
     descriptors: Vec<DescriptorMapping>,
     child_manages_terminal: bool,
+    pub(crate) stdio: Option<[OwnedFd; 3]>,
 }
 
 #[derive(Debug)]

@@ -702,3 +702,22 @@ pub(crate) use platform::socket_path;
 pub use platform::{Listener, LocalStream, bind, connect};
 #[cfg(all(test, unix))]
 pub(crate) use platform::{Listener, bind_at, check_directory};
+
+#[cfg(not(test))]
+pub(crate) fn split(
+    stream: &mut LocalStream,
+) -> (
+    impl tokio::io::AsyncRead + Unpin,
+    impl tokio::io::AsyncWrite + Unpin,
+) {
+    // Both pumps run in one task; UnixStream's borrowed halves need neither
+    // an allocation nor the per-poll locking of the generic split.
+    #[cfg(unix)]
+    {
+        stream.split()
+    }
+    #[cfg(windows)]
+    {
+        tokio::io::split(stream)
+    }
+}

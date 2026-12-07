@@ -121,6 +121,7 @@ impl Case {
                 runtime.create_sender(),
                 effects,
                 completion.clone(),
+                true,
             ))
             .map_err(|error| {
                 Failure::new(

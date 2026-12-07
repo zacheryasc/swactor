@@ -7,3 +7,4 @@ rustc-workspace-wrapper = "tools/actor-control-flow-lint/workspace-rustc.py"
 [alias]
 xtask = "run --package xtask --"
 lint = "run --package xtask -- lint"
+switchboard-dist = "build --locked --profile switchboard-dist -p switchboard --bin switchboard --features tracing/release_max_level_off,log/release_max_level_off"

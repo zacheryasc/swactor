@@ -27,7 +27,7 @@ use crate::hardware_view::{
     CpuSnapshot, GpuSnapshot, HardwareHistorySnapshot, NodeHardwareState, duration_ms,
     saturating_u32,
 };
-use crate::swactor::{ActorState, RuntimeState};
+use crate::swactor::{ActorState, RUNTIME_ACTORS, RUNTIME_STATS, RuntimeState};
 use crate::view::DashboardView;
 use crate::{FrameEvent, StreamEvent};
 
@@ -231,7 +231,25 @@ impl DashboardView for ControlPlaneView {
 
 impl ControlPlaneView {
     pub(crate) fn ingest_at(&self, event: &FrameEvent, now: Instant) {
-        let decoded_payload = event.decoded_payload();
+        let channel = event.channel.as_str();
+        // Every frame still proves liveness. Only decode a generic payload if
+        // a fold will use it; hardware samples are read directly into records.
+        let decoded_payload = if matches!(
+            channel,
+            RUNTIME_ACTORS
+                | RUNTIME_STATS
+                | "runtime.pressure"
+                | "node.status"
+                | ORCHESTRATOR_LOGS
+                | PROVISIONING_EVENTS
+        ) || channel.starts_with(PROVISIONING_LOG_PREFIX)
+            || channel.starts_with("myelin.node.")
+            || (channel.starts_with("proc.") && channel.ends_with(".lifecycle"))
+        {
+            event.decoded_payload()
+        } else {
+            None
+        };
         let routed = provisioning_output(event, decoded_payload.as_ref());
         let reported_run = worker_run_id(event, decoded_payload.as_ref());
         let state = &mut *self.state.write();
@@ -936,7 +954,7 @@ fn node_card(node: &FusedNode, live: bool, now: Instant, hardware: &NodeHardware
                 ms_ago: duration_ms(now.duration_since(sample.at)),
                 sample_unix_ms: sample.sample_unix_ms,
                 cpu_total_percent: sample.cpu_total_percent,
-                cpu_cores_percent: sample.cpu_cores_percent.clone(),
+                cpu_cores_percent: sample.cpu_cores_percent.to_vec(),
                 gpu_max_percent: sample.gpu_max_percent,
                 gpu_memory_used_mib: sample.gpu_memory_used_mib,
                 gpu_memory_total_mib: sample.gpu_memory_total_mib,
@@ -1653,6 +1671,16 @@ mod tests {
         assert_eq!(hardware["tx_bps"], 1_500.0);
         assert_eq!(node["last_sample_unix_ms"], json!(2_000));
         assert!(node["errors"].as_array().expect("errors").is_empty());
+
+        // The first sample after resuming may be missed. Do not average the
+        // unwatched interval into the next observed interface rate.
+        let mut resumed = net_sample(4, 20_000, 12_000, 15_000);
+        resumed["sampling_epoch"] = json!(3);
+        ingest_messagepack(&view, &stream, 6, "host.net", &resumed);
+        let resumed = view.snapshot_json();
+        let interface = &resumed["live"][0]["net"]["interfaces"][0];
+        assert_eq!(interface["rx_bytes"], 12_000);
+        assert!(interface["rx_bps"].is_null() && interface["tx_bps"].is_null());
     }
 
     #[test]

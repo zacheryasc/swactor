@@ -20,6 +20,16 @@ use tokio::sync::watch;
 
 pub type Membership = watch::Receiver<HashMap<NodeId, MemberState>>;
 
+pub(crate) fn runtime_config() -> RuntimeConfig {
+    // These are initial reservations, not admission limits. The node starts
+    // with a handful of actors; bursts still use the runtime's overflow queues.
+    RuntimeConfig {
+        max_actors: 64,
+        channel_buffer_size: 64,
+        ..RuntimeConfig::default()
+    }
+}
+
 pub fn runtime_parts_with(
     config: RuntimeConfig,
 ) -> (RuntimeParts, Arc<CodecRegistry>, Arc<TransportRouter>) {

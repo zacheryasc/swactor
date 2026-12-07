@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail, ensure};
-use dashboard::{DashboardHandle, FrameEvent, StreamEvent};
+use dashboard::{DashboardHandle, FrameEvent, SamplingDemand, StreamEvent};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, PublicKey};
 use iroh_driver::TELEMETRY_ALPN;
@@ -27,13 +27,32 @@ pub const MAX_PULL_SESSIONS: usize = 4;
 const MAX_CHANNELS: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+// Legacy members echo the request token unchanged. A distinct reply is a
+// positive acknowledgement, so we never send controls to a legacy reader.
+const DEMAND_OFFER: &[u8] = b"switchboard:sampling/1?";
+const DEMAND_ACK: &[u8] = b"switchboard:sampling/1!";
+
+pub struct MemberPulls {
+    slots: Arc<Semaphore>,
+    sampling: SamplingDemand,
+}
+
+impl MemberPulls {
+    pub fn new(limit: usize, sampling: SamplingDemand) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(limit)),
+            sampling,
+        }
+    }
+}
+
 pub fn serve(
     tasks: &TaskSpawner,
     engine: &EngineHandle,
     connection: Connection,
     endpoint: Arc<TelemetryEndpoint>,
     allowed_operator: Option<PublicKey>,
-    slots: &Arc<Semaphore>,
+    pulls: &MemberPulls,
     observability: crate::observability::Observability,
 ) {
     // The operator only collects. A member serves only the authenticated operator,
@@ -42,11 +61,12 @@ pub fn serve(
         connection.close(1u32.into(), b"operator telemetry access required");
         return;
     }
-    let Ok(permit) = slots.clone().try_acquire_owned() else {
+    let Ok(permit) = pulls.slots.clone().try_acquire_owned() else {
         connection.close(1u32.into(), b"telemetry session limit");
         return;
     };
     let engine = engine.clone();
+    let sampling = pulls.sampling.clone();
     let registration = observability.register_connection(&connection);
     observability.serve_auxiliary(connection.clone());
     tasks.spawn(async move {
@@ -57,17 +77,27 @@ pub fn serve(
                 .timeout(REQUEST_TIMEOUT, connection.accept_uni())
                 .await
                 .map_err(|_| anyhow!("telemetry request stream timed out"))??;
-            let (flow, token, request) = engine
+            let (flow, mut token, request) = engine
                 .timeout(REQUEST_TIMEOUT, read_pull_request(&mut recv))
                 .await
                 .map_err(|_| anyhow!("telemetry request timed out"))?
                 .map_err(|error| anyhow!("{error}"))?;
+            let controls = token == DEMAND_OFFER;
+            if controls {
+                token.clear();
+                token.extend_from_slice(DEMAND_ACK);
+            }
+            let _legacy_viewer = (!controls).then(|| sampling.acquire());
             let subscription = endpoint.subscribe_retained("switchboard-operator", request);
             let header = TelemetryQuicHeader::from_snapshot(flow, token, subscription.snapshot())
                 .map_err(|error| anyhow!("{error}"))?;
-            let send = connection.open_uni().await?;
+            let send = engine
+                .timeout(REQUEST_TIMEOUT, connection.open_uni())
+                .await
+                .map_err(|_| anyhow!("telemetry answer stream timed out"))??;
             tokio::select! {
                 _ = connection.closed() => {},
+                result = receive_demand(&engine, &connection, &sampling), if controls => result?,
                 result = write_subscription_until_closed(send, header, subscription) => {
                     result.map_err(|error| anyhow!("{error}"))?;
                 }
@@ -80,6 +110,55 @@ pub fn serve(
         }
         connection.close(0u32.into(), b"telemetry subscription ended");
     });
+}
+
+// The guard belongs to this authenticated pull, never to a node ID shared
+// across reconnects. FIN, invalid data, telemetry failure and cancellation
+// all revoke just this pull's vote by dropping this future.
+async fn receive_demand(
+    engine: &EngineHandle,
+    connection: &Connection,
+    sampling: &SamplingDemand,
+) -> Result<()> {
+    let mut state = [0];
+    let mut recv = engine
+        .timeout(REQUEST_TIMEOUT, async {
+            let mut recv = connection.accept_uni().await?;
+            recv.read_exact(&mut state).await?;
+            Ok::<_, anyhow::Error>(recv)
+        })
+        .await
+        .map_err(|_| anyhow!("telemetry demand handshake timed out"))??;
+    let mut viewer = None;
+    loop {
+        match state[0] {
+            0 => viewer = None,
+            1 => {
+                viewer.get_or_insert_with(|| sampling.acquire());
+            }
+            _ => bail!("invalid telemetry sampling demand"),
+        }
+        recv.read_exact(&mut state).await?;
+    }
+}
+
+async fn send_demand(
+    engine: &EngineHandle,
+    connection: &Connection,
+    mut demand: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut send = engine
+        .timeout(REQUEST_TIMEOUT, connection.open_uni())
+        .await
+        .map_err(|_| anyhow!("telemetry demand stream timed out"))??;
+    loop {
+        let active = u8::from(*demand.borrow_and_update());
+        engine
+            .timeout(REQUEST_TIMEOUT, send.write_all(&[active]))
+            .await
+            .map_err(|_| anyhow!("telemetry demand write timed out"))??;
+        demand.changed().await?;
+    }
 }
 
 pub struct Collector {
@@ -161,7 +240,13 @@ async fn pull(
     let (mut recv, header) = engine
         .timeout(REQUEST_TIMEOUT, async {
             let mut send = connection.open_uni().await?;
-            write_pull_request(&mut send, [0; 16], &[], &SubscriptionRequest::all()).await?;
+            write_pull_request(
+                &mut send,
+                [0; 16],
+                DEMAND_OFFER,
+                &SubscriptionRequest::all(),
+            )
+            .await?;
             let mut recv = connection.accept_uni().await?;
             let header = read_stream_header(&mut recv).await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((recv, header))
@@ -169,6 +254,7 @@ async fn pull(
         .await
         .map_err(|_| anyhow!("telemetry answer header timed out"))?
         .map_err(|error| anyhow!("{error}"))?;
+    let controls = header.token == DEMAND_ACK;
     let mut stream = VerifiedStream::new(expected, header)?;
     if cursor
         .as_ref()
@@ -176,11 +262,29 @@ async fn pull(
     {
         *cursor = None;
     }
+    let events = receive_events(engine, &mut recv, &mut stream, dashboard, cursor);
+    if !controls {
+        return events.await;
+    }
+    // Keep each decoder read intact when viewers join or leave mid-frame.
+    tokio::select! {
+        result = send_demand(engine, connection, dashboard.sampling_demand().subscribe()) => result,
+        result = events => result,
+    }
+}
+
+async fn receive_events(
+    engine: &EngineHandle,
+    recv: &mut iroh::endpoint::RecvStream,
+    stream: &mut VerifiedStream,
+    dashboard: &DashboardHandle,
+    cursor: &mut Option<(StreamId, Position)>,
+) -> Result<()> {
     loop {
         let events = engine
             .timeout(
                 Duration::from_secs(35),
-                read_next_events(&mut recv, &stream.descriptor),
+                read_next_events(recv, &stream.descriptor),
             )
             .await
             .map_err(|_| anyhow!("telemetry event timed out"))?

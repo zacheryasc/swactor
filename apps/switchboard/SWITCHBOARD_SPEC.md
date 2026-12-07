@@ -102,15 +102,17 @@ Reconnection starts a fresh session; there is no reattachment or retained output
 Before a request is sent, a closed cached connection may be replaced. After any
 request write is attempted, transport failure MUST NOT trigger an automatic retry.
 
-- Switchboard obtains process events and bytes from an explicitly ordered,
-  resource-owned output stream, not ordinary `ProcessOutput` actor delivery.
+- Each session owns its process and byte streams; shell data never traverses
+  actor mailboxes.
 - On normal completion, the stream produces successful startup, all accepted
   stdout/stderr bytes, and then the authoritative exit status. A spawn failure
   has one terminal failure and no successful startup.
 - Native output admission is bounded. Readers backpressure when the stream is
   full; an actor or async worker MUST NOT wait synchronously for output space.
-  The native queue holds at most 64 chunks of 4096 bytes, plus one pending chunk
-  per reader and OS buffers; control and terminal state do not consume byte slots.
+  Linux pipe sessions read at most one output frame ahead of the transport
+  and otherwise backpressure through OS pipes. Native reader sessions queue at
+  most 64 chunks of 4096 bytes, plus one pending chunk per reader and OS buffers.
+  Control and terminal state do not consume byte slots.
 - Delayed/coalesced/reordered actor wake notifications cannot change stream order,
   lose its bytes, duplicate completion, or regress completed process state.
 - Piped stdout and stderr remain distinct and byte-exact. Native terminal output

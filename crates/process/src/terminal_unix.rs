@@ -109,20 +109,11 @@ impl AsRawFd for TerminalReader {
 
 impl Read for TerminalReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.0.read(bytes) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let mut descriptors = [libc::pollfd {
-                        fd: self.0.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    }];
-                    wait_ready(&mut descriptors)?;
-                }
-                // Linux reports the last slave closing as EIO on the master.
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(0),
-                result => return result,
-            }
+        match self.0.read(bytes) {
+            // Linux reports the last slave closing as EIO on the master.
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(0),
+            // The common reader waits for readiness *or* session cancellation.
+            result => result,
         }
     }
 }

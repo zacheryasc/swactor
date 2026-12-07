@@ -371,11 +371,7 @@ fn engine_adopts_caller_tuned_tokio_runtime() {
 // ── 7.12 ──────────────────────────────────────────────────────────────────────
 
 #[test]
-fn idle_core_observes_late_external_work_within_idle_interval() {
-    // A core driver parks on a timer once its worker goes idle. Work can then
-    // arrive through paths the engine cannot see (an external send from this
-    // thread). The parked driver must wake within its idle interval and tick.
-    // A driver that parks and never re-arms would hang this test.
+fn idle_core_wakes_for_late_external_work_without_waiting_for_a_timer() {
     let (parts, runtime) = default_runtime_parts();
     let received = Arc::new(AtomicUsize::new(0));
     let addr = runtime
@@ -384,13 +380,13 @@ fn idle_core_observes_late_external_work_within_idle_interval() {
         })
         .expect("spawn probe actor");
 
-    let idle_poll = Duration::from_millis(50);
+    let idle_poll = DEADLINE * 10;
     let backend = TokioBackend::new(TokioConfig {
         core_idle_poll: idle_poll,
         ..Default::default()
     })
     .expect("build tokio backend");
-    let _engine = Engine::new(parts, backend).expect("construct engine");
+    let engine = Engine::new(parts, backend).expect("construct engine");
 
     // First message proves the driver ran before parking.
     runtime.send_to(addr, Probe).expect("deliver first probe");
@@ -398,26 +394,22 @@ fn idle_core_observes_late_external_work_within_idle_interval() {
         wait_for(|| received.load(SeqCst) >= 1, DEADLINE),
         "driver must process work before going idle"
     );
-    // Long enough for every worker driver to observe no work and park.
-    std::thread::sleep(Duration::from_millis(300));
-
-    // External send from outside the engine: invisible to any engine-side
-    // wake path, observed only by the parked driver's timer.
+    // Wait for the final idle transition, then send from outside the engine.
+    assert!(wait_for(
+        || engine
+            .metrics()
+            .snapshot()
+            .core
+            .iter()
+            .any(|core| core.parks > 0),
+        DEADLINE
+    ));
     runtime.send_to(addr, Probe).expect("deliver late probe");
 
-    let start = std::time::Instant::now();
+    // The extension timer (if present) is much longer than the assertion timeout.
     assert!(
         wait_for(|| received.load(SeqCst) >= 2, DEADLINE),
         "a parked core driver must still observe external work"
-    );
-    // The idle timer is free-running (armed once per idle transition, re-armed
-    // on each firing), so the send lands at a random phase within one
-    // interval: observed latency is uniform in [0, idle_poll). Bound it
-    // generously to absorb scheduler jitter without asserting the phase.
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < idle_poll * 10,
-        "late work observed in {elapsed:?}, far beyond the idle interval"
     );
 }
 

@@ -706,7 +706,7 @@ async fn pipe_echo_script(
     let mut session = start_session(blocking.clone(), sh(script), None)
         .map_err(|error| Failure::new("switchboard.startup", error.to_string()))?;
     let started = matches!(
-        session.events.recv().await,
+        session.events.process.recv().await,
         Some(ProcessOutput::Started { .. })
     );
     if !started {
@@ -749,7 +749,7 @@ async fn pipe_echo_script(
     }
     drop(source_writer);
     drop(shell_input);
-    if events.recv().await.is_some() {
+    if events.process.recv().await.is_some() {
         return Err(Failure::new(
             "switchboard.status",
             "process events continued after terminal status",
@@ -785,7 +785,7 @@ async fn observe_pipe_exit(blocking: &BlockingWorkSender) -> Result<StepObs, Fai
     let mut session = start_session(blocking.clone(), sh("exit 23"), None)
         .map_err(|error| Failure::new("switchboard.startup", error.to_string()))?;
     let started = matches!(
-        session.events.recv().await,
+        session.events.process.recv().await,
         Some(ProcessOutput::Started { .. })
     );
     if !started {
@@ -809,7 +809,7 @@ async fn observe_pipe_exit(blocking: &BlockingWorkSender) -> Result<StepObs, Fai
             Value::Exit(code) => Some(code),
             _ => None,
         });
-    let broken_stdin = input.write_all(b"late".to_vec()).await.is_err();
+    let broken_stdin = input.write_chunk(&mut b"late".to_vec()).await.is_err();
     Ok(StepObs::PipeExit {
         exit,
         broken_stdin,
@@ -833,7 +833,7 @@ async fn observe_terminal(
     )
     .map_err(|error| Failure::new("switchboard.startup", error.to_string()))?;
     let started = matches!(
-        session.events.recv().await,
+        session.events.process.recv().await,
         Some(ProcessOutput::Started { .. })
     );
     if !started {
@@ -853,9 +853,9 @@ async fn observe_terminal(
     let (mut wire, mut frames) = tokio::io::duplex(4096);
     let output = session_output(&mut wire, &mut events);
     let interact = async {
-        let first = b"value=41\nstty size\nprintf '%s\\n' \"$((value + 1))\"\n".to_vec();
+        let mut first = b"value=41\nstty size\nprintf '%s\\n' \"$((value + 1))\"\n".to_vec();
         input
-            .write_all(first)
+            .write_chunk(&mut first)
             .await
             .map_err(|error| error.to_string())?;
         let initial_marker = format!("{} {}", size.rows, size.cols);
@@ -884,16 +884,17 @@ async fn observe_terminal(
                                 .await
                                 .map_err(|error| error.to_string())?;
                             input
-                                .write_all(
-                                    b"stty size\nprintf '%s\\n' \"$((value + 2))\" >&2\nexit 23\n"
+                                .write_chunk(
+                                    &mut b"stty size\nprintf '%s\\n' \"$((value + 2))\" >&2\nexit 23\n"
                                         .to_vec(),
                                 )
                                 .await
                                 .map_err(|error| error.to_string())?;
                         } else {
                             input
-                                .write_all(
-                                    b"printf '%s\\n' \"$((value + 2))\" >&2\nexit 23\n".to_vec(),
+                                .write_chunk(
+                                    &mut b"printf '%s\\n' \"$((value + 2))\" >&2\nexit 23\n"
+                                        .to_vec(),
                                 )
                                 .await
                                 .map_err(|error| error.to_string())?;
@@ -1231,7 +1232,7 @@ async fn observe_terminal_eof(blocking: &BlockingWorkSender) -> Result<StepObs, 
         Some(TerminalSize { rows: 24, cols: 80 }),
     )
     .map_err(|error| Failure::new("switchboard.startup", error.to_string()))?;
-    let pid = match session.events.recv().await {
+    let pid = match session.events.process.recv().await {
         Some(ProcessOutput::Started { pid }) => pid,
         _ => {
             return Ok(StepObs::TerminalEof {

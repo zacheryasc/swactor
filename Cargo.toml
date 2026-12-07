@@ -38,6 +38,9 @@ default-members = [
 # (-p / --workspace / cargo-xtask), not during normal native iteration.
 exclude = ["crates/bindings/wasm-crypto", "examples"]
 [workspace.dependencies]
+# Dashboard routes consume the request URI directly; don't clone it into
+# OriginalUri and MatchedPath extensions for every request by default.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "tower-log", "tracing"] }
 # Centralized so every member resolves tokio with the SAME feature set.
 # Without this, members declared tokio with different features, so building
 # one member vs another (or `run` vs `test`) recompiled tokio each time.
@@ -104,7 +107,23 @@ debug = 2
 # Deployment artifact; keep normal release builds usable for profiling.
 [profile.switchboard-dist]
 inherits = "release"
+# Optimize across crate boundaries (including generic actor and protocol code).
+# Keep unwinding: actor supervision isolates failures with catch_unwind.
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
+
+# The packet path and bulk telemetry compression are throughput-sensitive.
+[profile.switchboard-dist.package.noq-proto]
+opt-level = 3
+
+[profile.switchboard-dist.package.ring]
+opt-level = 3
+
+[profile.switchboard-dist.package.zstd-sys]
+# Level 2 keeps the level-1 telemetry codec fast without the larger level-3 loops.
+opt-level = 2
 
 [lib]
 crate-type = ["rlib"]

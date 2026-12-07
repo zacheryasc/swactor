@@ -19,9 +19,10 @@ pub struct Keypair {
 impl Keypair {
     /// Generate a fresh keypair from the OS RNG.
     pub fn generate() -> Self {
-        let mut rng = rand_core::OsRng;
+        let mut seed = [0; 32];
+        getrandom::getrandom(&mut seed).expect("OS randomness for Ed25519 key generation");
         Self {
-            signing: SigningKey::generate(&mut rng),
+            signing: SigningKey::from_bytes(&seed),
         }
     }
 

@@ -20,12 +20,12 @@ use serde::{Deserialize, Serialize};
 use swactor_engine::BlockingWorkSender;
 use swactor_process::{
     DetachedProcess, ProcessOutput, ProcessSpawnResources, ProcessSpec, TerminalSize, child_wait,
-    command_spawn, spawn_process_stream_with_resources, spawn_terminal_stream_with_resources,
+    command_spawn, spawn_terminal_stream_with_resources,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
 use tokio::net::UnixStream;
 
-use super::{ShellInput, ShellSession};
+use super::{ShellInput, ShellSession, start_pipe};
 
 const INIT_MODE: &str = "__shell_namespace_init";
 const GUARD_MODE: &str = "__shell_namespace_guard";
@@ -114,13 +114,15 @@ impl NativeSession {
             working_dir: None,
             label: spec.label,
         };
-        let (events, input) = match size {
+        let shell = match size {
             Some(size) => spawn_terminal_stream_with_resources(&blocking, wrapper, size, resources)
-                .map(|(events, input)| (events, ShellInput::Terminal(input))),
-            None => spawn_process_stream_with_resources(&blocking, wrapper, resources)
-                .map(|(events, input)| (events, ShellInput::Pipe(input))),
-        }
-        .map_err(|error| anyhow!("start Linux shell scope: {error}"))?;
+                .map(|(events, input)| ShellSession {
+                    input: ShellInput::Terminal(input),
+                    events: events.into(),
+                })
+                .map_err(|error| anyhow!("start Linux shell scope: {error}"))?,
+            None => start_pipe(&blocking, wrapper, resources)?,
+        };
         Ok(Self {
             startup: Some(Startup {
                 control,
@@ -129,7 +131,7 @@ impl NativeSession {
             }),
             lease: None,
             exit: None,
-            shell: ShellSession { input, events },
+            shell,
         })
     }
 
@@ -142,7 +144,7 @@ impl NativeSession {
             .startup
             .take()
             .context("Linux shell startup already consumed")?;
-        match self.shell.events.recv().await {
+        match self.shell.events.process.recv().await {
             Some(ProcessOutput::Started { .. }) => {}
             Some(ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error }) => {
                 bail!("start Linux shell scope: {error}")

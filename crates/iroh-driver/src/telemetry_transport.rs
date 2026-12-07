@@ -438,9 +438,9 @@ pub async fn write_subscription_until_closed(
     write_header(&mut send, &header).await?;
     let mut stats = TelemetryQuicWriteStats::default();
     let mut compressor = zstd::bulk::Compressor::new(1)?;
-    let mut raw = Vec::with_capacity(WRITE_BATCH_TARGET_BYTES);
-    let mut bytes = Vec::with_capacity(WRITE_BATCH_TARGET_BYTES);
-    let mut events = Vec::with_capacity(WRITE_BATCH_MAX_EVENTS);
+    let mut raw = Vec::new();
+    let mut bytes = Vec::new();
+    let mut events = Vec::new();
     loop {
         let dropped = subscription.dropped();
         if dropped != 0 {
@@ -452,6 +452,7 @@ pub async fn write_subscription_until_closed(
                 let written =
                     write_event_batch(&mut send, &events, &mut compressor, &mut raw, &mut bytes)
                         .await?;
+                events.clear();
                 stats.events += written.events;
                 stats.bytes += written.bytes;
             }
@@ -476,9 +477,9 @@ async fn write_subscription_inner(
     write_header(&mut send, header).await?;
     let mut stats = TelemetryQuicWriteStats::default();
     let mut compressor = zstd::bulk::Compressor::new(1)?;
-    let mut raw = Vec::with_capacity(WRITE_BATCH_TARGET_BYTES);
-    let mut bytes = Vec::with_capacity(WRITE_BATCH_TARGET_BYTES);
-    let mut events = Vec::with_capacity(WRITE_BATCH_MAX_EVENTS);
+    let mut raw = Vec::new();
+    let mut bytes = Vec::new();
+    let mut events = Vec::new();
     loop {
         let dropped = subscription.dropped();
         if dropped != 0 {
@@ -490,6 +491,7 @@ async fn write_subscription_inner(
                 let written =
                     write_event_batch(&mut send, &events, &mut compressor, &mut raw, &mut bytes)
                         .await?;
+                events.clear();
                 stats.events += written.events;
                 stats.bytes += written.bytes;
             }
@@ -507,7 +509,6 @@ fn take_event_batch(
     events: &mut Vec<TelemetryEvent>,
 ) {
     let mut estimated_bytes = event_size_hint(&first);
-    events.clear();
     events.push(first);
     while estimated_bytes < WRITE_BATCH_TARGET_BYTES && events.len() < WRITE_BATCH_MAX_EVENTS {
         let Ok(event) = subscription.try_recv() else {
@@ -535,13 +536,6 @@ async fn write_event_batch(
     bytes: &mut Vec<u8>,
 ) -> Result<TelemetryQuicWriteStats, BoxError> {
     bytes.clear();
-    bytes.reserve(
-        events
-            .iter()
-            .map(event_size_hint)
-            .sum::<usize>()
-            .min(WRITE_BATCH_TARGET_BYTES * 2),
-    );
     let stats = encode_event_batch_with(events, bytes, compressor, raw)?;
     if !bytes.is_empty() {
         send.write_all(bytes).await?;

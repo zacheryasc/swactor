@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::actor::{ActorAddress, Message, SpawnRequest};
-use crate::channel::{AsyncSender, Sender};
+use crate::channel::Sender;
 use crate::config::RuntimeConfig;
 use crate::stats::WorkerStats;
 use parking_lot::RwLock;
@@ -146,14 +146,6 @@ impl<M: Message> SenderT for Sender<M> {
     fn try_send_any(&self, msg: Box<dyn Any + Send>) {
         if let Ok(typed) = msg.downcast::<M>() {
             Sender::send(self, *typed);
-        }
-    }
-}
-
-impl<M: Message> SenderT for AsyncSender<M> {
-    fn try_send_any(&self, msg: Box<dyn Any + Send>) {
-        if let Ok(typed) = msg.downcast::<M>() {
-            AsyncSender::send(self, *typed);
         }
     }
 }
