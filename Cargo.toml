@@ -42,16 +42,11 @@ exclude = ["crates/bindings/wasm-crypto", "examples"]
 # Without this, members declared tokio with different features, so building
 # one member vs another (or `run` vs `test`) recompiled tokio each time.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net", "signal"] }
-iroh = { version = "1.1", default-features = false, features = ["portmapper", "tls-ring"] }
-iroh-base = { version = "1.1", default-features = false, features = ["key"] }
-iroh-relay = { version = "1.1", default-features = false, features = ["test-utils"] }
+iroh = { version = "1.6", default-features = false, features = ["portmapper", "tls-ring"] }
+iroh-base = { version = "1.6", default-features = false, features = ["key"] }
+iroh-relay = { version = "1.6", default-features = false, features = ["test-utils"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-
-[patch.crates-io]
-# Q01: noq 1.4.0 rejects contiguous buffered input as "too many gaps".
-# Pin the upstream compaction fix (n0-computer/noq#866), not a larger buffer.
-noq-proto = { git = "https://github.com/n0-computer/noq", rev = "3ff2822f9e6ef327501f75cd6bc0f7d0f3e9b76a" }
 
 [package]
 name = "swactor"
