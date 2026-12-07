@@ -72,6 +72,9 @@ pub(super) fn operator_relay(fleet: &mut Fleet<'_>) -> Result<()> {
             let endpoint = endpoint(SecretKey::generate(), relay_url).await?;
             let _ = announce.send(endpoint.id().to_string());
             let result = serve_faults(&endpoint, operator, destinations, publication_path).await;
+            if let Err(error) = &result {
+                eprintln!("copy fixture before endpoint shutdown: {error}");
+            }
             endpoint.close().await;
             result
         })
@@ -366,9 +369,9 @@ async fn serve_faults(
     let target = endpoint.id().to_string();
     let payload = pattern(3 * BLOCK + 3, 29, true);
     for (mid, destination) in [true, false].into_iter().zip(destinations) {
-        let (mut send, mut recv) = accept_copy(endpoint, &connection).await?;
-        expect(
-            &mut recv,
+        let (mut send, mut recv) = accept_copy(
+            endpoint,
+            &connection,
             GET,
             &copy_fields(&[&target, if mid { "mid" } else { "exact" }], None),
         )
@@ -390,9 +393,9 @@ async fn serve_faults(
         }
     }
 
-    let (mut send, mut recv) = accept_copy(endpoint, &connection).await?;
-    expect(
-        &mut recv,
+    let (mut send, mut recv) = accept_copy(
+        endpoint,
+        &connection,
         PUT,
         &copy_fields(
             &[&target, "published.bin", "source.bin"],
@@ -420,8 +423,13 @@ async fn serve_faults(
     // (including replay) cannot pass the next request's exact wire assertion.
     reset(&mut send)?;
 
-    let (mut send, mut recv) = accept_copy(endpoint, &connection).await?;
-    expect(&mut recv, GET, &copy_fields(&[&target, "fresh"], None)).await?;
+    let (mut send, mut recv) = accept_copy(
+        endpoint,
+        &connection,
+        GET,
+        &copy_fields(&[&target, "fresh"], None),
+    )
+    .await?;
     write(
         &mut send,
         &wire_frame(DATA, &copy_fields(&["fresh.bin"], Some(FRESH.len()))),
@@ -442,10 +450,24 @@ async fn serve_faults(
 async fn accept_copy(
     endpoint: &Endpoint,
     connection: &Connection,
+    tag: u8,
+    body: &[u8],
 ) -> Result<(SendStream, RecvStream)> {
-    tokio::select! {
-        stream = connection.accept_bi() => stream.map_err(|e| fail("copy-pooled-connection", ROLE, e.to_string())),
-        _ = endpoint.accept() => Err(fail("copy-no-reconnect", ROLE, "operator dialed a second connection")),
+    loop {
+        let (mut send, mut recv) = tokio::select! {
+            stream = connection.accept_bi() => stream.map_err(|e| fail("copy-pooled-connection", ROLE, e.to_string()))?,
+            _ = endpoint.accept() => return Err(fail("copy-no-reconnect", ROLE, "operator dialed a second connection")),
+        };
+        let (got, payload) = frame(&mut recv).await?;
+        // Wire Vitals opens independent echo streams on this same connection.
+        // Only copy requests advance the scripted transfer sequence.
+        if got == 16 && payload.len() == 8 {
+            write(&mut send, &wire_frame(17, &payload)).await?;
+            finish(&mut send)?;
+            continue;
+        }
+        check_frame(got, &payload, tag, body)?;
+        return Ok((send, recv));
     }
 }
 
@@ -531,6 +553,10 @@ async fn frame_body(recv: &mut RecvStream, [tag, a, b, c, d]: [u8; 5]) -> Result
 
 async fn expect(recv: &mut RecvStream, tag: u8, body: &[u8]) -> Result<()> {
     let (got, payload) = frame(recv).await?;
+    check_frame(got, &payload, tag, body)
+}
+
+fn check_frame(got: u8, payload: &[u8], tag: u8, body: &[u8]) -> Result<()> {
     check(
         got == tag && payload == body,
         "copy-frame",
