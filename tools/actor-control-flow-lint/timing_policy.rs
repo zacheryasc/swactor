@@ -221,6 +221,20 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
     ),
     timing(
         "switchboard-e2e-fuzz",
+        "session_containment::copy_quic::bounded::{closure#0}",
+        "tokio::time::timeout_at",
+        1,
+        "fixture protocol progress fuse on private authenticated copy streams; a timeout is a failed observation, never a product pass",
+    ),
+    timing(
+        "switchboard-e2e-fuzz",
+        "session_containment::copy_quic::observe_staged_payload::{closure#0}",
+        "tokio::time::sleep",
+        1,
+        "staged-file observation cadence while the production relay is mid-copy, bounded by the saved case deadline",
+    ),
+    timing(
+        "switchboard-e2e-fuzz",
         "fleet::tick",
         "std::thread::sleep",
         1,
@@ -323,6 +337,20 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "swactor_engine::EngineHandle::timer",
         2,
         "reuse an idle watchdog across output frames; rearm after expiry or IPC liveness ping",
+    ),
+    timing(
+        "switchboard",
+        "file_copy::Idle::<'a>::new",
+        "swactor_engine::EngineHandle::timer",
+        1,
+        "arm one external file copy idle watchdog per stream handler",
+    ),
+    timing(
+        "switchboard",
+        "file_copy::Idle::<'a>::wait::{closure#0}",
+        "swactor_engine::EngineHandle::timer",
+        1,
+        "reschedule a copy watchdog only after expiry when progress extended the deadline",
     ),
     timing(
         "switchboard",

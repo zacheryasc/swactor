@@ -39,7 +39,15 @@ and seeded tail.
 `session_containment` runs a short Linux production-path check. It checks the
 normal and daemon-death cleanup paths against host process identities,
 checks cancellation under backpressure with a live sibling on the same QUIC
-connection, and verifies that an unavailable launcher runs no command.
+connection, and verifies that an unavailable launcher runs no command. It
+also checks the production file copy path with isolated QUIC peers.
+
+`cargo xtask check-switchboard-session` checks both Lean models and their fixed
+histories. The Rust copy reducer runs the same histories. The component fuzz
+campaign adds stateful file copies to a temporary directory and checks
+publication and staging cleanup; use `SWITCHBOARD_COMPONENT_FUZZ_REPLAY` to
+replay a saved failing case. Default CI runs the fixed seeds and one generated
+case per language; `--heavy` raises the generated case count.
 
 To qualify the exact stripped distribution artifact rather than Cargo's test
 build:

@@ -79,6 +79,8 @@ pub struct Service {
     pub measurement_lease: crate::measurement::LeaseSlot,
     #[cfg(not(test))]
     pub connections: Connections,
+    #[cfg(not(test))]
+    pub copy_slots: tokio::sync::Semaphore,
 }
 
 impl Service {
@@ -180,6 +182,22 @@ impl Service {
             Frame::Describe => {
                 write_frame(send, &Frame::Name(self.name.clone())).await?;
                 return Ok(());
+            }
+            #[cfg(not(test))]
+            request @ (Frame::CopyPut { .. } | Frame::CopyGet { .. }) => {
+                let _slot = self
+                    .copy_slots
+                    .try_acquire()
+                    .context("file copy capacity exhausted")?;
+                return crate::file_copy::serve(
+                    connection.remote_id() == self.operator,
+                    &self.driver.listen_addr(),
+                    request,
+                    recv,
+                    send,
+                    &self.clock,
+                )
+                .await;
             }
             Frame::Open { target } => (target, None, None),
             Frame::OpenTerminal { target, size } => (target, Some(size), None),
@@ -381,6 +399,7 @@ impl Service {
 
     #[cfg(not(test))]
     async fn local_session(&self, mut stream: LocalStream) -> Result<()> {
+        let mut raw_download = false;
         let result = async {
             let mut described = false;
             let mut request = loop {
@@ -409,6 +428,19 @@ impl Service {
                         self.update_name(name, None).await?;
                         write_frame(&mut stream, &Frame::Ready).await?;
                         return Ok(());
+                    }
+                    mut request @ (Frame::CopyPut { .. } | Frame::CopyGet { .. }) => {
+                        let _slot = self.copy_slots.try_acquire().context("file copy capacity exhausted")?;
+                        let target = match &mut request {
+                            Frame::CopyPut { target, .. } | Frame::CopyGet { target, .. } => target,
+                            _ => unreachable!(),
+                        };
+                        let peer = self.resolve(target).await?;
+                        *target = peer.to_string();
+                        let (_transport, mut wire) = self.open_session(peer).await?;
+                        return crate::file_copy::relay(
+                            &mut stream, &mut wire.recv, &mut wire.send, request, &mut raw_download, &self.clock,
+                        ).await;
                     }
                     request @ (Frame::Open { .. }
                     | Frame::Exec { .. }
@@ -461,6 +493,11 @@ impl Service {
         }
         .await;
         if let Err(error) = result {
+            if raw_download {
+                // Closing the local stream before CopyDone discards the temp;
+                // a framed error inserted here could be mistaken for file data.
+                return Err(error);
+            }
             write_frame(&mut stream, &error_frame(error)).await?;
         }
         Ok(())

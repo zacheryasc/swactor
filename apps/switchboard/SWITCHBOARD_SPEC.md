@@ -93,7 +93,7 @@ Revisions are assigned where connection changes are observed, before actor deliv
 
 ## 5. Process streams and shell sessions
 
-Each bidirectional QUIC stream owns one process session. `swactor/shell/2`
+Each shell or exec QUIC stream owns one process session. `swactor/shell/2`
 negotiates independent stream cancellation and permits an operator to reuse the
 authenticated connection for new sessions to the same pinned member. The
 operator retains at most 16 such connections for reuse; eviction does not stop
@@ -156,6 +156,37 @@ Process adapter stream ownership and platform details are defined in
 [`SWACTOR_MANAGED_PROCESS_SPEC.md`](../../crates/process/SWACTOR_MANAGED_PROCESS_SPEC.md).
 The generic actor-output API is unordered; clients needing stream order must use
 an explicit stream rather than assume the actor API provides it.
+
+### Single-file copies
+
+`switchboard cp SOURCE DEST` uses the operator socket, the same authenticated
+connection and name resolution as `exec`, and a new stream per file. The member
+checks the pinned operator and requested target before any file operation.
+There is no process admission or shell expansion on this path.
+
+An upload request carries the literal path, source basename and byte length.
+The member accepts the request before the client sends raw bytes. The member
+publishes the temporary file only after the declared bytes, an explicit
+completion marker, and a clean QUIC finish, then acknowledges publication.
+A download response carries the basename and length before raw bytes. The
+local relay forwards completion only after the exact length, remote marker,
+and clean remote finish. A transport FIN without the marker is not completion.
+The local client publishes only after the relay's marker. Both receivers
+stage in the destination directory and rename into place. A lost upload
+acknowledgment means unknown outcome; no request is replayed.
+
+A daemon admits up to eight simultaneous copies, independent of shell
+capacity. A copy with no stream progress for 30 seconds is aborted on its
+own stream. This is an I/O deadline, not a bound on native filesystem calls
+or a promise to undo a rename that may already have begun.
+
+The [Lean copy model](verification/FileCopy.lean) checks the admission,
+completion, publication, and acknowledgment ordering for arbitrary legal
+histories. Rust runs the same fixed histories. Stateful fuzzing exercises
+actual file contents and staging cleanup; isolated native tests check that
+QUIC faults and the CLI obey the same contract. The model assumes truthful
+transport and rename observations: it does not verify QUIC, the filesystem,
+or power-loss durability.
 
 ### Verified authority and containment target
 

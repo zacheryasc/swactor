@@ -144,9 +144,6 @@ switchboard exec linux-demo -- printf '%s\n' 'one literal argument'
 printf 'input bytes' | switchboard exec linux-demo -- cat
 # Shell parsing is explicit:
 switchboard exec linux-demo -- sh -c 'uname -a; exit 23'
-# Streaming download and upload (not atomic replacement):
-switchboard exec linux-demo -- cat /remote/file > local-file
-switchboard exec linux-demo -- sh -c 'cat > "$1"' sh /remote/file < local-file
 ```
 
 `exec` requires `--` and a program, passes arguments literally, and always uses
@@ -155,6 +152,33 @@ streams and the program's exit status. Programs inherit the member service accou
 environment, working directory and PATH. Text arguments must be UTF-8 without NUL;
 empty arguments are preserved; the opening payload is limited to 16 KiB. Upgrade
 both operator and member before using `exec`; older nodes reject it.
+
+`cp` copies one regular file between this machine and a Switchboard member,
+using familiar `scp` operands:
+
+```sh
+switchboard cp ./build.tar thinkpad:/tmp/
+switchboard cp 'thinkpad:reports/build log.txt' ./
+switchboard cp thinkpad:/var/log/build.log ./thinkpad-build.log
+```
+
+Exactly one operand must be `COMPUTER:PATH`. Relative remote paths start in
+the member account's home. Paths are literal: quote whitespace and use `./`
+to disambiguate a local name containing `:`. Existing directories keep the
+source basename; a trailing separator requires a directory. Parents must
+already exist. Symlink source and destination entries aren't copied.
+
+The receiver replaces an existing file only after the full stream arrives.
+An interrupted transfer before publication leaves the previous destination
+intact. If an upload may have published but the member didn't confirm, `cp`
+reports **remote result unknown** and doesn't retry. Check the member before
+retrying. This is atomic replacement, not power-loss durability or metadata
+preservation. Upgrade the operator and member to use `cp`. It does not start a
+remote process and does not support recursion, resume, globs, or remote-to-remote
+copies.
+
+A daemon allows eight active copies at a time. A copy that stops making
+stream progress for 30 seconds times out without closing other sessions.
 
 On Linux, both commands require `/usr/bin/bwrap` (Bubblewrap) and a host that
 allows the member account to create user and PID namespaces. Install Bubblewrap

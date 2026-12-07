@@ -16,6 +16,7 @@ const SANITY_TEST_ENV: &[(&str, &str)] = &[
     ("DASHBOARD_FUZZ_CASES", "1"),
     ("IROH_DRIVER_FUZZ_CASES", "1"),
     ("SWITCHBOARD_COMPONENT_FUZZ_CASES", "1"),
+    ("SWITCHBOARD_COPY_FUZZ_CASES", "1"),
     ("PROCESS_FUZZ_CASES", "1"),
     ("SWACTOR_MACHINE_HISTORY_CASES", "8"),
     ("SWITCHBOARD_FLEET_PROFILE", "generated"),
@@ -115,7 +116,7 @@ COMMANDS:
   check-telemetry-isolation
                       Verify no frame types appear in control-plane modules.
   check-switchboard-session
-                      Check the Lean session proof and shared lifecycle histories.
+                      Check the Lean shell and file copy proofs and shared histories.
   lint                Run compiler contracts, Python timeout policy, and Clippy.
   test [--heavy]      Run native Rust tests/doctests, compiler contracts, embedded
                       Python tests, and extension actor tests using the Python .venv.
@@ -123,7 +124,7 @@ COMMANDS:
                       --heavy: normal fuzz counts and the full fleet deadline.
                       Run `cargo lint` separately for strict Clippy checks.
   ci [--allow-dirty] [--heavy]
-                      Run format, Lean session verification, lint, and test; write
+                      Run format, Lean Switchboard verification, lint, and test; write
                       target/ci/<commit>.json. --allow-dirty records a stamp the
                       pre-push hook will reject. --heavy records the full fuzz run.
   ci --install-hook   Install the pre-push hook that verifies a clean, green
@@ -235,16 +236,22 @@ pub fn run_session_model() -> ExitCode {
 }
 
 fn check_session_model() -> bool {
-    let mut lean = Command::new("lean");
-    lean.current_dir(workspace_root().join("apps/switchboard/verification"))
-        .args(["-DwarningAsError=true", "--run", "SessionAuthority.lean"]);
-    match swactor_process::command_status(&mut lean) {
-        Ok(status) => status.success(),
-        Err(error) => {
-            eprintln!("Switchboard session model: install Lean via elan, then retry: {error}");
-            false
-        }
-    }
+    ["SessionAuthority.lean", "FileCopy.lean"]
+        .into_iter()
+        .all(|model| {
+            let mut lean = Command::new("lean");
+            lean.current_dir(workspace_root().join("apps/switchboard/verification"))
+                .args(["-DwarningAsError=true", "--run", model]);
+            match swactor_process::command_status(&mut lean) {
+                Ok(status) => status.success(),
+                Err(error) => {
+                    eprintln!(
+                        "Switchboard model {model}: install Lean via elan, then retry: {error}"
+                    );
+                    false
+                }
+            }
+        })
 }
 
 pub fn run_lint() -> ExitCode {
