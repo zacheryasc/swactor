@@ -400,7 +400,7 @@ async fn stop_signal() -> Result<()> {
 #[cfg(not(test))]
 fn client_engine() -> Result<(Engine, Runtime)> {
     // Retain the runtime for non-destructive snapshots before engine destruction.
-    let parts = swactor::runtime::RuntimeParts::new(Default::default());
+    let parts = swactor::runtime::RuntimeParts::new(cluster::runtime_config());
     let runtime = parts.runtime().clone();
     let engine = Engine::new(
         parts,
@@ -790,14 +790,15 @@ fn main() -> Result<()> {
     let runtime_config = perf
         .as_ref()
         .map(|(config, _)| config.runtime_config())
-        .unwrap_or_default();
+        .unwrap_or_else(cluster::runtime_config);
     let tokio_config = perf
         .as_ref()
         .map(|(config, _)| config.tokio_config())
         .unwrap_or_default();
     let (parts, codec, router) = cluster::runtime_parts_with(runtime_config);
     let runtime = parts.runtime().clone();
-    let telemetry = telemetry::NodeTelemetry::new(&options.state, secret.public(), &options.name)?;
+    let telemetry =
+        telemetry::NodeTelemetry::new(&options.state, secret.public(), &options.name, operator)?;
     telemetry.install_stats_hook(&runtime);
     let engine = Engine::new(parts, TokioBackend::new(tokio_config)?)?;
     let metrics = Arc::clone(engine.metrics());
@@ -889,6 +890,7 @@ fn main() -> Result<()> {
             runtime.create_sender(),
             effects,
             completion.clone(),
+            is_operator,
         ))
         .map_err(|error| anyhow::anyhow!("start node lifecycle: {error:?}"))?;
     let observability = observability::Observability::new(

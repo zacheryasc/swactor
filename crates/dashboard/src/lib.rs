@@ -10,6 +10,7 @@ mod live_explorer;
 pub mod record_assembly;
 mod remote_telemetry;
 mod runtime_pressure;
+mod sampling_demand;
 mod server;
 mod store;
 pub mod swactor;
@@ -17,6 +18,7 @@ pub mod view;
 
 pub use control_plane::ControlPlaneView;
 pub use remote_telemetry::RemoteTelemetry;
+pub use sampling_demand::{SamplingDemand, SamplingWatcher};
 
 use std::sync::Arc;
 use std::{io, net::SocketAddr};
@@ -187,6 +189,41 @@ impl Serialize for FrameEvent {
     }
 }
 
+// Raw history is unconditional, but an SSE ring only serves clients
+// subscribed at publication time. Allocate it on the first subscription.
+pub(crate) struct FrameBroadcast {
+    capacity: usize,
+    sender: std::sync::OnceLock<broadcast::Sender<Arc<FrameEvent>>>,
+}
+
+impl FrameBroadcast {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            capacity: capacity.max(1),
+            sender: Default::default(),
+        })
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Arc<FrameEvent>> {
+        self.sender
+            .get_or_init(|| broadcast::channel(self.capacity).0)
+            .subscribe()
+    }
+
+    #[cfg(test)]
+    fn receiver_count(&self) -> usize {
+        self.sender
+            .get()
+            .map_or(0, broadcast::Sender::receiver_count)
+    }
+
+    fn publish(&self, frame: Arc<FrameEvent>) {
+        if let Some(sender) = self.sender.get() {
+            let _ = sender.send(frame);
+        }
+    }
+}
+
 /// Handle to the read-only dashboard server.
 ///
 /// The handle's data path publishes observed telemetry frames to HTTP clients
@@ -195,10 +232,11 @@ impl Serialize for FrameEvent {
 #[derive(Clone)]
 pub struct DashboardHandle {
     address: SocketAddr,
-    frames: broadcast::Sender<FrameEvent>,
+    frames: Arc<FrameBroadcast>,
     store: Arc<DashboardStore>,
     views: Arc<ViewRegistry>,
     page_script_urls: Arc<Vec<String>>,
+    sampling_demand: SamplingDemand,
     shutdown_requested: watch::Sender<bool>,
     ready: watch::Sender<Option<Result<SocketAddr, Arc<io::Error>>>>,
 }
@@ -218,16 +256,21 @@ impl DashboardHandle {
             config.raw_frame_history,
             Arc::clone(&views),
         ));
-        let (frames, _) = broadcast::channel(config.frame_buffer.max(1));
         Self {
             address: SocketAddr::new(config.bind, config.port),
-            frames,
+            frames: FrameBroadcast::new(config.frame_buffer),
             store,
             page_script_urls: Arc::new(config.page_script_urls),
             views,
+            sampling_demand: SamplingDemand::new(),
             shutdown_requested: watch::channel(false).0,
             ready: watch::channel(None).0,
         }
+    }
+
+    /// Shared live-hardware audience for producers that opt into on-demand sampling.
+    pub fn sampling_demand(&self) -> SamplingDemand {
+        self.sampling_demand.clone()
     }
 
     /// Register a read-only view. External crates can keep their interpretation
@@ -239,13 +282,14 @@ impl DashboardHandle {
     /// Publish one incoming telemetry frame to raw clients and all matching views.
     pub fn ingest(&self, stream: &StreamId, frame: &Frame) {
         let event = self.store.ingest(stream, frame);
-        let _ = self.frames.send(event);
+        self.frames.publish(event);
     }
 
     /// Publish an already-serialized frame event to raw clients and views.
     pub fn publish(&self, event: FrameEvent) {
-        self.store.publish(event.clone());
-        let _ = self.frames.send(event);
+        let event = Arc::new(event);
+        self.store.publish(Arc::clone(&event));
+        self.frames.publish(event);
     }
 
     /// Stop the HTTP server.
@@ -269,17 +313,23 @@ impl DashboardHandle {
         }
     }
 
-    /// Build the HTTP server future for an embedding runtime to poll directly.
-    pub fn http_server(&self) -> impl Future<Output = ()> + Send + 'static {
-        let state = server::AppState {
+    fn server_state(&self, plugin_pages: Vec<PluginPage>) -> server::AppState {
+        server::AppState {
             frames: self.frames.clone(),
             store: Arc::clone(&self.store),
             views: Arc::clone(&self.views),
-            plugin_pages: Arc::new(Vec::new()),
+            plugin_pages: Arc::new(plugin_pages),
             page_script_urls: Arc::clone(&self.page_script_urls),
+            sampling_demand: self.sampling_demand(),
+            snapshot_deadline: watch::channel(None).0,
             shutdown_requested: self.shutdown_requested.clone(),
             ready: self.ready.clone(),
-        };
+        }
+    }
+
+    /// Build the HTTP server future for an embedding runtime to poll directly.
+    pub fn http_server(&self) -> impl Future<Output = ()> + Send + 'static {
+        let state = self.server_state(Vec::new());
         let address = self.address;
         async move {
             server::run_server(state, address).await;
@@ -293,15 +343,7 @@ impl DashboardHandle {
         &self,
         routes: axum::Router,
     ) -> impl Future<Output = ()> + Send + 'static {
-        let state = server::AppState {
-            frames: self.frames.clone(),
-            store: Arc::clone(&self.store),
-            views: Arc::clone(&self.views),
-            plugin_pages: Arc::new(Vec::new()),
-            page_script_urls: Arc::clone(&self.page_script_urls),
-            shutdown_requested: self.shutdown_requested.clone(),
-            ready: self.ready.clone(),
-        };
+        let state = self.server_state(Vec::new());
         let address = self.address;
         async move {
             server::run_server_with_routes(state, address, routes).await;
@@ -320,15 +362,7 @@ impl DashboardHandle {
             routes = routes.merge(plugin.routes);
             plugin_pages.extend(plugin.pages);
         }
-        let state = server::AppState {
-            frames: self.frames.clone(),
-            store: Arc::clone(&self.store),
-            views: Arc::clone(&self.views),
-            plugin_pages: Arc::new(plugin_pages),
-            page_script_urls: Arc::clone(&self.page_script_urls),
-            shutdown_requested: self.shutdown_requested.clone(),
-            ready: self.ready.clone(),
-        };
+        let state = self.server_state(plugin_pages);
         let address = self.address;
         async move {
             server::run_server_with_routes(state, address, routes).await;

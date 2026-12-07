@@ -56,7 +56,7 @@ To qualify the exact stripped distribution artifact rather than Cargo's test
 build:
 
 ```sh
-cargo build --locked --profile switchboard-dist -p switchboard --bin switchboard
+cargo switchboard-dist
 SWITCHBOARD_CONTAINMENT_BINARY="$PWD/target/switchboard-dist/switchboard" \
   cargo test --locked -p switchboard --test session_containment
 ```
@@ -112,7 +112,7 @@ operations guide's bootstrap setup first; refresh the public deployment copy bef
 every image build:
 
 ```sh
-cargo build --locked --profile switchboard-dist -p switchboard --bin switchboard
+cargo switchboard-dist
 cp .config/switchboard/bootstrap.json target/switchboard-dist/bootstrap.json
 docker build -f apps/switchboard/linux/Dockerfile -t switchboard-linux:local .
 docker run -d --init --name switchboard-linux \

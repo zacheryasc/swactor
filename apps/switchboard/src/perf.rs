@@ -79,7 +79,7 @@ pub(crate) struct Config {
 impl Config {
     #[cfg(not(test))]
     pub(crate) fn runtime_config(&self) -> RuntimeConfig {
-        let mut config = RuntimeConfig::default();
+        let mut config = crate::cluster::runtime_config();
         if let Some(workers) = self.workers {
             config.worker_count = workers.max(1);
         }

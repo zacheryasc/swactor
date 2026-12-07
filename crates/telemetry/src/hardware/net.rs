@@ -14,6 +14,9 @@ const PROC_NET_DEV: &str = "/proc/net/dev";
 pub struct HostNetSample {
     pub schema: String,
     pub seq: u64,
+    /// First sample sequence after resuming; rates must not span epochs.
+    #[serde(default)]
+    pub sampling_epoch: u64,
     pub sample_unix_ms: u64,
     pub interfaces: Vec<NetInterfaceSample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,6 +28,7 @@ impl HostNetSample {
         Self {
             schema: SCHEMA.to_string(),
             seq,
+            sampling_epoch: 0,
             sample_unix_ms: unix_ms_now(),
             interfaces: Vec::new(),
             error: Some(error.into()),
@@ -55,6 +59,7 @@ pub fn sample(seq: u64) -> HostNetSample {
         Ok(raw) => HostNetSample {
             schema: SCHEMA.to_string(),
             seq,
+            sampling_epoch: 0,
             sample_unix_ms,
             interfaces: parse_proc_net_dev(&raw),
             error: None,
@@ -62,6 +67,7 @@ pub fn sample(seq: u64) -> HostNetSample {
         Err(error) => HostNetSample {
             schema: SCHEMA.to_string(),
             seq,
+            sampling_epoch: 0,
             sample_unix_ms,
             interfaces: Vec::new(),
             error: Some(format!("read {PROC_NET_DEV}: {error}")),

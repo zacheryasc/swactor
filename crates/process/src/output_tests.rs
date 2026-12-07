@@ -402,11 +402,16 @@ fn full_pipe_and_native_terminal_cancel_without_consumer_or_input_progress() {
             full(&output);
             let pending = input.write(vec![b'z'; 16 * 1024]);
             let mut pending = std::pin::pin!(pending);
-            let _ = poll(pending.as_mut());
+            let first = poll(pending.as_mut());
             output.cancel().unwrap();
             // Deliberately no recv: producer and supervisor must finish anyway.
             until(|| output.buffer.state.lock().unwrap().finished);
-            complete(pending).ok(); // An already delivered write may succeed.
+            match first {
+                Poll::Ready(result) => result.unwrap(), // Delivered before cancellation.
+                Poll::Pending => {
+                    let _ = complete(pending); // Delivery can race cancellation.
+                }
+            }
             assert!(identity.exited());
             let (_, _, status) = drain(&mut output, &mut seed);
             assert_ne!(status, ExitStatus::Code(23));

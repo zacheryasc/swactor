@@ -555,8 +555,8 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "switchboard",
         "telemetry_access::serve::{closure#0}::{closure#0}",
         "swactor_engine::EngineHandle::timeout",
-        2,
-        "authenticated telemetry request-stream and request-body read deadlines",
+        3,
+        "authenticated telemetry request stream, request body and response stream establishment deadlines",
     ),
     timing(
         "switchboard",
@@ -569,8 +569,29 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "switchboard",
         "telemetry_access::pull::{closure#0}",
         "swactor_engine::EngineHandle::timeout",
+        1,
+        "member telemetry answer-header deadline",
+    ),
+    timing(
+        "switchboard",
+        "telemetry_access::receive_events::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "member telemetry event stream read deadline",
+    ),
+    timing(
+        "switchboard",
+        "telemetry_access::receive_demand::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "authenticated operator must open its negotiated demand stream and provide its first vote",
+    ),
+    timing(
+        "switchboard",
+        "telemetry_access::send_demand::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
         2,
-        "member telemetry answer-header and external stream read deadlines",
+        "negotiated demand stream establishment and flow-controlled vote writes; no periodic lease renewals",
     ),
     timing(
         "switchboard",
@@ -782,6 +803,13 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         1,
         "bounded external telemetry observation",
     ),
+    timing(
+        "dashboard",
+        "server::expire_snapshot_lease::{closure#0}",
+        "tokio::time::sleep_until",
+        1,
+        "expire the shared external HTTP snapshot audience lease",
+    ),
     // Test and harness safety fuses. These bound real external concurrency;
     // virtual-time behavior continues to use the stepping backend.
     timing(
@@ -797,6 +825,13 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "tokio::time::timeout",
         1,
         "test HTTP completion fuse",
+    ),
+    timing(
+        "dashboard",
+        "fuzz_ir::http::tests::disconnect_releases_open_sse_demand_and_allows_shutdown::{closure#0}::{closure#0}",
+        "tokio::time::timeout",
+        1,
+        "bound real TCP disconnect observation in the sampling audience test",
     ),
     timing(
         "data-plane",
@@ -1322,13 +1357,6 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "tokio::time::timeout",
         1,
         "provider cleanup test non-completion fuse",
-    ),
-    timing(
-        "telemetry",
-        "hardware::tests::blocking_sampler_runs_sequentially_with_monotonic_sequences",
-        "std::sync::mpsc::Receiver::recv_timeout",
-        2,
-        "sampler test completion fuse",
     ),
     timing(
         "telemetry",

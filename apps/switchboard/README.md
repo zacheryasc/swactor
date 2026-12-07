@@ -44,11 +44,14 @@ and the configured `bootstrap.json` in one directory. Copy only those two files,
 not the operator's state or private key. Switchboard always reads bootstrap
 beside the executable, regardless of the working directory.
 
-For distribution, build with
-`cargo build --locked --profile switchboard-dist -p switchboard --bin switchboard`
-and copy `target/switchboard-dist/switchboard` (or `switchboard.exe`). It uses
-the regular release optimization settings and strips symbols. The regular
-`--release` build keeps symbols for profiling.
+For distribution, run `cargo switchboard-dist` and copy
+`target/switchboard-dist/switchboard` (or `switchboard.exe`). The command strips
+symbols, uses size optimization and whole-program linking, and keeps speed
+optimization for QUIC, cryptography and compression. It also omits internal
+`tracing`/`log` callsites: the standalone executable installs no subscriber or
+logger. CLI diagnostics, dashboard telemetry, `switchboard trace` reports and
+`SWITCHBOARD_TRACE` recordings are unchanged. Use a regular `--release` build
+for profiling with symbols and internal instrumentation.
 
 To reduce transfer size without changing the installed executable, compress it
 with `zstd -9 -k target/switchboard-dist/switchboard`. Transfer the `.zst` and
@@ -456,9 +459,23 @@ remote QUIC telemetry.
 Fleet cards show local/remote CPU, memory, storage, GPU, network and actor details.
 The live explorer is `/view/telemetry/live`; JSON snapshots are `/api/view/fleet`
 and `/api/view/telemetry/live`; `/events` carries SSE. `switchboard.node` includes
-identity, membership/connectivity and build provenance. Host samples publish every
-second; CPU/network need two samples. CPU/memory/storage/network collectors use
-Linux host interfaces. GPU uses NVIDIA `nvidia-smi`; if the tool is missing or
+identity, membership/connectivity and build provenance. Roster, actor, wire and
+node status updates continue even with no dashboard open.
+
+CPU, memory, storage, GPU and network are sampled about once a second **while
+watched**. A visible dashboard or hardware SSE consumer keeps sampling active;
+hardware snapshot requests renew a short lease, so a one-off request may return
+the last observation while probes restart. Hiding or closing the last tab stops
+its live demand; other viewers and unexpired snapshot leases still count. A
+member samples if either its own dashboard or its authenticated operator has a
+viewer. Disconnecting the operator releases its vote without affecting local
+viewers. A legacy operator pull counts as watched for its entire connection;
+older members continue sampling regardless of demand.
+
+An already running probe can finish after the last viewer leaves. Idle time is
+not backfilled; CPU and network rates need two observations in the new watched
+period. CPU/memory/storage/network collectors use Linux host interfaces.
+GPU uses NVIDIA `nvidia-smi`; if the tool is missing or
 reports no devices, the sampler checks again after one minute. Until then, empty
 GPU samples retain the last probe's timestamp and have no query duration. Working
 GPUs and failed queries are still probed every second.

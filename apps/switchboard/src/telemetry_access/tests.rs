@@ -105,7 +105,8 @@ fn only_operator_can_pull_members_and_operator_never_serves() {
         let operator = endpoint(Some(operator_key)).await;
         let stranger = endpoint(None).await;
         let telemetry = source(member.id());
-        let slots = Arc::new(Semaphore::new(MAX_PULL_SESSIONS));
+        let pulls = MemberPulls::new(MAX_PULL_SESSIONS, SamplingDemand::new());
+        let watching = pulls.sampling.subscribe();
         for (caller, is_operator, allowed) in [
             (&stranger, false, false),
             (&operator, true, false),
@@ -122,7 +123,7 @@ fn only_operator_can_pull_members_and_operator_never_serves() {
                 incoming,
                 telemetry.clone(),
                 (!is_operator).then_some(operator.id()),
-                &slots,
+                &pulls,
                 observability.clone(),
             );
             if allowed {
@@ -133,6 +134,8 @@ fn only_operator_can_pull_members_and_operator_never_serves() {
                 let mut recv = client.accept_uni().await.unwrap();
                 let header = read_stream_header(&mut recv).await.unwrap();
                 assert_eq!(header.stream.stream, *telemetry.stream_id());
+                assert!(header.token.is_empty());
+                assert!(*watching.borrow(), "legacy operators keep sampling active");
             } else {
                 let error = client.closed().await;
                 assert!(
@@ -141,8 +144,15 @@ fn only_operator_can_pull_members_and_operator_never_serves() {
                     "unexpected close: {error}"
                 );
                 assert_eq!(telemetry.subscriber_count(), 0);
+                assert!(!*watching.borrow());
             }
             client.close(0u32.into(), b"test done");
+            let _all = pulls
+                .slots
+                .acquire_many(MAX_PULL_SESSIONS as u32)
+                .await
+                .unwrap();
+            assert!(!*watching.borrow());
         }
         stranger.close().await;
         operator.close().await;
@@ -239,6 +249,7 @@ fn verified_collection_preserves_frames_and_cancellation() {
         producer.submit_text(channel, "trusted-data");
         telemetry.tick();
         let dashboard = DashboardHandle::new(DashboardConfig::default());
+        let operator_demand = dashboard.sampling_demand();
         let observed = Arc::new(Observed::default());
         dashboard.register_view(observed.clone());
         let collector = collect(
@@ -250,22 +261,39 @@ fn verified_collection_preserves_frames_and_cancellation() {
             observability.clone(),
         );
         let incoming = member.accept().await.unwrap().await.unwrap();
-        let slots = Arc::new(Semaphore::new(1));
+        let pulls = MemberPulls::new(1, SamplingDemand::new());
+        let mut watching = pulls.sampling.subscribe();
         serve(
             &tasks,
             &clock,
             incoming.clone(),
             telemetry.clone(),
             Some(operator.id()),
-            &slots,
+            &pulls,
             observability.clone(),
         );
         observed.1.notified().await;
         let frame = observed.0.lock()[0].clone();
         assert_eq!(frame.stream.node, member.id().to_string());
         assert_eq!(frame.payload, b"trusted-data");
+        assert!(
+            !*watching.borrow(),
+            "baseline collection alone is not a viewer"
+        );
+        let viewer = operator_demand.acquire();
+        assert!(*watching.wait_for(|active| *active).await.unwrap());
+        drop(viewer);
+        assert!(!*watching.wait_for(|active| !*active).await.unwrap());
+        let first_viewer = operator_demand.acquire();
+        let _second_viewer = operator_demand.acquire();
+        drop(first_viewer);
+        assert!(*watching.wait_for(|active| *active).await.unwrap());
         incoming.close(0u32.into(), b"test reconnect");
-        drop(slots.acquire().await.unwrap());
+        drop(pulls.slots.acquire().await.unwrap());
+        assert!(
+            !*watching.borrow(),
+            "disconnect must release the remote vote"
+        );
         collector.retry();
         let incoming = member.accept().await.unwrap().await.unwrap();
         serve(
@@ -274,12 +302,14 @@ fn verified_collection_preserves_frames_and_cancellation() {
             incoming.clone(),
             telemetry.clone(),
             Some(operator.id()),
-            &slots,
+            &pulls,
             observability.clone(),
         );
         producer.submit_text(channel, "after-reconnect");
         telemetry.tick();
         observed.1.notified().await;
+        assert!(*watching.wait_for(|active| *active).await.unwrap());
+        let local_viewer = pulls.sampling.acquire();
         {
             let frames = observed.0.lock();
             assert_eq!(
@@ -294,8 +324,59 @@ fn verified_collection_preserves_frames_and_cancellation() {
         // Either the remote close or the server's own stream teardown can win.
         // Cancellation must close the connection and release its subscription.
         incoming.closed().await;
-        let _permit = slots.acquire().await.unwrap();
+        let _permit = pulls.slots.acquire().await.unwrap();
+        assert!(*watching.borrow(), "a local member viewer remains");
+        drop(local_viewer);
+        assert!(!*watching.borrow(), "cancelled pull has no stale vote");
         assert_eq!(telemetry.subscriber_count(), 0);
+        operator.close().await;
+        member.close().await;
+    });
+}
+
+#[test]
+fn legacy_member_echoing_the_offer_is_collected_without_a_control_stream() {
+    run!(|tasks: TaskSpawner,
+          clock: EngineHandle,
+          operator_key: iroh::SecretKey,
+          _observability: Observability| async move {
+        let member = endpoint(None).await;
+        let operator = endpoint(Some(operator_key)).await;
+        let telemetry = source(member.id());
+        let producer = telemetry.producer();
+        let channel = producer.register_channel("test", ChannelContent::TextStream);
+        producer.submit_text(channel, "legacy sample");
+        telemetry.tick();
+        let dashboard = DashboardHandle::new(DashboardConfig::default());
+        let _viewer = dashboard.sampling_demand().acquire();
+        let observed = Arc::new(Observed::default());
+        dashboard.register_view(observed.clone());
+        let (client, incoming) =
+            tokio::join!(operator.connect(address(&member), TELEMETRY_ALPN), async {
+                member.accept().await.unwrap().await.unwrap()
+            });
+        let client = client.unwrap();
+        iroh_driver::telemetry_transport::spawn_pull_server(&tasks, incoming.clone(), telemetry);
+        let expected = member.id().to_string();
+        let mut cursor = None;
+        let (result, ()) = tokio::join!(
+            pull(&clock, &client, &expected, &dashboard, &mut cursor),
+            async {
+                observed.1.notified().await;
+                assert_eq!(observed.0.lock()[0].payload, b"legacy sample");
+                // This must be the first uni stream after the pull request:
+                // an echoed token did not negotiate a control stream.
+                let mut send = client.open_uni().await.unwrap();
+                send.write_all(&[42]).await.unwrap();
+                send.finish().unwrap();
+                let mut recv = incoming.accept_uni().await.unwrap();
+                let mut value = [0];
+                recv.read_exact(&mut value).await.unwrap();
+                assert_eq!(value, [42]);
+                client.close(0u32.into(), b"legacy test complete");
+            }
+        );
+        assert!(result.is_err(), "client closed the live telemetry pull");
         operator.close().await;
         member.close().await;
     });

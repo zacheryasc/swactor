@@ -2,12 +2,8 @@
 //!
 //! Substrate-neutral: each driver owns one core worker. A poll runs one
 //! [`Worker::try_tick`] — synchronous, returns immediately — then re-arms
-//! itself. While its worker keeps doing work the driver re-arms immediately by
-//! waking its own waker; once a tick finds no work the driver parks on a
-//! backend timer for the backend's idle interval instead of spinning at
-//! scheduler speed. There is no inbox-wake or readiness mechanism; the next
-//! poll — self-wake or timer — observes newly delivered messages
-//! (ENGINE_SPEC.md).
+//! itself. Busy workers re-arm immediately; idle workers wake on ingress,
+//! observer census deadlines, or an extension's polling interval.
 
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -27,13 +23,10 @@ use swactor::worker::Worker;
 /// - The worker did work, or the interval is zero: re-arm immediately via
 ///   `cx.waker().wake_by_ref()`, handing control back to the substrate
 ///   scheduler between ticks so other engine work progresses.
-/// - The worker was idle: arm one backend timer for the idle interval and park
-///   on it. The timer firing re-polls, so newly delivered work is observed
-///   within one interval.
+/// - The worker was idle: register for enqueue notifications and, only if
+///   needed, arm a timer for the next census or worker-extension check.
 ///
-/// Either way every poll ticks exactly once. The driver allocates nothing per
-/// busy turn and touches the backend only on idle transitions, never on the
-/// busy path (ENGINE_SPEC.md §8).
+/// Every poll ticks exactly once. The busy path never arms a timer.
 ///
 /// On the stepping test backend the default interval is zero and the waker is
 /// a no-op; each `step` re-polls every task, so one `step` still advances the
@@ -50,7 +43,7 @@ struct CoreDriver {
     worker: Worker,
     /// Weak backend reference, upgraded only when arming an idle timer.
     backend: Weak<dyn ExecutionBackend>,
-    /// Idle park interval; zero means re-arm immediately after every tick.
+    /// Extension polling interval; zero selects always-immediate ticks.
     idle_poll: Duration,
     /// The armed idle timer, present only while parked.
     idle_timer: Option<BoxTimer>,
@@ -80,30 +73,24 @@ impl Future for CoreDriver {
             return Poll::Pending;
         }
 
-        // Idle: park on a backend timer instead of spinning.
-        if this.idle_timer.is_none() {
+        let deadline = this.worker.prepare_park(cx.waker(), this.idle_poll);
+        this.idle_timer = None;
+        if let Some(delay) = deadline {
+            if delay.is_zero() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             let Some(backend) = this.backend.upgrade() else {
-                // Engine dropped: the substrate cancels this task on backend
-                // drop, so park rather than spin.
                 return Poll::Pending;
             };
-            this.idle_timer = Some(backend.timer(this.idle_poll));
+            let mut timer = backend.timer(delay);
+            if timer.as_mut().poll(cx).is_ready() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.idle_timer = Some(timer);
         }
-        // Poll the armed timer to register `cx` with it; when it fires the
-        // task is woken, re-polled, and ticks again.
-        if this
-            .idle_timer
-            .as_mut()
-            .unwrap()
-            .as_mut()
-            .poll(cx)
-            .is_ready()
-        {
-            this.idle_timer = None;
-            cx.waker().wake_by_ref();
-        } else {
-            this.park_started = this.metrics.begin_park();
-        }
+        this.park_started = this.metrics.begin_park();
         Poll::Pending
     }
 }

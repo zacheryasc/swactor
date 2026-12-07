@@ -13,25 +13,29 @@ use futures_util::stream::FuturesUnordered;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
-use tokio::sync::broadcast;
+use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 
 use crate::store::DashboardStore;
 use crate::view::ViewRegistry;
-use crate::{FrameEvent, PluginPage};
+use crate::{FrameBroadcast, PluginPage, SamplingDemand};
 
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const SNAPSHOT_LEASE: Duration = Duration::from_secs(3);
 // Count a socket before it starts parsing headers and until HTTP finishes.
 const HTTP_CONNECTION_LIMIT: usize = 128;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
-    pub frames: broadcast::Sender<FrameEvent>,
+    pub frames: Arc<FrameBroadcast>,
     pub store: Arc<DashboardStore>,
     pub views: Arc<ViewRegistry>,
     pub plugin_pages: Arc<Vec<PluginPage>>,
     pub page_script_urls: Arc<Vec<String>>,
+    pub sampling_demand: SamplingDemand,
+    pub snapshot_deadline: watch::Sender<Option<Instant>>,
     pub shutdown_requested: tokio::sync::watch::Sender<bool>,
     pub ready:
         tokio::sync::watch::Sender<Option<Result<std::net::SocketAddr, Arc<std::io::Error>>>>,
@@ -72,6 +76,11 @@ async fn run_with_connection_limit(
     state.ready.send_replace(Some(Ok(address)));
     let shutdown_requested = state.shutdown_requested.clone();
     let mut shutdown = shutdown_requested.subscribe();
+    let leases = expire_snapshot_lease(
+        state.snapshot_deadline.subscribe(),
+        state.sampling_demand.clone(),
+    );
+    tokio::pin!(leases);
     let service = TowerToHyperService::new(router(state).merge(extra));
     let mut http = http1::Builder::new();
     // Hyper disarms this timer after parsing headers. Body reads, handlers
@@ -84,6 +93,7 @@ async fn run_with_connection_limit(
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|requested| *requested) => break,
+            _ = &mut leases => unreachable!("service retains the lease sender"),
             Some(_) = connections.next() => {},
             (stream, _) = axum::serve::Listener::accept(&mut listener) => {
                 if connections.len() >= connection_limit {
@@ -114,6 +124,7 @@ pub(crate) fn router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/", get(root_page))
         .route("/events", get(frame_stream))
+        .route("/api/watch", get(watch_page))
         .route("/api/frames", get(recent_frames))
         .route("/api/views", get(views_json))
         .route("/api/view/{*path}", get(view_snapshot))
@@ -248,6 +259,7 @@ fn inject_nav(html: &str, active_path: &str, state: &AppState) -> String {
     }
     let nav = format!(
         concat!(
+            "<script>{}</script>",
             r#"<script>try{{var t=localStorage.getItem('swactor-theme');document.documentElement.dataset.theme=t||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark')}}catch(e){{}}</script>"#,
             r#"<style>"#,
             r#".sw-nav{{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 16px;padding:8px;"#,
@@ -272,9 +284,23 @@ fn inject_nav(html: &str, active_path: &str, state: &AppState) -> String {
             r#"<button class="sw-theme" aria-label="Toggle light or dark theme" title="Toggle light or dark theme""#,
             r#" onclick="var d=document.documentElement;d.dataset.theme=d.dataset.theme==='light'?'dark':'light';try{{localStorage.setItem('swactor-theme',d.dataset.theme)}}catch(e){{}}">◐</button></nav>"#,
         ),
+        include_str!("visible_page.js"),
         links.join("")
     );
-    let rendered = html.replace(NAV_PLACEHOLDER, &nav);
+    let rendered = if html.contains(NAV_PLACEHOLDER) {
+        html.replace(NAV_PLACEHOLDER, &nav)
+    } else {
+        let at = html.find("</head>").unwrap_or(html.len());
+        let (before, after) = html.split_at(at);
+        [
+            before,
+            "<script>",
+            include_str!("visible_page.js"),
+            "</script>",
+            after,
+        ]
+        .concat()
+    };
     if state.page_script_urls.is_empty() {
         return rendered;
     }
@@ -294,7 +320,41 @@ fn escape_html(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn recent_frames(State(state): State<AppState>) -> Json<Vec<FrameEvent>> {
+// One renewable lease per server, not one task or timer per request. A renewal
+// can only extend the deadline, so it need not interrupt an existing sleep.
+async fn expire_snapshot_lease(
+    mut deadlines: watch::Receiver<Option<Instant>>,
+    demand: SamplingDemand,
+) {
+    let mut watcher = None;
+    loop {
+        let deadline = *deadlines.borrow_and_update();
+        if let Some(deadline) = deadline.filter(|until| *until > Instant::now()) {
+            watcher.get_or_insert_with(|| demand.acquire());
+            tokio::time::sleep_until(deadline).await;
+        } else {
+            drop(watcher.take());
+            if deadlines.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl AppState {
+    fn renew_snapshot_lease(&self) {
+        self.snapshot_deadline
+            .send_replace(Some(Instant::now() + SNAPSHOT_LEASE));
+    }
+}
+
+async fn recent_frames(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> Json<crate::store::RecentFrames> {
+    if !request.headers().contains_key("x-dashboard-watched") {
+        state.renew_snapshot_lease();
+    }
     Json(state.store.recent_frames())
 }
 
@@ -320,12 +380,25 @@ async fn view_snapshot(
     Path(path): Path<String>,
     RawQuery(query): RawQuery,
     State(state): State<AppState>,
+    request: axum::extract::Request,
 ) -> Response {
     // `/api/view/<path>/detail?<query>` serves bounded per-entity detail.
     if let Some(base) = path.strip_suffix("/detail") {
         let query = query.unwrap_or_default();
         return match state.views.detail(base, &query) {
-            Some(snapshot) => Json(snapshot).into_response(),
+            Some(snapshot) => {
+                let hardware_detail = base != "fleet"
+                    || !query
+                        .split('&')
+                        .any(|p| p.starts_with("actor=") || p.starts_with("task="));
+                if hardware_detail
+                    && !request.headers().contains_key("x-dashboard-watched")
+                    && state.views.observes_hardware(base)
+                {
+                    state.renew_snapshot_lease();
+                }
+                Json(snapshot).into_response()
+            }
             None => (StatusCode::NOT_FOUND, "unknown dashboard detail").into_response(),
         };
     }
@@ -333,7 +406,14 @@ async fn view_snapshot(
         .views
         .snapshot(&path, query.as_deref().unwrap_or_default())
     {
-        Some(snapshot) => Json(snapshot).into_response(),
+        Some(snapshot) => {
+            if !request.headers().contains_key("x-dashboard-watched")
+                && state.views.observes_hardware(&path)
+            {
+                state.renew_snapshot_lease();
+            }
+            Json(snapshot).into_response()
+        }
         None => (StatusCode::NOT_FOUND, "unknown dashboard view").into_response(),
     }
 }
@@ -345,13 +425,33 @@ async fn view_page(Path(path): Path<String>, State(state): State<AppState>) -> R
     }
 }
 
+fn watched_events<S>(
+    state: AppState,
+    events: S,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>
+where
+    S: tokio_stream::Stream<Item = Result<Event, Infallible>> + Send + 'static,
+{
+    let watcher = state.sampling_demand.acquire();
+    let mut shutdown = state.shutdown_requested.subscribe();
+    let events = futures_util::StreamExt::take_until(events, async move {
+        let _watcher = watcher;
+        let _ = shutdown.wait_for(|stop| *stop).await;
+    });
+    Sse::new(events).keep_alive(KeepAlive::default())
+}
+
+async fn watch_page(State(state): State<AppState>) -> impl IntoResponse {
+    watched_events(state, futures_util::stream::pending())
+}
+
 async fn frame_stream(
     State(state): State<AppState>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let events = BroadcastStream::new(state.frames.subscribe()).filter_map(|frame| {
         let event = match frame {
             Ok(frame) => {
-                let json = serde_json::to_string(&frame).ok()?;
+                let json = serde_json::to_string(frame.as_ref()).ok()?;
                 Event::default().event("frame").data(json)
             }
             Err(BroadcastStreamRecvError::Lagged(skipped)) => {
@@ -361,7 +461,7 @@ async fn frame_stream(
         };
         Some(Ok(event))
     });
-    Sse::new(events).keep_alive(KeepAlive::default())
+    watched_events(state, events)
 }
 
 #[cfg(test)]
@@ -567,16 +667,108 @@ mod tests {
     fn state_with_plugin(page: PluginPage) -> AppState {
         let views = Arc::new(ViewRegistry::new());
         let store = Arc::new(DashboardStore::new(1, Arc::clone(&views)));
-        let (frames, _) = broadcast::channel(1);
+        let frames = FrameBroadcast::new(1);
         AppState {
             frames,
             store,
             views,
             plugin_pages: Arc::new(vec![page]),
             page_script_urls: Arc::new(Vec::new()),
+            sampling_demand: SamplingDemand::new(),
+            snapshot_deadline: watch::channel(None).0,
             shutdown_requested: tokio::sync::watch::channel(false).0,
             ready: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watchers_and_renewable_snapshots_share_demand_without_extending_browser_visits() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dashboard = crate::DashboardHandle::new(Default::default());
+        let state = dashboard.server_state(Vec::new());
+        let observed = dashboard.sampling_demand().subscribe();
+        let leases = expire_snapshot_lease(
+            state.snapshot_deadline.subscribe(),
+            state.sampling_demand.clone(),
+        );
+        tokio::pin!(leases);
+        let app = router(state);
+        let request = |uri, watched| {
+            let mut req = Request::get(uri);
+            if watched {
+                req = req.header("X-Dashboard-Watched", "1");
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let page = request("/api/watch", false).await.unwrap();
+        let frames = request("/events", false).await.unwrap();
+        assert!(*observed.borrow());
+        drop(page);
+        assert!(
+            *observed.borrow(),
+            "the raw frame reader is still connected"
+        );
+        drop(
+            request("/api/view/fleet?projection=overview", true)
+                .await
+                .unwrap(),
+        );
+        drop(frames);
+        assert!(futures_util::poll!(&mut leases).is_pending());
+        assert!(!*observed.borrow(), "browser polls must not leave a lease");
+
+        drop(request("/api/frames", false).await.unwrap());
+        assert!(futures_util::poll!(&mut leases).is_pending());
+        assert!(*observed.borrow());
+        tokio::time::advance(SNAPSHOT_LEASE / 2).await;
+        drop(request("/api/view/telemetry/live", false).await.unwrap());
+        tokio::time::advance(SNAPSHOT_LEASE / 2).await;
+        assert!(futures_util::poll!(&mut leases).is_pending());
+        assert!(
+            *observed.borrow(),
+            "second snapshot renewed the original lease"
+        );
+        let frames = request("/events", false).await.unwrap();
+        tokio::time::advance(SNAPSHOT_LEASE / 2).await;
+        assert!(futures_util::poll!(&mut leases).is_pending());
+        assert!(
+            *observed.borrow(),
+            "expiry cannot cancel a connected reader"
+        );
+        drop(frames);
+        assert!(
+            !*observed.borrow(),
+            "the snapshot lease should have expired"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_and_unknown_views_do_not_wake_sampling() {
+        let dashboard = crate::DashboardHandle::new(Default::default());
+        let state = dashboard.server_state(Vec::new());
+        let mut deadlines = state.snapshot_deadline.subscribe();
+        let _ = views_json(State(state.clone())).await;
+        let missing = view_snapshot(
+            Path("missing".into()),
+            RawQuery(None),
+            State(state.clone()),
+            axum::extract::Request::new(axum::body::Body::empty()),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert!(!deadlines.has_changed().unwrap());
+        let response = view_snapshot(
+            Path("fleet".into()),
+            RawQuery(None),
+            State(state),
+            axum::extract::Request::new(axum::body::Body::empty()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(deadlines.borrow_and_update().is_some());
     }
 
     #[tokio::test]

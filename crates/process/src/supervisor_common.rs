@@ -47,6 +47,8 @@ pub(crate) struct ThreadEventSink {
     target: EventTarget,
     cancelled: Arc<AtomicBool>,
     output_failure: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(unix)]
+    reader_wake: Option<crate::supervisor::WakeFd>,
 }
 
 pub(crate) struct ThreadEventReceiver {
@@ -68,6 +70,8 @@ pub(crate) fn thread_event_channel(
             },
             cancelled: Arc::new(AtomicBool::new(false)),
             output_failure: None,
+            #[cfg(unix)]
+            reader_wake: None,
         },
         ThreadEventReceiver { queue, pending },
     )
@@ -79,7 +83,15 @@ impl ThreadEventSink {
             target: EventTarget::Stream(buffer),
             cancelled: Arc::new(AtomicBool::new(false)),
             output_failure: None,
+            #[cfg(unix)]
+            reader_wake: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_reader_wake(mut self, wake: crate::supervisor::WakeFd) -> Self {
+        self.reader_wake = Some(wake);
+        self
     }
 
     pub(crate) fn with_output_failure(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
@@ -101,6 +113,10 @@ impl ThreadEventSink {
 
     pub(crate) fn cancel_output(&self) {
         self.cancelled.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(wake) = &self.reader_wake {
+            let _ = wake.wake();
+        }
         if let EventTarget::Stream(buffer) = &self.target {
             buffer.cancel();
         }
@@ -167,21 +183,29 @@ pub(crate) trait NativeReader: Read + AsRawHandle + Send {}
 #[cfg(windows)]
 impl<T: Read + AsRawHandle + Send> NativeReader for T {}
 
-// Native waits are bounded so cancellation also releases idle readers after a
-// failed kill or a descendant escaping the owned process group. No kernel read
-// starts before readiness; each endpoint has exactly one reader.
-fn readable(reader: &impl NativeReader, cancelled: &AtomicBool) -> io::Result<bool> {
-    while !cancelled.load(Ordering::Acquire) {
+// Cancellation must release idle readers even when a descendant retains the
+// pipe. Unix waits for either input or cancellation; Windows checks the flag
+// between bounded waits, never entering a blocking read before readiness.
+fn readable(reader: &impl NativeReader, events: &ThreadEventSink) -> io::Result<bool> {
+    while !events.cancelled.load(Ordering::Acquire) {
         #[cfg(unix)]
         {
-            let mut fd = libc::pollfd {
-                fd: reader.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let result = unsafe { libc::poll(&mut fd, 1, 25) };
+            let cancel = events.reader_wake.as_ref().expect("supervised reader");
+            let mut fds = [
+                libc::pollfd {
+                    fd: reader.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: cancel.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
             if result > 0 {
-                return Ok(true);
+                return Ok(fds[1].revents == 0);
             }
             if result < 0 {
                 let error = io::Error::last_os_error();
@@ -219,31 +243,63 @@ fn readable(reader: &impl NativeReader, cancelled: &AtomicBool) -> io::Result<bo
     Ok(false)
 }
 
+#[cfg(unix)]
+pub(crate) fn set_nonblocking(file: &impl AsRawFd) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0
+        || (flags & libc::O_NONBLOCK == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0)
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn read_output(
+    reader: &mut impl NativeReader,
+    buffer: &mut [u8],
+    events: &ThreadEventSink,
+) -> io::Result<usize> {
+    while !events.cancelled.load(Ordering::Acquire) {
+        #[cfg(windows)]
+        if !readable(reader, events)? {
+            break;
+        }
+        match reader.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // A streaming Unix pipe is often ready for many reads. Poll the
+            // input and cancellation descriptors only when it would block.
+            #[cfg(unix)]
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if !readable(reader, events)? {
+                    break;
+                }
+            }
+            result => return result,
+        }
+    }
+    Ok(0)
+}
+
 pub(crate) fn spawn_output_reader(
     blocking: &BlockingWorkSender,
     mut reader: impl NativeReader + 'static,
     events: ThreadEventSink,
     stderr: bool,
 ) -> io::Result<OwnedIoThread<()>> {
+    #[cfg(unix)]
+    set_nonblocking(&reader)?;
     blocking.spawn_owned_thread("process-output-reader", move || {
         let mut buffer = [0_u8; OUTPUT_CHUNK_BYTES];
         loop {
-            match readable(&reader, &events.cancelled) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    events.read_failed(error);
-                    break;
-                }
-            }
-            match reader.read(&mut buffer) {
+            match read_output(&mut reader, &mut buffer, &events) {
                 Ok(0) => break,
                 Ok(read) => {
                     if !events.output(stderr, buffer[..read].to_vec()) {
                         break;
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     events.read_failed(error);
                     break;

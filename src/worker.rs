@@ -216,6 +216,32 @@ impl Worker {
                 .is_some_and(|extension| extension.has_pending_work())
     }
 
+    /// Register the host for ingress and return the next non-ingress deadline.
+    /// Call after an idle tick. Register before checking the queues so a send
+    /// racing the transition to sleep can never strand work.
+    pub fn prepare_park(
+        &self,
+        waker: &std::task::Waker,
+        extension_poll: Duration,
+    ) -> Option<Duration> {
+        self.transfer_rx.register(waker);
+        self.spawn_rx.register(waker);
+        self.admin_rx.register(waker);
+        if !self.transfer_rx.is_empty() || !self.spawn_rx.is_empty() || !self.admin_rx.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        let census = self
+            .last_census_snapshot
+            .map(|last| ACTOR_CENSUS_INTERVAL.saturating_sub(last.elapsed()));
+        // Extensions can have their own sources of work that do not pass
+        // through the queues. Preserve their existing polling guarantee.
+        if self.worker_ext.is_some() {
+            Some(census.map_or(extension_poll, |time| time.min(extension_poll)))
+        } else {
+            census
+        }
+    }
+
     /// Run one synchronous worker pass. Returns `true` if any work was done.
     ///
     /// This is the only core worker transition. The owning host calls it; the

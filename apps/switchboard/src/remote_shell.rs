@@ -12,15 +12,15 @@ use iroh::endpoint::{ConnectOptions, Connection, RecvStream, SendStream};
 #[cfg(not(test))]
 use iroh::{EndpointAddr, RelayUrl};
 use iroh_driver::IrohDriver;
-#[cfg(any(test, not(target_os = "linux")))]
 use swactor_engine::BlockingWorkSender;
 use swactor_engine::{EngineHandle, TaskSpawner};
-use swactor_process::{
-    ExitStatus, ProcessOutput, ProcessOutputStream, ProcessSpec, ProcessStdin, TerminalInput,
-    TerminalSize,
-};
 #[cfg(any(test, not(target_os = "linux")))]
-use swactor_process::{spawn_process_stream, spawn_terminal_stream};
+use swactor_process::spawn_terminal_stream;
+use swactor_process::{
+    ExitStatus, ProcessOutput, ProcessOutputStream, ProcessSpec, TerminalInput, TerminalSize,
+};
+#[cfg(not(target_os = "linux"))]
+use swactor_process::{ProcessStdin, spawn_process_stream};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(not(test))]
@@ -30,7 +30,10 @@ use crate::cluster::Membership;
 #[cfg(not(test))]
 use crate::local_control::{self, Listener, LocalStream};
 use crate::observability::{Observability, SessionGuard};
-use crate::protocol::{Frame, read_frame, read_frame_reusing, write_frame};
+use crate::protocol::{
+    Frame, MAX_DATA, SessionKind, SessionReader, ShellWire, read_frame, read_frame_reusing,
+    session_reader, write_frame, write_wire,
+};
 
 #[cfg(not(test))]
 use timing::{Role, StartupSpan, Timings, selected_path};
@@ -152,7 +155,7 @@ impl Service {
         #[cfg(not(test))] recv: &mut RecvStream,
         #[cfg(not(test))] send: &mut SendStream,
         #[cfg(test)] recv: &mut (impl AsyncRead + Unpin),
-        #[cfg(test)] send: &mut (impl AsyncWrite + Unpin),
+        #[cfg(test)] send: &mut impl ShellWire,
     ) -> Result<()> {
         let mut request = self
             .clock
@@ -255,6 +258,7 @@ impl Service {
                 );
                 match session
                     .events
+                    .process
                     .recv()
                     .await
                     .context("remote shell ended before starting")?
@@ -481,7 +485,7 @@ impl Service {
             }
             observation.ready();
             write_frame(&mut stream, &Frame::Ready).await?;
-            let (mut local_read, mut local_write) = tokio::io::split(&mut stream);
+            let (mut local_read, mut local_write) = local_control::split(&mut stream);
             let result = tokio::select! {
                 result = forward_input(&mut local_read, &mut wire.send, terminal, Some(&observation)) => result,
                 result = self.forward_output(&mut wire.recv, &mut local_write, Some(&observation), timings.as_mut()) => result,
@@ -584,10 +588,10 @@ impl Service {
         let idle = Duration::from_secs(1);
         let mut deadline = self.clock.now() + idle;
         let mut watchdog = self.clock.timer(idle);
-        let mut storage = Vec::new();
+        let mut remote = SessionReader::new(remote);
         loop {
             let result = {
-                let incoming = read_frame_reusing(remote, &mut storage);
+                let incoming = remote.next();
                 tokio::pin!(incoming);
                 let mut waiting = stages.read.start();
                 let result = loop {
@@ -621,24 +625,21 @@ impl Service {
                 waiting.finish();
                 result
             };
-            let frame = result?.context("remote shell disconnected")?;
-            let done = matches!(frame, Frame::Exit(_) | Frame::Error(_));
+            let packet = result?.context("remote shell disconnected")?;
+            let done = matches!(
+                packet.kind,
+                SessionKind::Control(Frame::Exit(_) | Frame::Error(_))
+            );
             ensure!(
-                matches!(
-                    frame,
-                    Frame::Stdout(_) | Frame::Stderr(_) | Frame::Exit(_) | Frame::Error(_)
-                ),
+                done || matches!(packet.kind, SessionKind::Stdout | SessionKind::Stderr),
                 "invalid remote shell output"
             );
-            measure(&mut stages.write, write_frame(local, &frame)).await?;
+            measure(&mut stages.write, packet.forward(local)).await?;
             if let Some(observation) = observation {
-                observation.forwarded(&frame);
+                observation.forwarded(&packet.kind, packet.payload().len());
             }
             if done {
                 return Ok(());
-            }
-            if let Frame::Stdout(bytes) | Frame::Stderr(bytes) = frame {
-                storage = bytes;
             }
             deadline = self.clock.now() + idle;
         }
@@ -688,26 +689,35 @@ pub(crate) fn shell_spec(shell: &str, terminal: bool) -> ProcessSpec {
 }
 
 pub(crate) enum ShellInput {
+    #[cfg(target_os = "linux")]
+    Direct(Option<tokio::net::unix::pipe::Sender>),
+    #[cfg(not(target_os = "linux"))]
     Pipe(ProcessStdin),
     Terminal(TerminalInput),
 }
 
 impl ShellInput {
-    pub(crate) async fn write_all(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+    pub(crate) async fn write_chunk(&mut self, bytes: &mut Vec<u8>) -> io::Result<()> {
         match self {
-            Self::Pipe(input) => input.write_all(bytes).await,
-            Self::Terminal(input) => input.write_all(bytes).await,
+            #[cfg(target_os = "linux")]
+            Self::Direct(input) => {
+                let sender = input.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+                tokio::io::AsyncWriteExt::write_all(sender, bytes).await
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Pipe(input) => input.write_all(std::mem::take(bytes)).await,
+            Self::Terminal(input) => input.write_all(std::mem::take(bytes)).await,
         }
     }
 
     #[cfg(all(test, unix))]
     pub(crate) async fn resize(&mut self, size: TerminalSize) -> io::Result<()> {
         match self {
-            Self::Pipe(_) => Err(io::Error::new(
+            Self::Terminal(input) => input.resize(size).await,
+            _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "pipe session has no terminal size",
             )),
-            Self::Terminal(input) => input.resize(size).await,
         }
     }
 }
@@ -723,7 +733,56 @@ impl Drop for ConnectionGuard {
 
 pub(crate) struct ShellSession {
     pub(crate) input: ShellInput,
-    pub(crate) events: ProcessOutputStream,
+    pub(crate) events: ShellOutput,
+}
+
+pub(crate) struct ShellOutput {
+    pub(crate) process: ProcessOutputStream,
+    #[cfg(target_os = "linux")]
+    pipes: Option<[tokio::net::unix::pipe::Receiver; 2]>,
+}
+
+impl From<ProcessOutputStream> for ShellOutput {
+    fn from(process: ProcessOutputStream) -> Self {
+        Self {
+            process,
+            #[cfg(target_os = "linux")]
+            pipes: None,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_pipe(
+    blocking: &BlockingWorkSender,
+    spec: ProcessSpec,
+    resources: swactor_process::ProcessSpawnResources,
+) -> Result<ShellSession> {
+    use tokio::net::unix::pipe::pipe;
+
+    // Child stdio stays blocking. The session task drives the opposite ends;
+    // the supervisor still owns the process group, parent-death signal and reap.
+    let (send, stdin) = pipe()?;
+    let (stdout, out) = pipe()?;
+    let (stderr, err) = pipe()?;
+    let process = swactor_process::spawn_process_with_stdio(
+        blocking,
+        spec,
+        resources,
+        [
+            stdin.into_blocking_fd()?,
+            stdout.into_blocking_fd()?,
+            stderr.into_blocking_fd()?,
+        ],
+    )
+    .map_err(|error| anyhow::anyhow!("start remote shell: {error}"))?;
+    Ok(ShellSession {
+        input: ShellInput::Direct(Some(send)),
+        events: ShellOutput {
+            process,
+            pipes: Some([out, err]),
+        },
+    })
 }
 
 #[cfg(any(test, not(target_os = "linux")))]
@@ -735,11 +794,23 @@ pub(crate) fn start_session(
     let (events, input) = match size {
         Some(size) => spawn_terminal_stream(&blocking, spec, size)
             .map(|(events, input)| (events, ShellInput::Terminal(input))),
+        #[cfg(target_os = "linux")]
+        None => {
+            return start_pipe(
+                &blocking,
+                spec,
+                swactor_process::ProcessSpawnResources::new(),
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
         None => spawn_process_stream(&blocking, spec)
             .map(|(events, input)| (events, ShellInput::Pipe(input))),
     }
     .map_err(|error| anyhow::anyhow!("start remote shell: {error}"))?;
-    Ok(ShellSession { input, events })
+    Ok(ShellSession {
+        input,
+        events: events.into(),
+    })
 }
 
 pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
@@ -747,12 +818,24 @@ pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
     input: &mut ShellInput,
 ) -> Result<()> {
     let mut closed = false;
+    let mut reader = session_reader(reader);
+    let mut storage = Vec::new();
     loop {
-        let result = match read_frame(reader).await? {
-            Some(Frame::Stdin(bytes)) if !closed => input.write_all(bytes).await,
+        let result = match read_frame_reusing(&mut reader, &mut storage).await? {
+            Some(Frame::Stdin(mut bytes)) if !closed => {
+                let result = input.write_chunk(&mut bytes).await;
+                storage = bytes;
+                result
+            }
             Some(Frame::StdinClosed) if !closed => {
                 closed = true;
                 match input {
+                    #[cfg(target_os = "linux")]
+                    ShellInput::Direct(input) => {
+                        drop(input.take());
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     ShellInput::Pipe(input) => input.close().await,
                     // Returning drops the session's process guard; a terminal
                     // cannot half-close its input without hanging its shell.
@@ -761,7 +844,7 @@ pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
             }
             Some(Frame::Resize(size)) if !closed => match input {
                 ShellInput::Terminal(input) => input.resize(size).await,
-                ShellInput::Pipe(_) => bail!("resize requires a terminal session"),
+                _ => bail!("resize requires a terminal session"),
             },
             None => bail!("shell input disconnected"),
             _ => bail!("invalid shell input frame"),
@@ -779,9 +862,9 @@ pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
 }
 
 #[cfg(any(test, not(target_os = "linux")))]
-pub(crate) async fn session_output<W: AsyncWrite + Unpin>(
+pub(crate) async fn session_output<W: ShellWire>(
     writer: &mut W,
-    events: &mut ProcessOutputStream,
+    events: &mut ShellOutput,
     #[cfg(not(test))] timings: Option<&mut Timings>,
 ) -> Result<()> {
     #[cfg(not(test))]
@@ -792,44 +875,106 @@ pub(crate) async fn session_output<W: AsyncWrite + Unpin>(
 }
 
 #[cfg(any(test, not(target_os = "linux")))]
-async fn session_output_inner<W: AsyncWrite + Unpin>(
+async fn session_output_inner<W: ShellWire>(
     writer: &mut W,
-    events: &mut ProcessOutputStream,
+    events: &mut ShellOutput,
     stages: &mut Stages<impl Stage>,
 ) -> Result<()> {
     let code = drain_output(writer, events, stages).await?;
     measure(&mut stages.write, write_frame(writer, &Frame::Exit(code))).await
 }
 
-async fn drain_output<W: AsyncWrite + Unpin>(
+async fn drain_output<W: ShellWire>(
     writer: &mut W,
-    events: &mut ProcessOutputStream,
+    events: &mut ShellOutput,
     stages: &mut Stages<impl Stage>,
 ) -> Result<i32> {
+    #[cfg(target_os = "linux")]
+    if let Some([stdout, stderr]) = &events.pipes {
+        // Reaping can race unread pipe bytes; EOF can also precede exit.
+        // Require both, while still surfacing a supervisor failure promptly.
+        let status = async { exit_code(events.process.recv().await) };
+        let ((), code) = tokio::try_join!(drain_pipes(writer, stdout, stderr, stages), status)?;
+        return Ok(code);
+    }
     loop {
-        let frame = match measure(&mut stages.read, events.recv())
-            .await
-            .context("remote shell ended without an exit status")?
-        {
-            ProcessOutput::Stdout(bytes) => Frame::Stdout(bytes),
-            ProcessOutput::Stderr(bytes) => Frame::Stderr(bytes),
-            ProcessOutput::Exited { status } => {
-                return Ok(match status {
-                    ExitStatus::Code(code) => code,
-                    ExitStatus::Signal(signal) => 128 + signal,
-                    ExitStatus::Unknown => 1,
-                });
-            }
-            ProcessOutput::SpawnFailed { error } | ProcessOutput::Error { error } => {
-                bail!("{error}")
-            }
-            ProcessOutput::Started { .. } => bail!("duplicate shell start"),
+        let (event, extra) = measure(&mut stages.read, events.process.recv_batch(MAX_DATA)).await;
+        let frame = match event {
+            Some(ProcessOutput::Stdout(bytes)) => Frame::Stdout(bytes),
+            Some(ProcessOutput::Stderr(bytes)) => Frame::Stderr(bytes),
+            status => return exit_code(status),
         };
-        measure(&mut stages.write, write_frame(writer, &frame)).await?;
+        measure(&mut stages.write, write_wire(writer, frame, extra)).await?;
     }
 }
 
-pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+fn exit_code(event: Option<ProcessOutput>) -> Result<i32> {
+    match event.context("remote shell ended without an exit status")? {
+        ProcessOutput::Exited { status } => Ok(match status {
+            ExitStatus::Code(code) => code,
+            ExitStatus::Signal(signal) => 128 + signal,
+            ExitStatus::Unknown => 1,
+        }),
+        ProcessOutput::Error { error } | ProcessOutput::SpawnFailed { error } => bail!("{error}"),
+        _ => bail!("expected shell exit status"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn drain_pipes(
+    writer: &mut impl ShellWire,
+    stdout: &tokio::net::unix::pipe::Receiver,
+    stderr: &tokio::net::unix::pipe::Receiver,
+    stages: &mut Stages<impl Stage>,
+) -> Result<()> {
+    let (mut out_open, mut err_open) = (true, true);
+    let mut frame = Vec::new();
+    while out_open || err_open {
+        let (err, read) = measure(&mut stages.read, async {
+            let (err, ready) = tokio::select! {
+                ready = stdout.readable(), if out_open => (false, ready),
+                ready = stderr.readable(), if err_open => (true, ready),
+            };
+            let pipe = if err { stderr } else { stdout };
+            let read = ready.and_then(|()| {
+                frame.clear();
+                frame.reserve(5 + MAX_DATA);
+                frame.extend_from_slice(&[0; 5]);
+                pipe.try_read_buf(&mut bytes::BufMut::limit(&mut frame, MAX_DATA))
+            });
+            (err, read)
+        })
+        .await;
+        match read {
+            Ok(0) => {
+                if err {
+                    err_open = false;
+                } else {
+                    out_open = false;
+                }
+            }
+            Ok(_) => {
+                measure(
+                    &mut stages.write,
+                    crate::protocol::write_output_buffer(writer, err, &mut frame),
+                )
+                .await?;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error).context("read shell output pipe"),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: ShellWire>(
     reader: &mut R,
     writer: &mut W,
     terminal: bool,
@@ -837,21 +982,20 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     let mut closed = false;
     let mut stopped = false;
+    let mut reader = SessionReader::new(reader);
     loop {
-        let frame = read_frame(reader)
-            .await?
-            .context("local shell disconnected")?;
-        match &frame {
-            Frame::Stdin(_) if !closed => {}
-            Frame::StdinClosed if !closed => closed = true,
-            Frame::Resize(_) if terminal && !closed => {}
+        let packet = reader.next().await?.context("local shell disconnected")?;
+        match packet.kind {
+            SessionKind::Stdin if !closed => {}
+            SessionKind::Control(Frame::StdinClosed) if !closed => closed = true,
+            SessionKind::Control(Frame::Resize(_)) if terminal && !closed => {}
             _ => bail!("invalid local shell input"),
         }
         if !stopped {
-            match write_frame(writer, &frame).await {
+            match packet.forward(writer).await {
                 Ok(()) => {
                     if let Some(observation) = observation {
-                        observation.forwarded(&frame);
+                        observation.forwarded(&packet.kind, packet.payload().len());
                     }
                 }
                 Err(error)
@@ -1010,7 +1154,12 @@ mod tests {
                 std::io::stdout().write_all(&rest).unwrap();
                 std::io::stdout().flush().unwrap();
             }
-            "exit" => {}
+            "exit" => {
+                std::io::stdout().write_all(b"OUT_TAIL\n").unwrap();
+                std::io::stdout().flush().unwrap();
+                std::io::stderr().write_all(b"ERR_TAIL\n").unwrap();
+                std::io::stderr().flush().unwrap();
+            }
             _ => panic!("unknown child role"),
         }
         std::process::exit(23);
@@ -1226,13 +1375,29 @@ mod tests {
                 read_frame(&mut remote_recv).await.unwrap(),
                 Some(Frame::Describe)
             );
+            // Multiple owned native chunks are one ordinary byte frame on
+            // the wire. Exercise QUIC's real write path, including binary data.
+            write_wire(
+                &mut send,
+                Frame::Stdin(vec![0; 70]),
+                [vec![255; 13], vec![7], Vec::new()],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_frame(&mut remote_recv).await.unwrap(),
+                Some(Frame::Stdin([vec![0; 70], vec![255; 13], vec![7]].concat()))
+            );
             remote_recv.stop(0u32.into()).unwrap();
             assert_eq!(send.stopped().await.unwrap(), Some(0u32.into()));
             for frame in [Frame::Stdout(b"completed".to_vec()), Frame::Exit(23)] {
                 write_frame(&mut remote_send, &frame).await.unwrap();
             }
             remote_send.finish().unwrap();
-            let (mut source, mut local) = tokio::io::duplex(32);
+            let (mut source, mut local) = tokio::io::duplex(256);
+            write_frame(&mut source, &Frame::Stdin(vec![3; 128]))
+                .await
+                .unwrap();
             write_frame(&mut source, &Frame::StdinClosed).await.unwrap();
             let input = forward_input(&mut local, &mut send, false, None);
             tokio::pin!(input);
@@ -1314,7 +1479,7 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(
-                session.events.recv().await.unwrap(),
+                session.events.process.recv().await.unwrap(),
                 ProcessOutput::Started { .. }
             ));
             let (mut source, mut reader) = tokio::io::duplex(128);
@@ -1391,7 +1556,8 @@ mod tests {
                 Some(TerminalSize { rows: 24, cols: 80 }),
             )
             .unwrap();
-            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else {
+            let ProcessOutput::Started { pid } = session.events.process.recv().await.unwrap()
+            else {
                 panic!("not started");
             };
             let identity = ChildIdentity::open(pid);
@@ -1415,7 +1581,7 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(
-                session.events.recv().await.unwrap(),
+                session.events.process.recv().await.unwrap(),
                 ProcessOutput::Started { .. }
             ));
             let (mut source, mut reader) = tokio::io::duplex(64);
@@ -1466,11 +1632,12 @@ mod tests {
                 None,
             )
             .unwrap();
-            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else {
+            let ProcessOutput::Started { pid } = session.events.process.recv().await.unwrap()
+            else {
                 panic!("not started");
             };
             let identity = ChildIdentity::open(pid);
-            session.input.write_all(b"x".to_vec()).await.unwrap();
+            session.input.write_chunk(&mut b"x".to_vec()).await.unwrap();
             identity.wait();
             let (mut source, mut reader) = tokio::io::duplex(32);
             write_frame(&mut source, &Frame::Stdin(b"too late".to_vec()))
@@ -1483,17 +1650,67 @@ mod tests {
                 result = session_output(&mut bytes, &mut session.events) => result.unwrap(),
             }
             let mut reader = bytes.as_slice();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
             while let Some(frame) = read_frame(&mut reader).await.unwrap() {
                 match frame {
-                    Frame::Stdout(_) | Frame::Stderr(_) => {}
+                    Frame::Stdout(bytes) => out.extend(bytes),
+                    Frame::Stderr(bytes) => err.extend(bytes),
                     Frame::Exit(code) => {
                         assert_eq!(code, 23);
+                        assert!(out.ends_with(b"OUT_TAIL\n"));
+                        assert!(err.ends_with(b"ERR_TAIL\n"));
+                        assert!(reader.is_empty(), "frames after exit");
                         return;
                     }
                     frame => panic!("unexpected frame {frame:?}"),
                 }
             }
             panic!("missing real exit status");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saturated_pipe_write_settles_when_output_owner_cancels() {
+        use std::os::fd::AsRawFd;
+        run!(|service| async move {
+            let mut session = start_session(
+                service.clock.blocking_work_sender(),
+                child_spec("overflow"),
+                None,
+            )
+            .unwrap();
+            let Some(ProcessOutput::Started { pid }) = session.events.process.recv().await else {
+                panic!("child did not start")
+            };
+            let identity = ChildIdentity::open(pid);
+            let ShellInput::Direct(Some(pipe)) = &session.input else {
+                unreachable!()
+            };
+            // The child reads only one trigger byte before blocking on output.
+            let capacity = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETPIPE_SZ) };
+            assert!(capacity > 0);
+            let mut data = vec![b'x'; capacity as usize + 2];
+            pipe.writable().await.unwrap();
+            let mut written = 0;
+            loop {
+                match pipe.try_write(&data) {
+                    Ok(count) => written += count,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    result => panic!("filling child pipe: {result:?}"),
+                }
+            }
+            assert!(written > 0);
+            let write = session.input.write_chunk(&mut data);
+            tokio::pin!(write);
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            drop(session.events);
+            identity.wait();
+            assert_eq!(write.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         });
     }
 
@@ -1507,16 +1724,40 @@ mod tests {
                 None,
             )
             .unwrap();
-            let ProcessOutput::Started { pid } = session.events.recv().await.unwrap() else {
+            let ProcessOutput::Started { pid } = session.events.process.recv().await.unwrap()
+            else {
                 panic!("not started");
             };
             let identity = ChildIdentity::open(pid);
-            session.input.write_all(b"x".to_vec()).await.unwrap();
+            session.input.write_chunk(&mut b"x".to_vec()).await.unwrap();
             // The independent stream owner releases blocked output even while
             // the caller retains the input endpoint.
             drop(session.events);
             identity.wait();
-            assert!(session.input.write_all(b"late".to_vec()).await.is_err());
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let ShellInput::Direct(Some(pipe)) = &session.input else {
+                    unreachable!()
+                };
+                // A concurrent fork can hold the CLOEXEC read end until exec.
+                // Child exit and the kernel's last-reader notification need not coincide.
+                let mut fd = libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: 0,
+                    revents: 0,
+                };
+                // SAFETY: pipe owns fd for the duration of the bounded poll.
+                assert_eq!(unsafe { libc::poll(&mut fd, 1, 5_000) }, 1);
+                assert_ne!(fd.revents & libc::POLLERR, 0, "stdin still has a reader");
+            }
+            assert!(
+                session
+                    .input
+                    .write_chunk(&mut b"late".to_vec())
+                    .await
+                    .is_err()
+            );
         });
     }
 }

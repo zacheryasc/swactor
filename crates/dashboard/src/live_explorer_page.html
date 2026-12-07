@@ -147,7 +147,8 @@ RISK: terminal cosplay if decoration creeps past data; held by the palette law.
     seq: 0,
     paintQueued: false,
     paintHandle: 0,
-    reconciling: false,
+    visit: null,
+    reconciling: null,
     reconcilePending: false,
   };
 
@@ -524,22 +525,25 @@ RISK: terminal cosplay if decoration creeps past data; held by the palette law.
   }
 
   async function reconcileSnapshot({ notice = '', minimumNoticeMs = 0 } = {}) {
+    const signal = state.visit;
+    if (!signal) return;
     if (notice) {
       state.notice = notice;
       state.messageVersion++;
       updateMetrics();
     }
-    if (state.reconciling) {
+    if (state.reconciling === signal) {
       state.reconcilePending = true;
       return;
     }
-    state.reconciling = true;
+    state.reconciling = signal;
     const messageVersion = state.messageVersion;
     const startedAt = performance.now();
     try {
-      const response = await fetch('/api/view/telemetry/live', { cache: 'no-store' });
+      const response = await window.dashboardSnapshot('/api/view/telemetry/live', signal);
       if (!response.ok) throw new Error(`history restore failed: HTTP ${response.status}`);
       const snapshot = await response.json();
+      if (signal.aborted) return;
       if (!snapshot || !Array.isArray(snapshot.frames)) {
         throw new Error('history restore returned invalid data');
       }
@@ -550,7 +554,7 @@ RISK: terminal cosplay if decoration creeps past data; held by the palette law.
       if (remainingNoticeMs > 0) {
         await new Promise(resolve => setTimeout(resolve, remainingNoticeMs));
       }
-      if (state.messageVersion === messageVersion) {
+      if (!signal.aborted && state.messageVersion === messageVersion) {
         state.error = '';
         state.notice = '';
         state.messageVersion++;
@@ -558,7 +562,7 @@ RISK: terminal cosplay if decoration creeps past data; held by the palette law.
         renderDetail();
       }
     } catch (error) {
-      if (state.messageVersion === messageVersion) {
+      if (!signal.aborted && state.messageVersion === messageVersion) {
         state.error = error.message || 'history restore failed';
         state.notice = '';
         state.messageVersion++;
@@ -566,8 +570,8 @@ RISK: terminal cosplay if decoration creeps past data; held by the palette law.
         renderDetail();
       }
     } finally {
-      state.reconciling = false;
-      if (state.reconcilePending) {
+      if (state.reconciling === signal) state.reconciling = null;
+      if (!signal.aborted && state.reconcilePending) {
         state.reconcilePending = false;
         reconcileSnapshot({ notice: 'Catching up after concurrent telemetry updates.' });
       }
@@ -575,6 +579,7 @@ RISK: terminal cosplay if decoration creeps past data; held by the palette law.
   }
 
   function connectEvents() {
+    if (!state.visit) return;
     if (state.source) state.source.close();
     state.connected = false;
     const source = new EventSource('/events');
@@ -659,7 +664,18 @@ RISK: terminal cosplay if decoration creeps past data; held by the palette law.
 
   selectLevel('streams');
   updateMetrics();
-  connectEvents();
+  window.dashboardWhileVisible(signal => {
+    state.visit = signal;
+    connectEvents();
+    signal.addEventListener('abort', () => {
+      state.visit = null;
+      state.source.close();
+      state.source = null;
+      state.connected = false;
+      state.reconcilePending = false;
+      updateMetrics();
+    }, {once: true});
+  });
 })();
 </script>
 </body>

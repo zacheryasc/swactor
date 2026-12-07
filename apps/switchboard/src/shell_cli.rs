@@ -18,7 +18,7 @@ use crate::cli_terminal::Event;
 use crate::cli_terminal::Terminal;
 #[cfg(not(test))]
 use crate::local_control;
-use crate::protocol::{Frame, MAX_DATA, read_frame, read_frame_reusing, write_frame};
+use crate::protocol::{Frame, MAX_DATA, SessionKind, SessionReader, read_frame, write_frame};
 
 use crate::trace::{self, Kind, Sink, Stream};
 
@@ -107,7 +107,7 @@ pub(crate) async fn probe(
     )
     .await?;
     trace::record(sink, Kind::Open, Stream::Control, 0, None);
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut reader, mut writer) = local_control::split(&mut stream);
     await_ready(&mut reader, sink).await?;
 
     let mut control = BufReader::new(tokio::io::stdin());
@@ -222,6 +222,130 @@ where
 }
 
 #[cfg(not(test))]
+fn input_stream() -> Box<dyn AsyncRead + Unpin + Send> {
+    #[cfg(target_os = "linux")]
+    if plain_pipe(&std::io::stdin(), rustix::fs::OFlags::RDONLY)
+        && let Ok(pipe) =
+            tokio::net::unix::pipe::OpenOptions::new().open_receiver("/proc/self/fd/0")
+    {
+        return Box::new(pipe);
+    }
+    Box::new(tokio::io::stdin())
+}
+
+#[cfg(not(test))]
+fn output_stream(stderr: bool, _interactive: bool) -> Box<dyn AsyncWrite + Unpin + Send> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+
+        let stdout = std::io::stdout();
+        let errors = std::io::stderr();
+        let (fd, path) = if stderr {
+            (errors.as_fd(), "/proc/self/fd/2")
+        } else {
+            (stdout.as_fd(), "/proc/self/fd/1")
+        };
+        if _interactive {
+            if let Some(pty) = pty_output::Writer::open(fd, path) {
+                return Box::new(pty);
+            }
+        } else if plain_pipe(&fd, rustix::fs::OFlags::WRONLY)
+            && let Ok(pipe) = tokio::net::unix::pipe::OpenOptions::new().open_sender(path)
+        {
+            return Box::new(pipe);
+        }
+    }
+    if stderr {
+        Box::new(tokio::io::stderr())
+    } else {
+        Box::new(tokio::io::stdout())
+    }
+}
+
+// Reopen ordinary anonymous pipes with an independent nonblocking file
+// description. Changing flags on dup(2) would also change the parent's pipe.
+// Keep inherited file offsets, packet mode and terminal semantics untouched.
+#[cfg(all(target_os = "linux", not(test)))]
+fn plain_pipe(fd: &impl std::os::fd::AsFd, mode: rustix::fs::OFlags) -> bool {
+    use rustix::fs::{fcntl_getfl, fstatfs};
+    const PIPEFS_MAGIC: u32 = 0x5049_5045; // linux/magic.h
+    fstatfs(fd).is_ok_and(|stat| stat.f_type as u32 == PIPEFS_MAGIC)
+        && fcntl_getfl(fd).is_ok_and(|flags| flags == mode)
+}
+
+#[cfg(target_os = "linux")]
+mod pty_output {
+    use std::io;
+    use std::os::fd::{BorrowedFd, OwnedFd};
+    use std::pin::Pin;
+    use std::task::{Context, Poll, ready};
+
+    use rustix::fs::{Mode, OFlags, fcntl_getfl, fstat, fstatfs, major, open};
+    use tokio::io::{AsyncWrite, Interest, unix::AsyncFd};
+
+    pub(super) struct Writer(AsyncFd<OwnedFd>);
+
+    impl Writer {
+        pub(super) fn open(fd: BorrowedFd<'_>, path: &str) -> Option<Self> {
+            // Only devpts slaves: reopening ptmx would allocate a different PTY;
+            // reopening /dev/tty or a serial device can also have side effects.
+            const UNIX98_PTY_SLAVE_MAJOR: u32 = 136;
+            let slave = fstat(fd).ok()?;
+            if major(slave.st_rdev) != UNIX98_PTY_SLAVE_MAJOR
+                || fstatfs(fd).ok()?.f_type as u32 != libc::DEVPTS_SUPER_MAGIC as u32
+            {
+                return None;
+            }
+            // Do not upgrade a read-only stdout/stderr or shed special status flags.
+            // TIOCGPTPEER may report CLOEXEC via GETFL as well as GETFD.
+            let mode = fcntl_getfl(fd).ok()? - (OFlags::LARGEFILE | OFlags::CLOEXEC);
+            if mode != OFlags::WRONLY && mode != OFlags::RDWR {
+                return None;
+            }
+            // A fresh open file description leaves the caller's flags alone.
+            let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+            let output = open(path, flags, Mode::empty()).ok()?;
+            let reopened = fstat(&output).ok()?;
+            if (reopened.st_dev, reopened.st_ino) != (slave.st_dev, slave.st_ino) {
+                return None;
+            }
+            // SAFETY: AsyncFd exclusively owns this stable descriptor until drop.
+            unsafe { AsyncFd::register_with_interest(output, Interest::WRITABLE) }
+                .ok()
+                .map(Self)
+        }
+    }
+
+    impl AsyncWrite for Writer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            loop {
+                let mut ready = ready!(self.0.poll_write_ready(cx))?;
+                match ready.try_io(|fd| rustix::io::write(fd.get_ref(), bytes).map_err(Into::into))
+                {
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(result) => return Poll::Ready(result),
+                    Err(_) => continue, // WouldBlock cleared readiness.
+                }
+            }
+        }
+
+        // No userspace buffer: every accepted byte is already in the PTY.
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+}
+
+#[cfg(not(test))]
 pub async fn run(
     target: String,
     exec: Option<(String, Vec<String>)>,
@@ -281,16 +405,16 @@ pub async fn run(
     };
     write_frame(&mut stream, &open).await?;
     trace::record(sink, Kind::Open, Stream::Control, 0, None);
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut reader, mut writer) = local_control::split(&mut stream);
     let mut output: Box<dyn AsyncWrite + Unpin + Send> = if discard_stdout {
         Box::new(tokio::io::sink())
     } else {
-        Box::new(tokio::io::stdout())
+        output_stream(false, interactive)
     };
-    let mut error = tokio::io::stderr();
+    let mut error = output_stream(true, interactive);
     let mut input: Box<dyn AsyncRead + Unpin + Send> = match input_bytes {
         Some(total) => Box::new(PayloadReader::new(total)),
-        None => Box::new(tokio::io::stdin()),
+        None => input_stream(),
     };
     let send = async {
         match &mut terminal {
@@ -317,6 +441,7 @@ pub async fn run(
     // End remote ownership before a local stdout/stderr flush can block.
     drop(reader);
     drop(writer);
+    drop(stream);
     // Restore the console before any potentially blocked local output flush.
     drop(terminal);
     let flush = async {
@@ -482,18 +607,20 @@ pub(crate) async fn forward_output<
     error: &mut E,
     sink: Option<&Sink>,
 ) -> Result<i32> {
-    let mut storage = Vec::new();
+    let mut reader = SessionReader::new(reader);
     loop {
         // This future remains inside the independent output pump across input
         // progress; a partially received frame is never restarted.
-        match read_frame_reusing(reader, &mut storage)
+        let packet = reader
+            .next()
             .await?
-            .context("operator daemon disconnected before the shell exited")?
-        {
-            Frame::Ping => {}
-            Frame::Stdout(bytes) => {
+            .context("operator daemon disconnected before the shell exited")?;
+        let bytes = packet.payload();
+        match &packet.kind {
+            SessionKind::Control(Frame::Ping) => {}
+            SessionKind::Stdout => {
                 let chunk = trace::record(sink, Kind::Recv, Stream::Stdout, bytes.len(), None);
-                output.write_all(&bytes).await?;
+                output.write_all(bytes).await?;
                 output.flush().await?;
                 trace::record(
                     sink,
@@ -502,11 +629,10 @@ pub(crate) async fn forward_output<
                     bytes.len(),
                     Some(chunk),
                 );
-                storage = bytes;
             }
-            Frame::Stderr(bytes) => {
+            SessionKind::Stderr => {
                 let chunk = trace::record(sink, Kind::Recv, Stream::Stderr, bytes.len(), None);
-                error.write_all(&bytes).await?;
+                error.write_all(bytes).await?;
                 error.flush().await?;
                 trace::record(
                     sink,
@@ -515,15 +641,14 @@ pub(crate) async fn forward_output<
                     bytes.len(),
                     Some(chunk),
                 );
-                storage = bytes;
             }
-            Frame::Exit(status) => {
+            SessionKind::Control(Frame::Exit(status)) => {
                 if let Some(sink) = sink {
-                    sink.exit(status);
+                    sink.exit(*status);
                 }
-                return Ok(status);
+                return Ok(*status);
             }
-            Frame::Error(error) => {
+            SessionKind::Control(Frame::Error(error)) => {
                 trace::record(sink, Kind::Error, Stream::Control, error.len(), None);
                 bail!("{error}")
             }
@@ -535,6 +660,56 @@ pub(crate) async fn forward_output<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interactive_output_reaches_the_same_pty_without_changing_inherited_flags() {
+        use std::io::Read;
+        use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+
+        use rustix::fs::{Mode, OFlags, fcntl_getfl, open};
+
+        engine_test!({
+            let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+            let master = open("/dev/ptmx", flags, Mode::empty()).unwrap();
+            let fd = master.as_raw_fd();
+            // SAFETY: master is an open PTY master throughout these calls.
+            let slave = unsafe {
+                assert_eq!(libc::grantpt(fd), 0);
+                assert_eq!(libc::unlockpt(fd), 0);
+                let raw = libc::ioctl(fd, libc::TIOCGPTPEER, flags.bits());
+                assert!(raw >= 0, "{}", std::io::Error::last_os_error());
+                OwnedFd::from_raw_fd(raw)
+            };
+            let master_path = format!("/proc/self/fd/{fd}");
+            assert!(pty_output::Writer::open(master.as_fd(), &master_path).is_none());
+            let path = format!("/proc/self/fd/{}", slave.as_raw_fd());
+            let before = fcntl_getfl(&slave).unwrap();
+            let mut writer = pty_output::Writer::open(slave.as_fd(), &path).unwrap();
+            writer.write_all(b">").await.unwrap();
+            let mut prompt = [0; 1];
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // A wrong endpoint must fail this test rather than hang on read.
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 2000) }, 1);
+            let mut master = std::fs::File::from(master);
+            master.read_exact(&mut prompt).unwrap();
+            assert_eq!(&prompt, b">");
+            assert_eq!(fcntl_getfl(&slave).unwrap(), before);
+
+            let read_only = open(
+                path.as_str(),
+                OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap();
+            let path = format!("/proc/self/fd/{}", read_only.as_raw_fd());
+            assert!(pty_output::Writer::open(read_only.as_fd(), &path).is_none());
+        });
+    }
 
     #[test]
     fn payload_reader_yields_exact_bytes_then_eof() {
@@ -665,6 +840,32 @@ mod tests {
             assert_eq!(status, 23);
             assert_eq!(stdout, [b"\0\xff".as_slice(), b"after stderr"].concat());
             assert_eq!(stderr, b"ordinary error");
+        });
+    }
+
+    #[test]
+    fn coalesced_maximum_frame_survives_compaction_but_truncated_tail_is_not_forwarded() {
+        engine_test!({
+            let expected: Vec<_> = (0..MAX_DATA).map(|i| i as u8).collect();
+            let mut wire = Vec::new();
+            for frame in [
+                Frame::Stdout(vec![0xff]),
+                Frame::Stderr(expected.clone()),
+                Frame::Stdout(vec![1, 2]),
+            ] {
+                write_frame(&mut wire, &frame).await.unwrap();
+            }
+            wire.pop();
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let error = forward_output(&mut wire.as_slice(), &mut stdout, &mut stderr, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            assert_eq!(stdout, [0xff]);
+            assert_eq!(stderr, expected);
         });
     }
 

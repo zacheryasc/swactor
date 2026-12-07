@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use crate::protocol::{Frame, MAX_DATA, read_frame, write_frame};
+use crate::protocol::{Frame, MAX_DATA, SessionKind, read_frame, write_frame};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json, Router,
@@ -60,11 +60,10 @@ struct Echo {
 }
 #[derive(Default)]
 struct Passive {
-    served: std::collections::HashSet<u64>,
+    seen_generation: u64,
     last_peer: HashMap<[u8; 32], Instant>,
     outstanding: std::collections::HashSet<[u8; 32]>,
-    snapshots: Vec<iroh_driver::TransportSnapshot>,
-    refreshed: Option<Instant>,
+    candidates: Vec<([u8; 32], u64, u64)>,
     last_admission: Option<Instant>,
     cursor: usize,
 }
@@ -94,16 +93,16 @@ impl SessionGuard {
             .store(ns(self.row.started.elapsed()), Ordering::Relaxed);
         self.row.state.store(1, Ordering::Relaxed);
     }
-    pub fn forwarded(&self, frame: &Frame) {
-        let (index, len) = match frame {
-            Frame::Stdin(b) => (0, b.len()),
-            Frame::Stdout(b) => (1, b.len()),
-            Frame::Stderr(b) => (2, b.len()),
-            Frame::Exit(_) => {
+    pub(crate) fn forwarded(&self, kind: &SessionKind, len: usize) {
+        let index = match kind {
+            SessionKind::Stdin => 0,
+            SessionKind::Stdout => 1,
+            SessionKind::Stderr => 2,
+            SessionKind::Control(Frame::Exit(_)) => {
                 self.row.state.store(2, Ordering::Relaxed);
                 return;
             }
-            Frame::Error(_) => {
+            SessionKind::Control(Frame::Error(_)) => {
                 self.row.state.store(3, Ordering::Relaxed);
                 return;
             }
@@ -237,8 +236,13 @@ impl Observability {
         let omitted = active.saturating_sub(active_rows.min(MAX_ACTIVE_ROWS) as u64);
         let sessions = json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":mono_ns,"capabilities":{"session_io":self.0.operator,"correlated_response_latency":false},"coverage":{"complete":omitted==0,"total":rows.len() as u64+omitted,"omitted":omitted},"active":active,"rows":rows});
         let traffic = json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":mono_ns,"capabilities":{"fleet_mix":false},"coverage":{"complete":true},"accounting_scope":"operator session payload successfully forwarded; not QUIC bytes","estimated":true,"stdin_bytes":self.0.totals[0].load(Ordering::Relaxed),"stdout_bytes":self.0.totals[1].load(Ordering::Relaxed),"stderr_bytes":self.0.totals[2].load(Ordering::Relaxed),"unassigned_bytes":null});
+        let observations = self.0.driver.transport_observer().snapshot();
+        self.observe_connections(&observations);
         [
-            ("switchboard.wire", self.wire_snapshot(seq, mono_ns)),
+            (
+                "switchboard.wire",
+                self.wire_snapshot(seq, mono_ns, &observations),
+            ),
             ("switchboard.sessions", sessions),
             ("switchboard.traffic", traffic),
         ]
@@ -603,8 +607,12 @@ impl Observability {
 }
 
 impl Observability {
-    fn wire_snapshot(&self, seq: u64, mono_ns: u64) -> Value {
-        let observations = self.0.driver.transport_observer().snapshot();
+    fn wire_snapshot(
+        &self,
+        seq: u64,
+        mono_ns: u64,
+        observations: &[iroh_driver::TransportSnapshot],
+    ) -> Value {
         let total = observations.len();
         let echoes = self.0.echoes.lock();
         let offset = if total == 0 {
@@ -623,69 +631,78 @@ impl Observability {
         }).collect();
         json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":mono_ns,"capabilities":{"transport":true,"echo":self.0.operator},"coverage":{"total":total,"omitted":total.saturating_sub(1024),"complete":total<=1024},"rows":rows})
     }
+    // Share the published roster rather than polling every QUIC connection a
+    // second time just to choose an echo peer or install a member responder.
+    fn observe_connections(&self, observations: &[iroh_driver::TransportSnapshot]) {
+        let mut passive = self.0.passive.lock();
+        if self.0.operator {
+            passive.candidates.clear();
+            passive.candidates.extend(
+                observations
+                    .iter()
+                    .filter(|row| row.connected)
+                    .map(|row| (row.peer.0, row.generation, row.path_epoch)),
+            );
+            return;
+        }
+        // The observer orders registrations by generation and never reuses
+        // one. A closed or removed registration cannot become live again.
+        let seen = passive.seen_generation;
+        let Some(latest) = observations.last().filter(|row| row.generation > seen) else {
+            return;
+        };
+        passive.seen_generation = latest.generation;
+        drop(passive);
+        for row in &observations[observations.partition_point(|row| row.generation <= seen)..] {
+            if row.connected
+                && row.peer.0 == *self.0.pinned_operator.as_bytes()
+                && row.service_alpn != SHELL_ALPN
+                && row.service_alpn != crate::remote_shell::REUSABLE_ALPN
+                && row.service_alpn != iroh_driver::TELEMETRY_ALPN
+                && let Some(connection) = self
+                    .0
+                    .driver
+                    .transport_observer()
+                    .connection(row.generation)
+            {
+                self.serve_auxiliary(connection);
+            }
+        }
+    }
     /// Called by the lifecycle actor's typed 100ms observation tick. Only
     /// external QUIC I/O is spawned; scheduling policy remains in the actor.
     pub fn tick_passive_echo(&self) {
         let observer = self.0.driver.transport_observer();
         let mut passive = self.0.passive.lock();
         let Passive {
-            served,
             last_peer,
             outstanding,
-            snapshots,
-            refreshed,
+            candidates,
             last_admission,
             cursor,
+            ..
         } = &mut *passive;
-        if refreshed.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-            *snapshots = observer.snapshot();
-            *refreshed = Some(Instant::now());
-            served.retain(|generation| {
-                snapshots
-                    .iter()
-                    .any(|s| s.connected && s.generation == *generation)
-            });
-            for snapshot in snapshots.iter() {
-                if snapshot.connected
-                    && snapshot.peer.0 == *self.0.pinned_operator.as_bytes()
-                    && snapshot.service_alpn != SHELL_ALPN
-                    && snapshot.service_alpn != crate::remote_shell::REUSABLE_ALPN
-                    && snapshot.service_alpn != iroh_driver::TELEMETRY_ALPN
-                    && !served.contains(&snapshot.generation)
-                    && let Some(connection) = observer.connection(snapshot.generation)
-                {
-                    self.serve_auxiliary(connection);
-                    served.insert(snapshot.generation);
-                }
-            }
-        }
-        if !self.0.operator
-            || last_admission.is_some_and(|at| at.elapsed() < Duration::from_millis(100))
-        {
+        if last_admission.is_some_and(|at| at.elapsed() < Duration::from_millis(100)) {
             return;
         }
         last_peer.retain(|_, at| at.elapsed() < Duration::from_secs(5));
-        let count = snapshots.len();
+        let count = candidates.len();
         if count == 0 {
             return;
         }
         for _ in 0..count {
             *cursor = (*cursor + 1) % count;
-            let row = &snapshots[*cursor];
-            if !row.connected
-                || last_peer.contains_key(&row.peer.0)
-                || outstanding.contains(&row.peer.0)
-            {
+            let (peer, generation, path_epoch) = candidates[*cursor];
+            if last_peer.contains_key(&peer) || outstanding.contains(&peer) {
                 continue;
             }
-            let Some(connection) = observer.connection(row.generation) else {
+            let Some(connection) = observer.connection(generation) else {
                 continue;
             };
             *last_admission = Some(Instant::now());
-            last_peer.insert(row.peer.0, Instant::now());
-            outstanding.insert(row.peer.0);
+            last_peer.insert(peer, Instant::now());
+            outstanding.insert(peer);
             let obs = self.clone();
-            let (peer, generation, path_epoch) = (row.peer.0, row.generation, row.path_epoch);
             self.0.tasks.spawn(async move {
                 let rtt_ns = obs.probe_echo(connection).await;
                 obs.0.passive.lock().outstanding.remove(&peer);

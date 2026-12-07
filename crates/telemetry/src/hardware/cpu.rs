@@ -412,9 +412,9 @@ fn parse_process_stat(raw: &str) -> Option<(String, u64)> {
         return None;
     }
     let name = raw[open + 1..close].to_string();
-    let fields: Vec<&str> = raw[close + 1..].split_whitespace().collect();
-    let utime = fields.get(11)?.parse::<u64>().ok()?;
-    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    let mut fields = raw[close + 1..].split_ascii_whitespace();
+    let utime = fields.nth(11)?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
     Some((name, utime.saturating_add(stime)))
 }
 

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -27,11 +28,11 @@ struct ExplorerState {
 
 struct ExplorerStream {
     last_seen: Instant,
-    channels: BTreeMap<String, VecDeque<FrameEvent>>,
+    channels: BTreeMap<String, VecDeque<Arc<FrameEvent>>>,
 }
 
 impl LiveTelemetryExplorer {
-    pub(crate) fn ingest_at(&self, event: &FrameEvent, now: Instant) {
+    pub(crate) fn ingest_at(&self, event: Arc<FrameEvent>, now: Instant) {
         let mut state = self.state.write();
         let newest_life = state
             .streams
@@ -60,7 +61,7 @@ impl LiveTelemetryExplorer {
         if frames.len() >= FRAME_HISTORY_CAP {
             frames.pop_front();
         }
-        frames.push_back(event.clone());
+        frames.push_back(event);
         prune_stale(&mut state.streams, now);
     }
 
@@ -107,7 +108,11 @@ impl LiveTelemetryExplorer {
                 .then_with(|| left.stream.life.cmp(&right.stream.life))
                 .then_with(|| left.position.cmp(&right.position))
         });
-        json!({ "frames": frames })
+        let frames = frames
+            .into_iter()
+            .map(|frame| json!(frame.as_ref()))
+            .collect();
+        Value::Object(std::iter::once(("frames".into(), Value::Array(frames))).collect())
     }
 }
 
@@ -141,7 +146,11 @@ impl DashboardView for LiveTelemetryExplorer {
     }
 
     fn ingest(&self, _stream: &StreamId, _frame: &Frame, event: &FrameEvent) {
-        self.ingest_at(event, Instant::now());
+        self.ingest_at(Arc::new(event.clone()), Instant::now());
+    }
+
+    fn ingest_shared(&self, _stream: &StreamId, _frame: &Frame, event: &Arc<FrameEvent>) {
+        self.ingest_at(Arc::clone(event), Instant::now());
     }
 
     fn snapshot_json(&self) -> Value {
@@ -221,7 +230,7 @@ mod tests {
             let stream = StreamId::new(NodeId::new(format!("node-{node}")), Lifetime(1));
             let frame = test_frame(node);
             let event = test_event(&stream, "host.cpu", node, &frame);
-            view.ingest_at(&event, start + Duration::from_millis(node));
+            view.ingest_at(Arc::new(event), start + Duration::from_millis(node));
         }
 
         let snapshot = view.snapshot_at(start + LIVE_TTL + Duration::from_secs(1));
@@ -254,7 +263,7 @@ mod tests {
                 payload: payload.clone(),
                 content: ChannelContent::Bytes,
             };
-            view.ingest_at(&event, Instant::now());
+            view.ingest_at(Arc::new(event), Instant::now());
         }
 
         let snapshot = view.snapshot_json();

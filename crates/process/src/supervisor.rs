@@ -24,7 +24,7 @@ use crate::terminal::TerminalSession;
 use crate::types::{ExitStatus, ProcessSpec, Signal};
 
 #[derive(Clone)]
-struct WakeFd(Arc<WakeFdInner>);
+pub(crate) struct WakeFd(Arc<WakeFdInner>);
 
 struct WakeFdInner {
     fd: RawFd,
@@ -40,11 +40,11 @@ impl WakeFd {
         Ok(Self(Arc::new(WakeFdInner { fd })))
     }
 
-    fn fd(&self) -> RawFd {
+    pub(crate) fn fd(&self) -> RawFd {
         self.0.fd
     }
 
-    fn wake(&self) -> io::Result<()> {
+    pub(crate) fn wake(&self) -> io::Result<()> {
         let value: u64 = 1;
         let ptr = (&value as *const u64).cast::<libc::c_void>();
         let len = mem::size_of::<u64>();
@@ -208,16 +208,27 @@ impl ProcessSupervisorThread {
                 "failed to create process supervisor wake fd: {err}"
             ))
         })?;
+        // The command fd is drained by the supervisor; readers need a separate
+        // level-triggered signal that stays readable for *both* descriptors.
+        let events = if resources.stdio.is_some() {
+            events
+        } else {
+            let reader_wake = WakeFd::new().map_err(|err| {
+                swactor::Error::from(format!("failed to create process reader wake fd: {err}"))
+            })?;
+            let failed_commands = commands.clone();
+            let failed_wake = wake.clone();
+            events
+                .with_reader_wake(reader_wake)
+                .with_output_failure(move || {
+                    failed_commands.push(ThreadCommand::ShutdownNow);
+                    let _ = failed_wake.wake();
+                })
+        };
 
         let thread_commands = commands.clone();
         let thread_wake = wake.clone();
         let io_work = blocking.clone();
-        let failed_commands = commands.clone();
-        let failed_wake = wake.clone();
-        let events = events.with_output_failure(move || {
-            failed_commands.push(ThreadCommand::ShutdownNow);
-            let _ = failed_wake.wake();
-        });
         let handle_events = events.clone();
         let join = blocking
             .spawn_owned_thread("process-supervisor", move || {
@@ -410,7 +421,7 @@ impl Drop for ChildOwner {
 fn supervisor_thread_main(
     blocking: &BlockingWorkSender,
     spec: ProcessSpec,
-    #[cfg(unix)] resources: ProcessSpawnResources,
+    #[cfg(unix)] mut resources: ProcessSpawnResources,
     mut input: Option<ProcessInput>,
     events: ThreadEventSink,
     commands: Arc<SegQueue<ThreadCommand>>,
@@ -448,13 +459,17 @@ fn supervisor_thread_main(
             terminal.configure_command(&mut cmd, !child_manages_terminal)?;
             Ok(Some(terminal.into_io()?))
         } else {
-            cmd.stdin(if input.is_some() {
-                Stdio::piped()
+            if let Some([stdin, stdout, stderr]) = resources.stdio.take() {
+                cmd.stdin(stdin).stdout(stdout).stderr(stderr);
             } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+                cmd.stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            }
             cmd.process_group(0);
             Ok(None)
         }

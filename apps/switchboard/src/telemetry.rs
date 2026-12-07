@@ -9,7 +9,7 @@ use ::telemetry::{
     hardware::{cpu, gpu, memory, net, spawn_blocking_sampler, storage},
 };
 use anyhow::Result;
-use dashboard::{DashboardHandle, RemoteTelemetry};
+use dashboard::{DashboardHandle, RemoteTelemetry, SamplingDemand};
 use distribution::types::MemberState;
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use iroh_driver::{IrohDriver, TELEMETRY_ALPN};
@@ -36,24 +36,29 @@ pub struct TelemetryPeers {
 }
 
 impl NodeTelemetry {
-    pub fn new(state: &Path, node: PublicKey, name: &str) -> Result<Self> {
+    pub fn new(state: &Path, node: PublicKey, name: &str, operator: PublicKey) -> Result<Self> {
         // A restarted producer must not reuse positions from its previous stream.
         // Like the identity key, this state belongs to exactly one running node.
         let generation = crate::generation::advance(state)?;
 
+        let endpoint = TelemetryEndpoint::with_descriptor(
+            StreamDescriptor {
+                stream: StreamId::new(NodeId::new(node.to_string()), Lifetime(generation)),
+                label: Some(name.to_owned()),
+                origin: StreamOrigin::RemoteNode,
+            },
+            4096,
+            4096,
+        );
+        // The local dashboard subscribes before the first drain. Only members
+        // serve reconnecting collectors; the operator needs no second history.
+        let endpoint = if node == operator {
+            endpoint
+        } else {
+            endpoint.with_retention(4096, 4 * 1024 * 1024)
+        };
         Ok(Self {
-            endpoint: Arc::new(
-                TelemetryEndpoint::with_descriptor(
-                    StreamDescriptor {
-                        stream: StreamId::new(NodeId::new(node.to_string()), Lifetime(generation)),
-                        label: Some(name.to_owned()),
-                        origin: StreamOrigin::RemoteNode,
-                    },
-                    4096,
-                    4096,
-                )
-                .with_retention(4096, 4 * 1024 * 1024),
-            ),
+            endpoint: Arc::new(endpoint),
             name: name.to_owned(),
         })
     }
@@ -66,8 +71,9 @@ impl NodeTelemetry {
         &self,
         tasks: &TaskSpawner,
         engine: &EngineHandle,
+        demand: &SamplingDemand,
         period: Duration,
-        state: State,
+        resume: impl Fn(Option<State>, u64) -> State + Send + 'static,
         sample: fn(State, u64) -> (State, Sample),
     ) where
         State: Send + 'static,
@@ -80,9 +86,9 @@ impl NodeTelemetry {
             tasks.clone(),
             engine.clone(),
             period,
-            state,
+            demand.subscribe(),
+            resume,
             sample,
-            || {},
             move |_, sample| {
                 producer.submit_record(channel, &sample);
                 endpoint.tick();
@@ -126,11 +132,13 @@ impl NodeTelemetry {
         let mut live_drops = [0_u64; 4];
         // Independent engine-owned samplers keep blocking OS/GPU queries off
         // the membership loop. A slow probe cannot stall the other channels.
+        let demand = dashboard.sampling_demand();
         self.spawn_sampler(
             tasks,
             engine,
+            &demand,
             cpu::CPU_SAMPLE_INTERVAL,
-            cpu::CpuSampler::new([std::process::id()]),
+            |_, _| cpu::CpuSampler::new([std::process::id()]),
             |mut sampler, seq| {
                 let sample = sampler.sample(seq);
                 (sampler, sample)
@@ -139,8 +147,9 @@ impl NodeTelemetry {
         self.spawn_sampler(
             tasks,
             engine,
+            &demand,
             gpu::GPU_SAMPLE_INTERVAL,
-            gpu::GpuSampler::default(),
+            |cached, _| cached.unwrap_or_else(gpu::GpuSampler::default),
             |mut sampler, seq| {
                 let sample = sampler.sample(seq);
                 (sampler, sample)
@@ -149,30 +158,35 @@ impl NodeTelemetry {
         self.spawn_sampler(
             tasks,
             engine,
+            &demand,
             memory::MEMORY_SAMPLE_INTERVAL,
-            (),
+            |_, _| (),
             |(), seq| ((), memory::sample(seq)),
         );
         self.spawn_sampler(
             tasks,
             engine,
+            &demand,
             net::HOST_NET_SAMPLE_INTERVAL,
-            (),
-            |(), seq| ((), net::sample(seq)),
+            |_, seq| seq,
+            |epoch, seq| {
+                let mut sample = net::sample(seq);
+                sample.sampling_epoch = epoch;
+                (epoch, sample)
+            },
         );
         self.spawn_sampler(
             tasks,
             engine,
+            &demand,
             storage::STORAGE_SAMPLE_INTERVAL,
-            (),
+            |_, _| (),
             |(), seq| ((), storage::sample(seq)),
         );
         let mut ingress = driver.ingress_changed();
         let started = Instant::now();
         let is_operator = driver.node_id().0 == *operator.as_bytes();
-        let pull_slots = Arc::new(tokio::sync::Semaphore::new(
-            telemetry_access::MAX_PULL_SESSIONS,
-        ));
+        let pulls = telemetry_access::MemberPulls::new(telemetry_access::MAX_PULL_SESSIONS, demand);
         let collection_engine = engine.clone();
         membership.mark_changed();
         tasks.spawn(async move {
@@ -182,7 +196,7 @@ impl NodeTelemetry {
                 for (_, connection) in driver.drain_accepted_for_alpn(TELEMETRY_ALPN) {
                     telemetry_access::serve(
                         &connection_tasks, &collection_engine, connection, self.endpoint.clone(),
-                        (!is_operator).then_some(operator), &pull_slots, observability.clone(),
+                        (!is_operator).then_some(operator), &pulls, observability.clone(),
                     );
                 }
                 tokio::select! {

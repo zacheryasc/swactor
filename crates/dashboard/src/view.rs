@@ -19,6 +19,11 @@ pub trait DashboardView: Send + Sync {
     }
     fn channels(&self) -> &'static [&'static str];
     fn ingest(&self, stream: &StreamId, frame: &Frame, event: &FrameEvent);
+    /// Views that retain raw history can share the immutable event with the
+    /// dashboard instead of copying its metadata and payload.
+    fn ingest_shared(&self, stream: &StreamId, frame: &Frame, event: &Arc<FrameEvent>) {
+        self.ingest(stream, frame, event);
+    }
     fn snapshot_json(&self) -> Value;
     /// Optional query-specific projections. Existing views ignore the query.
     fn snapshot_json_with_query(&self, _query: &str) -> Value {
@@ -68,12 +73,12 @@ impl ViewRegistry {
         views.push(view);
     }
 
-    pub fn dispatch(&self, stream: &StreamId, frame: &Frame, event: &FrameEvent) {
+    pub fn dispatch(&self, stream: &StreamId, frame: &Frame, event: &Arc<FrameEvent>) {
         let channel = event.channel.as_str();
         for view in self.views.read().iter() {
             let channels = view.channels();
             if channels.is_empty() || channels.contains(&channel) {
-                view.ingest(stream, frame, event);
+                view.ingest_shared(stream, frame, event);
             }
         }
     }
@@ -92,6 +97,18 @@ impl ViewRegistry {
                 show_in_nav: view.show_in_nav(),
             })
             .collect()
+    }
+
+    /// Empty channel lists subscribe to all frames, including host hardware.
+    pub(crate) fn observes_hardware(&self, path: &str) -> bool {
+        self.views
+            .read()
+            .iter()
+            .find(|view| view.path() == path || view.id() == path)
+            .is_some_and(|view| {
+                let channels = view.channels();
+                channels.is_empty() || channels.iter().any(|name| name.starts_with("host."))
+            })
     }
 
     /// Per-entity detail lookup: `/api/view/<path>/detail?<query>`.

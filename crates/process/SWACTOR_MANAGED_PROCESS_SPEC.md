@@ -290,6 +290,8 @@ spawn_process_stream(&BlockingWorkSender, ProcessSpec)
 spawn_terminal_stream(&BlockingWorkSender, ProcessSpec, TerminalSize)
     -> Result<(ProcessOutputStream, TerminalInput), Error>
 ProcessOutputStream::recv(&mut self) -> impl Future<Output = Option<ProcessOutput>>
+ProcessOutputStream::recv_batch<const N: usize>(&mut self, limit: usize)
+    -> impl Future<Output = (Option<ProcessOutput>, [Vec<u8>; N])>
 ProcessOutputStream::cancel(&self) -> Result<(), String>
 ProcessOutputStream::stop(&self, Option<Duration>) -> Result<(), String>
 ```
@@ -315,6 +317,15 @@ Pipe output preserves byte order within each descriptor and stdout/stderr
 separation; it cannot reconstruct a total order between independent descriptors.
 Native terminal output is a single merged sequence and retains native terminal
 transformations. Chunks are transport boundaries, not shell lines or writes.
+`recv_batch` returns the next event without waiting for a full batch. If that
+event is data, it can take up to N more already-queued chunks of that same stream
+without exceeding the byte limit. The first event is never split; unused slots
+are empty. This does not change native admission or the behavior of `recv`.
+
+On Unix, `spawn_process_with_stdio` takes all three child stdio descriptors
+and returns a lifecycle-only process owner. No managed I/O workers participate.
+Callers that relay pipes must drain **both** output descriptors to EOF as well as
+observe process exit before reporting successful completion.
 
 Normal EOF/exit drains every byte, even for a slow consumer. A full queue applies
 backpressure rather than treating the session as failed. `stop` retains normal

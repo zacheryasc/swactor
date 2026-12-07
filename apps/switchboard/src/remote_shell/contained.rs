@@ -100,7 +100,7 @@ impl Service {
 }
 
 async fn pump(
-    send: &mut (impl AsyncWrite + Unpin),
+    send: &mut impl ShellWire,
     recv: &mut (impl AsyncRead + Unpin),
     shell: &mut ShellSession,
     stages: &mut Stages<impl Stage>,
@@ -172,10 +172,7 @@ impl<'a> SessionControl<'a> {
     async fn run(
         &mut self,
         stopped: std::pin::Pin<&mut impl Future<Output = ()>>,
-        (recv, send): (
-            &mut (impl AsyncRead + Unpin),
-            &mut (impl AsyncWrite + Unpin),
-        ),
+        (recv, send): (&mut (impl AsyncRead + Unpin), &mut impl ShellWire),
         native: NativeSession,
         stages: &mut Stages<impl Stage>,
     ) -> Result<()> {

@@ -373,6 +373,37 @@ fn retained_subscription_bounds_leave_original_positions_visible() {
     assert_eq!(frame_event(&events[0]).payload, b"d");
 }
 
+#[test]
+fn pending_replay_survives_eviction_and_precedes_live_frames() {
+    let endpoint = endpoint().with_retention(2, 5);
+    let producer = endpoint.producer();
+    let a = producer.register_channel("a", ChannelContent::Bytes);
+    let b = producer.register_channel("b", ChannelContent::Bytes);
+    producer.submit_text(a, "ab");
+    producer.submit_text(b, "cde");
+    endpoint.tick();
+
+    let early = endpoint.subscribe_retained("early", SubscriptionRequest::all());
+    producer.submit_text(a, "12345");
+    endpoint.tick();
+    let late = endpoint.subscribe_retained("late", SubscriptionRequest::all());
+
+    for (sub, expected) in [
+        (&early, &[(a, 0, "ab"), (b, 1, "cde"), (a, 2, "12345")][..]),
+        (&late, &[(a, 2, "12345")][..]),
+    ] {
+        for &(channel, position, text) in expected {
+            let event = sub.try_recv().unwrap();
+            let frame = frame_event(&event);
+            assert_eq!(frame.channel.stream, stream());
+            assert_eq!(frame.channel.channel, channel);
+            assert_eq!(frame.position.0, position);
+            assert_eq!(frame.payload, text.as_bytes());
+        }
+        assert!(sub.try_recv().is_err());
+    }
+}
+
 fn positions(events: &[TelemetryEvent]) -> Vec<u64> {
     let mut positions: Vec<u64> = events
         .iter()

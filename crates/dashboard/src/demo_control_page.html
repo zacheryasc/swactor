@@ -414,19 +414,22 @@ RISK: terminal cosplay if decoration creeps past data; held by the palette law.
       });
     });
 
-    async function poll() {
+    async function poll(signal) {
       try {
         const [control, reconciler] = await Promise.allSettled([
-          fetch(CONTROL_URL).then((response) => response.ok ? response.json() : null),
-          fetch(RECONCILER_URL).then((response) => response.ok ? response.json() : null)
+          window.dashboardSnapshot(CONTROL_URL, signal).then((response) => response.ok ? response.json() : null),
+          window.dashboardSnapshot(RECONCILER_URL, signal).then((response) => response.ok ? response.json() : null)
         ]);
-        if (control.status === 'fulfilled' && control.value) {
+        if (!signal.aborted && control.status === 'fulfilled' && control.value) {
           render(control.value, reconciler.status === 'fulfilled' ? reconciler.value : null);
         }
       } catch { /* transient */ }
     }
-    poll();
-    setInterval(poll, 1000);
+    window.dashboardWhileVisible(signal => {
+      poll(signal);
+      const timer = setInterval(() => poll(signal), 1000);
+      signal.addEventListener('abort', () => clearInterval(timer), {once: true});
+    });
   </script>
 </body>
 </html>

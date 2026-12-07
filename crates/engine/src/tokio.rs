@@ -19,11 +19,9 @@ use crate::time::EngineInstant;
 pub struct TokioConfig {
     /// Number of async worker threads backing the runtime.
     pub worker_threads: usize,
-    /// How long a core driver parks between ticks while its worker is idle.
-    ///
-    /// Bounds the wakeup latency for work delivered to an idle worker
-    /// (an external send, transport delivery, process output). Busy workers
-    /// never park. `Duration::ZERO` restores the always-immediate re-arm.
+    /// Poll interval for workers with extensions that can acquire work
+    /// independently of ingress. Ingress wakes a parked driver directly.
+    /// `Duration::ZERO` restores the always-immediate re-arm.
     pub core_idle_poll: Duration,
     /// Maximum blocking-pool threads used by `spawn_blocking`.
     pub max_blocking_threads: usize,
@@ -86,7 +84,7 @@ impl TokioBackend {
     }
 
     /// Adopt a caller-tuned Tokio runtime, moving it into engine ownership.
-    /// Core drivers park for the default idle interval.
+    /// Worker extensions use the default polling interval.
     pub fn from_runtime(runtime: tokio::runtime::Runtime) -> Self {
         Self {
             runtime: Some(runtime),

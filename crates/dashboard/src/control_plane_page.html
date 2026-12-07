@@ -193,7 +193,8 @@ let selectedNode = null;
 let nodeRequest = null;
 let detailRequest = null;
 let detailTimer = null;
-let refreshInFlight = false;
+let visitSignal = null;
+let refreshing = null;
 // Cache markup to avoid unnecessary work; changed samples patch owned regions
 // in place rather than replacing the reader's panel or its ancestors.
 let lastRosterHtml = null;
@@ -368,12 +369,12 @@ function forgetNode() {
 }
 
 async function refreshNode() {
-  if (nodeRequest) return;
+  if (!visitSignal || nodeRequest) return;
   const request = nodeRequest = new AbortController();
   const query = new URLSearchParams({stream:selectedStream});
   if (hardwareSource === 'orchestrator') query.set('hardware', 'orchestrator');
   try {
-    const response = await fetch('/api/view/fleet/detail?' + query, {signal:request.signal});
+    const response = await window.dashboardSnapshot('/api/view/fleet/detail?' + query, request.signal);
     if (response.ok) {
       const node = await response.json();
       if (!request.signal.aborted) selectedNode = node;
@@ -392,12 +393,14 @@ async function refreshNode() {
 }
 
 async function refresh() {
-  if (refreshInFlight) return;
-  refreshInFlight = true;
+  const signal = visitSignal;
+  if (!signal || refreshing === signal) return;
+  refreshing = signal;
   try {
-    const response = await fetch('/api/view/fleet?projection=overview');
+    const response = await window.dashboardSnapshot('/api/view/fleet?projection=overview', signal);
     if (!response.ok) return;
     const data = await response.json();
+    if (signal.aborted) return;
     lastSnapshot = data;
     if (currentCard()) {
       if (!selectedNode) render();
@@ -409,7 +412,7 @@ async function refresh() {
   } catch {
     // Keep the last good snapshot while the next scheduled refresh retries.
   } finally {
-    refreshInFlight = false;
+    if (refreshing === signal) refreshing = null;
   }
 }
 
@@ -991,6 +994,7 @@ function stopDetailPolling() {
 
 function startDetailPolling() {
   stopDetailPolling();
+  if (!visitSignal) return;
   const request = detailRequest = new AbortController();
   const query = new URLSearchParams({stream:selectedStream});
   if (selectedTask) query.set('task', selectedTask); else query.set('actor', selectedActor);
@@ -999,7 +1003,7 @@ function startDetailPolling() {
     if (pollInFlight || request.signal.aborted) return;
     pollInFlight = true;
     try {
-      const response = await fetch('/api/view/fleet/detail?' + query, {signal:request.signal});
+      const response = await window.dashboardSnapshot('/api/view/fleet/detail?' + query, request.signal);
       if (request.signal.aborted) return;
       if (response.status === 404) {
         const slot = document.getElementById('dossier-slot');
@@ -1146,8 +1150,18 @@ pageEl.addEventListener('keydown', e => {
     navigate(selectedStream, rosterRow.getAttribute('data-addr'));
   }
 });
-refresh();
-setInterval(refresh, POLL_MS);
+window.dashboardWhileVisible(signal => {
+  visitSignal = signal;
+  refresh();
+  const timer = setInterval(refresh, POLL_MS);
+  signal.addEventListener('abort', () => {
+    visitSignal = null;
+    clearInterval(timer);
+    nodeRequest?.abort();
+    nodeRequest = null;
+    stopDetailPolling();
+  }, {once: true});
+});
 </script>
 </body>
 </html>

@@ -19,10 +19,13 @@ fn git(args: &[&str]) -> String {
 }
 
 fn main() {
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    let report = include_bytes!("../../tools/trace-report.py");
+    let packed = zstd::bulk::compress(report, 9).expect("compress trace report generator");
+    std::fs::write(output.join("trace-report.py.zst"), packed).expect("stage embedded generator");
     // A deliberately absent input makes Cargo refresh Git state on every build,
     // including commits, worktree switches, and edits outside this package.
-    let check = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"))
-        .join("always-check-git-version");
+    let check = output.join("always-check-git-version");
     println!("cargo::rerun-if-changed={}", check.display());
     assert_eq!(
         git(&["rev-parse", "--show-object-format"]).trim(),

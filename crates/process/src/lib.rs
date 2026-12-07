@@ -47,7 +47,10 @@ pub use operations::{cancel_process_group, terminate_process_group};
 pub use operations::{command_output_owned, command_output_until, command_status_observed};
 pub use output::{ProcessOutputStream, spawn_process_stream, spawn_terminal_stream};
 #[cfg(unix)]
-pub use output::{spawn_process_stream_with_resources, spawn_terminal_stream_with_resources};
+pub use output::{
+    spawn_process_stream_with_resources, spawn_process_with_stdio,
+    spawn_terminal_stream_with_resources,
+};
 #[cfg(unix)]
 pub use resources::{ProcessResourceError, ProcessSpawnResources};
 #[cfg(unix)]

@@ -54,6 +54,7 @@ decorate the existing cards and focused view without polling the full fleet.
 
 - `GET /` — fleet control plane (home; same page as `/view/fleet`)
 - `GET /events` — raw incoming frames as SSE
+- `GET /api/watch` — quiet SSE subscription for a visible page that needs live hardware but not the raw frame feed
 - `GET /api/frames` — recent raw frame window
 - `GET /api/views` — registered view metadata
 - `GET /view/telemetry/live` — generic live explorer over retained and incoming telemetry frames
@@ -66,6 +67,8 @@ decorate the existing cards and focused view without polling the full fleet.
 - `GET /api/view/fleet/detail?stream=<node%23life>&task=<kind>` — read-only runtime task-group detail
 
 Every page carries the unified top navbar, built from the view and plugin-page registries at serve time. Pages include a `<!--swactor:nav-->` placeholder and the server substitutes the links, so registered telemetry views and application plugin pages appear automatically.
+
+Applications can opt into on-demand hardware sampling with `DashboardHandle::sampling_demand()`. Visible pages and raw SSE readers keep sampling active until they hide or disconnect; multiple readers share demand. Hardware snapshot requests (including `/api/frames` and the fleet overview) renew a shared three-second lease. The snapshot itself still returns retained data immediately; a subsequent poll can see fresh samples. Hidden dashboard pages stop their automatic requests. History collected before an idle interval is retained.
 
 Dashboard-owned state is derived only from observed frames, and the dashboard crate sends no control signals back to producers. A plugin router remains owned by the embedding application; composing that router does not grant dashboard views mutation capabilities.
 
@@ -97,8 +100,7 @@ original case, evidence, reduced case and reduced replay outcome.
   view registry, known/unknown/malformed detail, nav injection, POST rejection
   (read-only), broadcast lag (`lagged` with an explicit skipped count), and
   receiver release on disconnect. Separate tests bind a real TCP listener,
-  serve `/api/frames`, and request shutdown while an SSE client is open
-  (the client then disconnects so graceful shutdown can complete).
+  serve `/api/frames`, and verify that closing an SSE socket releases sampling demand.
 - `provisioning` drives the real `ControlPlaneView` provisioning/Myelin fold:
   synthetic `node_id#run_id` pending cards, event phases, provider logs,
   join into a live runtime stream, terminal removal with late-log suppression,
