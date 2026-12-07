@@ -7,12 +7,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use crossbeam_channel::{
-    Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded,
-};
+use crossbeam_channel::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, bounded};
 
 use serde::{Deserialize, Serialize};
 use swactor::process_observer::ProcessOutputObserver;
@@ -86,7 +84,8 @@ pub struct TelemetrySubscription {
     snapshot: TelemetrySnapshot,
     replay: Option<Mutex<VecDeque<Arc<TelemetryEvent>>>>,
     rx: Receiver<TelemetryEvent>,
-    wake: Arc<Mutex<Option<Waker>>>,
+    catalog: Option<Arc<Mutex<ChannelCatalogState>>>,
+    wake: Arc<Mutex<SubscriptionWake>>,
     fanout: Weak<Mutex<FanoutState>>,
 }
 
@@ -107,18 +106,24 @@ impl TelemetrySubscription {
         &self.snapshot
     }
 
+    /// Read the current metadata from an endpoint-backed subscription, e.g. to
+    /// recover channel declarations lost to overflow. A bare fanout has no catalog.
+    pub fn current_snapshot(&self) -> Option<TelemetrySnapshot> {
+        Some(
+            self.catalog
+                .as_ref()?
+                .lock()
+                .expect("telemetry catalog poisoned")
+                .snapshot()
+                .telemetry_snapshot(&self.request),
+        )
+    }
+
     pub fn dropped(&self) -> u64 {
-        self.fanout
-            .upgrade()
-            .and_then(|state| {
-                state
-                    .lock()
-                    .expect("telemetry fanout poisoned")
-                    .subscribers
-                    .get(&self.id)
-                    .map(|slot| slot.dropped)
-            })
-            .unwrap_or(0)
+        self.wake
+            .lock()
+            .expect("telemetry subscription wake poisoned")
+            .dropped
     }
 
     fn pop_replay(&self) -> Option<TelemetryEvent> {
@@ -140,37 +145,36 @@ impl TelemetrySubscription {
 
     /// Wait for a queued event, overflow, or publisher disconnection without polling.
     pub async fn recv_async(&self) -> Result<TelemetryEvent, SubscriptionRecvError> {
-        std::future::poll_fn(|ctx| {
-            let mut wake = self
-                .wake
-                .lock()
-                .expect("telemetry subscription wake poisoned");
-            let dropped = self.dropped();
-            if dropped != 0 {
-                *wake = None;
-                return Poll::Ready(Err(SubscriptionRecvError::Dropped(dropped)));
-            }
+        std::future::poll_fn(|ctx| self.poll_recv_after(ctx, 0)).await
+    }
+
+    /// As `recv_async`, but keep receiving after a consumer acknowledges a reported
+    /// cumulative drop count. Only one task may wait on a subscription at a time.
+    pub fn poll_recv_after(
+        &self,
+        ctx: &mut Context<'_>,
+        acknowledged_drops: u64,
+    ) -> Poll<Result<TelemetryEvent, SubscriptionRecvError>> {
+        let mut wake = self
+            .wake
+            .lock()
+            .expect("telemetry subscription wake poisoned");
+        let result = if wake.dropped > acknowledged_drops {
+            Err(SubscriptionRecvError::Dropped(wake.dropped))
+        } else {
             match self.try_recv() {
-                Ok(event) => {
-                    *wake = None;
-                    Poll::Ready(Ok(event))
-                }
-                Err(TryRecvError::Disconnected) => {
-                    *wake = None;
-                    Poll::Ready(Err(SubscriptionRecvError::Disconnected))
-                }
+                Ok(event) => Ok(event),
+                Err(TryRecvError::Disconnected) => Err(SubscriptionRecvError::Disconnected),
                 Err(TryRecvError::Empty) => {
-                    if wake
-                        .as_ref()
-                        .is_none_or(|wake| !wake.will_wake(ctx.waker()))
-                    {
-                        *wake = Some(ctx.waker().clone());
+                    if wake.waker.as_ref().is_none_or(|w| !w.will_wake(ctx.waker())) {
+                        wake.waker = Some(ctx.waker().clone());
                     }
-                    Poll::Pending
+                    return Poll::Pending;
                 }
             }
-        })
-        .await
+        };
+        wake.waker = None;
+        Poll::Ready(result)
     }
 
     pub fn recv_timeout(
@@ -202,18 +206,27 @@ impl Drop for TelemetrySubscription {
     }
 }
 
+#[derive(Default)]
+struct SubscriptionWake {
+    waker: Option<Waker>,
+    dropped: u64,
+}
+
 struct SubscriptionSender {
     tx: Option<Sender<TelemetryEvent>>,
-    wake: Arc<Mutex<Option<Waker>>>,
+    wake: Arc<Mutex<SubscriptionWake>>,
 }
 
 impl SubscriptionSender {
-    fn notify(&self) {
-        let wake = self
-            .wake
-            .lock()
-            .expect("telemetry subscription wake poisoned")
-            .take();
+    fn notify(&self, dropped: usize) {
+        let wake = {
+            let mut wake = self
+                .wake
+                .lock()
+                .expect("telemetry subscription wake poisoned");
+            wake.dropped = wake.dropped.saturating_add(dropped as u64);
+            wake.waker.take()
+        };
         if let Some(wake) = wake {
             wake.wake();
         }
@@ -224,56 +237,34 @@ impl Drop for SubscriptionSender {
     fn drop(&mut self) {
         // Close the queue before waking a receiver so it cannot miss EOF.
         drop(self.tx.take());
-        self.notify();
+        self.notify(0);
     }
 }
 
 struct SubscriberSlot {
     name: String,
     tx: Arc<SubscriptionSender>,
-    dropped: u64,
-}
-
-struct FanoutTarget {
-    id: SubscriptionId,
-    tx: Arc<SubscriptionSender>,
-}
-
-struct FanoutReport {
-    id: SubscriptionId,
-    dropped: u64,
-    disconnected: bool,
 }
 
 fn publish_to_target(
-    target: &FanoutTarget,
+    target: &SubscriptionSender,
     events: impl IntoIterator<Item = TelemetryEvent>,
-) -> (usize, Option<FanoutReport>) {
+) -> (usize, usize) {
     let mut delivered = 0;
     let mut dropped = 0;
-    let mut disconnected = false;
     for event in events {
         match target
-            .tx
             .tx
             .as_ref()
             .expect("live subscription sender")
             .try_send(event)
         {
             Ok(()) => delivered += 1,
-            Err(TrySendError::Full(_)) => dropped += 1,
-            Err(TrySendError::Disconnected(_)) => {
-                dropped += 1;
-                disconnected = true;
-            }
+            Err(_) => dropped += 1,
         }
     }
-    let report = (dropped > 0 || disconnected).then_some(FanoutReport {
-        id: target.id,
-        dropped,
-        disconnected,
-    });
-    (delivered, report)
+    target.notify(dropped);
+    (delivered, dropped)
 }
 
 struct FanoutState {
@@ -324,7 +315,7 @@ impl DeliveryFanout {
     ) -> TelemetrySubscription {
         let name = name.into();
         let (tx, rx) = bounded(capacity.max(1));
-        let wake = Arc::new(Mutex::new(None));
+        let wake = Arc::new(Mutex::new(SubscriptionWake::default()));
         let tx = Arc::new(SubscriptionSender {
             tx: Some(tx),
             wake: Arc::clone(&wake),
@@ -337,7 +328,6 @@ impl DeliveryFanout {
             SubscriberSlot {
                 name: name.clone(),
                 tx,
-                dropped: 0,
             },
         );
         TelemetrySubscription {
@@ -347,6 +337,7 @@ impl DeliveryFanout {
             snapshot,
             replay: None,
             rx,
+            catalog: None,
             wake,
             fanout: Arc::downgrade(&self.state),
         }
@@ -369,7 +360,12 @@ impl DeliveryFanout {
             .map(|(id, slot)| SubscriberSnapshot {
                 id: *id,
                 name: slot.name.clone(),
-                dropped: slot.dropped,
+                dropped: slot
+                    .tx
+                    .wake
+                    .lock()
+                    .expect("telemetry subscription wake poisoned")
+                    .dropped,
             })
             .collect()
     }
@@ -393,11 +389,8 @@ impl DeliveryFanout {
             let subscribers = state.subscribers.len();
             let targets = state
                 .subscribers
-                .iter()
-                .map(|(id, slot)| FanoutTarget {
-                    id: *id,
-                    tx: slot.tx.clone(),
-                })
+                .values()
+                .map(|slot| Arc::clone(&slot.tx))
                 .collect::<Vec<_>>();
             (targets, subscribers)
         };
@@ -411,43 +404,22 @@ impl DeliveryFanout {
         }
 
         let mut delivered = 0;
-        let mut reports = Vec::new();
+        let mut dropped = 0;
         let last_target = targets.pop().expect("nonempty fanout targets");
         for target in &targets {
-            let (target_delivered, report) = publish_to_target(target, events.iter().cloned());
+            let (target_delivered, target_dropped) =
+                publish_to_target(target, events.iter().cloned());
             delivered += target_delivered;
-            if let Some(report) = report {
-                reports.push(report);
-            }
+            dropped += target_dropped;
         }
-        let (target_delivered, report) = publish_to_target(&last_target, events);
+        let (target_delivered, target_dropped) = publish_to_target(&last_target, events);
         delivered += target_delivered;
-        if let Some(report) = report {
-            reports.push(report);
-        }
-
-        let dropped_for_subscribers = reports.iter().map(|report| report.dropped).sum::<u64>();
-        if !reports.is_empty() {
-            let mut state = self.state.lock().expect("telemetry fanout poisoned");
-            for report in &reports {
-                if let Some(slot) = state.subscribers.get_mut(&report.id) {
-                    slot.dropped = slot.dropped.saturating_add(report.dropped);
-                }
-            }
-            for report in &reports {
-                if report.disconnected {
-                    state.subscribers.remove(&report.id);
-                }
-            }
-        }
-        for target in targets.iter().chain(std::iter::once(&last_target)) {
-            target.tx.notify();
-        }
+        dropped += target_dropped;
 
         EndpointTick {
             drained,
             delivered,
-            dropped_for_subscribers: usize::try_from(dropped_for_subscribers).unwrap_or(usize::MAX),
+            dropped_for_subscribers: dropped,
             subscribers,
         }
     }
@@ -727,7 +699,9 @@ impl TelemetryEndpoint {
     ) -> TelemetrySubscription {
         let _delivery = self.delivery.lock().expect("telemetry delivery poisoned");
         let snapshot = self.catalog_snapshot().telemetry_snapshot(&request);
-        self.fanout.subscribe(name, request, snapshot)
+        let mut subscription = self.fanout.subscribe(name, request, snapshot);
+        subscription.catalog = Some(Arc::clone(&self.catalog));
+        subscription
     }
 
     pub fn subscribe_all(&self, name: impl Into<String>) -> TelemetrySubscription {
@@ -747,6 +721,7 @@ impl TelemetryEndpoint {
         let delivery = self.delivery.lock().expect("telemetry delivery poisoned");
         let snapshot = self.catalog_snapshot().telemetry_snapshot(&request);
         let mut subscription = self.fanout.subscribe(name, request, snapshot);
+        subscription.catalog = Some(Arc::clone(&self.catalog));
         if !delivery.retained.is_empty() {
             subscription.replay = Some(Mutex::new(delivery.retained.clone()));
         }
@@ -761,8 +736,11 @@ impl TelemetryEndpoint {
         let _delivery = self.delivery.lock().expect("telemetry delivery poisoned");
         let request = SubscriptionRequest::all();
         let snapshot = self.catalog_snapshot().telemetry_snapshot(&request);
-        self.fanout
-            .subscribe_with_capacity(name, request, snapshot, capacity)
+        let mut subscription = self
+            .fanout
+            .subscribe_with_capacity(name, request, snapshot, capacity);
+        subscription.catalog = Some(Arc::clone(&self.catalog));
+        subscription
     }
 
     pub fn subscriber_count(&self) -> usize {
