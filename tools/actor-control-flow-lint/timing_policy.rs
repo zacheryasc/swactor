@@ -158,6 +158,13 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
     ),
     timing(
         "switchboard-e2e-fuzz",
+        "session_containment::idle_profile::window",
+        "std::thread::sleep",
+        1,
+        "external bounded observation window; do not poll or instrument the idle daemons",
+    ),
+    timing(
+        "switchboard-e2e-fuzz",
         "supervisor::platform::supervise",
         "std::thread::sleep",
         3,

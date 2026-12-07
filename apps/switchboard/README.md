@@ -217,6 +217,11 @@ overwritten. Versioned client/operator snapshots live in each trace's
 a control probe writes `<stem>.probe.jsonl`. Complete raw data stays in these
 artifacts, not a giant visible cost-field dump.
 
+`trace exec` forwards the program's stdout and stderr byte for byte when
+redirected and returns its exit status. On success it writes the HTML report
+without appending a summary to stdout. It prints the report path only when
+stderr is a terminal; use `--out PATH` to locate the report in a script.
+
 Report generation requires `python3` or `python`. The CLI runs its embedded
 generator from a temporary staging file, avoiding command-line size limits;
 the temporary script is removed on success or failure.
@@ -451,10 +456,12 @@ remote QUIC telemetry.
 Fleet cards show local/remote CPU, memory, storage, GPU, network and actor details.
 The live explorer is `/view/telemetry/live`; JSON snapshots are `/api/view/fleet`
 and `/api/view/telemetry/live`; `/events` carries SSE. `switchboard.node` includes
-identity, membership/connectivity and build provenance. Host probes run every
+identity, membership/connectivity and build provenance. Host samples publish every
 second; CPU/network need two samples. CPU/memory/storage/network collectors use
-Linux host interfaces; GPU uses NVIDIA `nvidia-smi` when present, and hosts
-without an NVIDIA GPU publish an empty GPU sample instead of a probe error.
+Linux host interfaces. GPU uses NVIDIA `nvidia-smi`; if the tool is missing or
+reports no devices, the sampler checks again after one minute. Until then, empty
+GPU samples retain the last probe's timestamp and have no query duration. Working
+GPUs and failed queries are still probed every second.
 Other missing probes report diagnostics, not fabricated zeroes. Upgrade members
 to publish newer channels.
 

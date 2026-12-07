@@ -18,6 +18,7 @@ use crate::fleet::{
 };
 
 mod copy_quic;
+pub(crate) mod idle_profile;
 
 struct PrivateRoot(PathBuf);
 
@@ -40,14 +41,81 @@ impl Drop for PrivateRoot {
 }
 
 pub fn run(binary: &str) {
-    let root = PrivateRoot::new().expect("create private Switchboard fixture");
-    exercise(binary, &root.0).unwrap_or_else(|error| panic!("{error}"));
+    with_private_fleet(
+        binary,
+        40,
+        [
+            (0, "operator"),
+            (1, "member"),
+            (2, "untouched"),
+            (3, "masked"),
+        ],
+        exercise,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
 }
 
-fn exercise(binary: &str, root: &Path) -> Result<()> {
+pub fn traced_exec(binary: &str) {
+    with_private_fleet(binary, 40, [(0, "operator"), (1, "member")], |mut fleet| {
+        fleet.start(0)?;
+        fleet.start(1)?;
+        fleet.membership(1, true)?;
+        for code in [0, 37] {
+            let report = fleet.root.join(format!("exec-{code}.html"));
+            let mut command = fleet.command(0);
+            command
+                .args(["trace", "exec", &fleet.nodes[&1].public, "--out"])
+                .arg(&report)
+                .args([
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    r#"printf 'out\000\377'; printf '\376\000err' >&2; exit "$1""#,
+                    "trace-exec",
+                ])
+                .arg(code.to_string());
+            let client = fleet.spawn(command, "trace-exec")?;
+            fleet.eof(client);
+            fleet.expect(
+                client,
+                code,
+                &Expected::Bytes(b"out\0\xff".to_vec()),
+                &Expected::Bytes(b"\xfe\0err".to_vec()),
+            )?;
+            fleet.discard(client);
+            if code == 0 {
+                let html = fs::read_to_string(&report).map_err(|e| io_fail("trace-report", e))?;
+                check(
+                    html.contains("<title>Switchboard trace report</title>"),
+                    "html-report",
+                    "trace-exec",
+                    "expected a Switchboard HTML report",
+                )?;
+            } else {
+                check(
+                    !report.exists() && !report.with_extension("jsonl").exists(),
+                    "aborted-trace",
+                    "trace-exec",
+                    "remote failure published a report or trace",
+                )?;
+            }
+        }
+        fleet.shutdown()
+    })
+    .unwrap_or_else(|error| panic!("{error}"));
+}
+
+fn with_private_fleet<const N: usize, T>(
+    binary: &str,
+    case_seconds: u64,
+    nodes: [(u32, &str); N],
+    exercise: impl FnOnce(Fleet<'_>) -> Result<T>,
+) -> Result<T> {
+    let root = PrivateRoot::new().map_err(|e| io_fail("private Switchboard fixture", e))?;
+    let root = &root.0;
     let limits = Limits {
         operation_seconds: 10,
-        case_seconds: 40,
+        case_seconds,
         ..Limits::default()
     };
     let plan = Plan {
@@ -61,13 +129,7 @@ fn exercise(binary: &str, root: &Path) -> Result<()> {
     };
     save_plan(root, &plan)?;
     let mut evidence = Evidence::new(root, &plan)?;
-    let nodes = [
-        (0, "operator"),
-        (1, "member"),
-        (2, "untouched"),
-        (3, "masked"),
-    ]
-    .map(|(id, name)| Node {
+    let nodes = nodes.map(|(id, name)| Node {
         id,
         name: name.into(),
     });
@@ -77,7 +139,11 @@ fn exercise(binary: &str, root: &Path) -> Result<()> {
         image: None,
         shell: None,
     };
-    let mut fleet = Fleet::new(&inputs, &nodes, &plan.limits, &mut evidence, root, 0)?;
+    let fleet = Fleet::new(&inputs, &nodes, &plan.limits, &mut evidence, root, 0)?;
+    exercise(fleet)
+}
+
+fn exercise(mut fleet: Fleet<'_>) -> Result<()> {
     fleet.start(1)?;
     copy_quic::member_ingress(&mut fleet)?;
     for node in [0, 2] {

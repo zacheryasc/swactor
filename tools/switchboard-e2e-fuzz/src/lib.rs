@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use case::{Failure, FailureClass, Inputs, Lane, Profile};
 
 #[cfg(target_os = "linux")]
-pub use session_containment::run as session_containment;
+pub use session_containment::idle_profile::run as idle_profile;
+#[cfg(target_os = "linux")]
+pub use session_containment::{run as session_containment, traced_exec};
 
 pub(crate) fn worker(config: &supervisor::Config) -> Result<(), Failure> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
