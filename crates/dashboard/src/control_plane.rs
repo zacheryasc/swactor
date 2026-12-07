@@ -182,6 +182,14 @@ impl DashboardView for ControlPlaneView {
         self.snapshot_at(Instant::now())
     }
 
+    fn snapshot_json_with_query(&self, query: &str) -> Value {
+        if query_param(query, "projection").as_deref() == Some("overview") {
+            self.overview_at(Instant::now())
+        } else {
+            self.snapshot_json()
+        }
+    }
+
     fn detail_json(&self, query: &str) -> Option<Value> {
         self.detail_at(query, Instant::now())
     }
@@ -296,80 +304,56 @@ impl ControlPlaneView {
     }
 
     pub(crate) fn snapshot_at(&self, now: Instant) -> Value {
-        let mut state = self.state.write();
-        prune_pressure(&mut state.streams, now);
-        let mut provisioning = state
-            .provisioning
-            .values()
-            .map(|node| {
-                let mut card = node_card(node, now);
-                card.live = true;
-                card
-            })
-            .collect::<Vec<_>>();
-        let mut live = Vec::new();
-        let mut stale = Vec::new();
-        for node in state.streams.values() {
-            let card = node_card(node, now);
-            if card.live {
-                live.push(card);
-            } else {
-                stale.push(card);
-            }
-        }
-        provisioning.sort_by(|left, right| {
-            left.stream
-                .node
-                .cmp(&right.stream.node)
-                .then_with(|| left.stream.life.cmp(&right.stream.life))
-        });
-        live.sort_by(|left, right| {
-            // The orchestrator card leads the live pool: it is the control
-            // plane every other node hangs off of.
-            right
-                .stream
-                .origin
-                .as_deref()
-                .map(|origin| origin == ORIGIN_ORCHESTRATOR)
-                .unwrap_or(false)
-                .cmp(
-                    &left
-                        .stream
-                        .origin
-                        .as_deref()
-                        .map(|origin| origin == ORIGIN_ORCHESTRATOR)
-                        .unwrap_or(false),
-                )
-                .then_with(|| {
-                    left.stream
-                        .node
-                        .cmp(&right.stream.node)
-                        .then_with(|| left.stream.life.cmp(&right.stream.life))
-                })
-        });
-        // Stale pool: most recently seen first, bounded by the physical cap.
-        stale.sort_by_key(|right| std::cmp::Reverse(right.last_seen_ms_ago));
-        stale.truncate(STALE_POOL_CAP);
-        let totals = fused_totals(provisioning.len(), live.len(), stale.len());
-        let snapshot = FusedSnapshot {
-            totals,
-            provisioning,
-            live,
-            stale,
+        let snapshot = {
+            let mut state = self.state.write();
+            prune_pressure(&mut state.streams, now);
+            state.snapshot(now, |node, live| node_card(node, live, now, &node.hardware))
         };
-        serde_json::to_value(snapshot).unwrap_or_else(|_| {
-            json!({
-                "totals": FusedTotals::default(),
-                "provisioning": [],
-                "live": [],
-                "stale": []
-            })
-        })
+        json!(snapshot)
+    }
+
+    fn overview_at(&self, now: Instant) -> Value {
+        // Ingest enforces the pressure budget. The overview only reads its
+        // coverage flag (expiry frees chunks but does not clear incomplete).
+        let snapshot = self.state.read().snapshot(now, |node, live| {
+            let mut pressure = node.pressure.overview(now);
+            pressure["incomplete"] = json!(node.pressure_assembly.incomplete());
+            NodeOverview {
+                status: node_status(node, live, now),
+                hardware: node.hardware.overview(),
+                runtime_pressure: pressure,
+                phase: node.output.phase.clone(),
+            }
+        });
+        json!(snapshot)
     }
 
     pub(crate) fn detail_at(&self, query: &str, now: Instant) -> Option<Value> {
         let stream = query_param(query, "stream")?;
         let task_kind = query_param(query, "task");
+        let actor_key = query_param(query, "actor");
+        if task_kind.is_none() && actor_key.is_none() {
+            let state = self.state.read();
+            let pending = state.provisioning.get(&stream);
+            let node = pending.or_else(|| state.streams.get(&stream))?;
+            let mirror = (query_param(query, "hardware").as_deref() == Some("orchestrator")
+                && !node.is_orchestrator())
+                .then(|| state.streams.values().find(|n| n.is_orchestrator()))
+                .flatten();
+            let card = node_card(
+                node,
+                pending.is_some() || node.is_live(now),
+                now,
+                &mirror.unwrap_or(node).hardware,
+            );
+            let mirrored = mirror.is_some();
+            drop(state);
+            let mut detail = json!(card);
+            if mirrored {
+                detail["hardware_mirrored"] = json!(true);
+            }
+            return Some(detail);
+        }
         let mut state = self.state.write();
         prune_pressure(&mut state.streams, now);
         let node = state.streams.get(&stream)?;
@@ -378,8 +362,7 @@ impl ControlPlaneView {
             detail["incomplete"] = json!(node.pressure_assembly.incomplete());
             return Some(detail);
         }
-        let actor_key = query_param(query, "actor")?;
-        let actor = node.actors.actors.get(&actor_key)?;
+        let actor = node.actors.actors.get(&actor_key?)?;
         Some(actor_detail(
             actor,
             &node.stream,
@@ -388,6 +371,29 @@ impl ControlPlaneView {
             node.origin.clone(),
             node.label.clone(),
         ))
+    }
+}
+
+impl FusedState {
+    /// Classify, order and cap the pools before materializing any cards.
+    /// Both projections use the same generation, lifecycle and ordering rules.
+    fn snapshot<T>(&self, now: Instant, card: impl Fn(&FusedNode, bool) -> T) -> FusedSnapshot<T> {
+        let mut provisioning: Vec<_> = self.provisioning.values().collect();
+        let (mut live, mut stale): (Vec<_>, Vec<_>) =
+            self.streams.values().partition(|node| node.is_live(now));
+        provisioning.sort_by(|a, b| (&a.stream.node, a.stream.life).cmp(&(&b.stream.node, b.stream.life)));
+        live.sort_by(|a, b| {
+            (!a.is_orchestrator(), &a.stream.node, a.stream.life)
+                .cmp(&(!b.is_orchestrator(), &b.stream.node, b.stream.life))
+        });
+        stale.sort_by_key(|node| std::cmp::Reverse(duration_ms(now.duration_since(node.last_seen))));
+        stale.truncate(STALE_POOL_CAP);
+        FusedSnapshot {
+            totals: fused_totals(provisioning.len(), live.len(), stale.len()),
+            provisioning: provisioning.into_iter().map(|n| card(n, true)).collect(),
+            live: live.into_iter().map(|n| card(n, true)).collect(),
+            stale: stale.into_iter().map(|n| card(n, false)).collect(),
+        }
     }
 }
 
@@ -631,11 +637,11 @@ fn prune_pressure(streams: &mut BTreeMap<String, FusedNode>, now: Instant) {
 }
 
 #[derive(Serialize)]
-struct FusedSnapshot {
+struct FusedSnapshot<T> {
     totals: FusedTotals,
-    provisioning: Vec<NodeCard>,
-    live: Vec<NodeCard>,
-    stale: Vec<NodeCard>,
+    provisioning: Vec<T>,
+    live: Vec<T>,
+    stale: Vec<T>,
 }
 
 #[derive(Default, Serialize)]
@@ -646,10 +652,27 @@ struct FusedTotals {
 }
 
 #[derive(Serialize)]
-struct NodeCard {
+struct NodeStatus {
     stream: StreamKeySnapshot,
     live: bool,
     last_seen_ms_ago: u64,
+    actor_summary: ActorSummarySnapshot,
+    process: Option<crate::hardware_view::ProcessSnapshot>,
+}
+
+#[derive(Serialize)]
+struct NodeOverview {
+    #[serde(flatten)]
+    status: NodeStatus,
+    hardware: Value,
+    phase: Option<String>,
+    runtime_pressure: Value,
+}
+
+#[derive(Serialize)]
+struct NodeCard {
+    #[serde(flatten)]
+    status: NodeStatus,
     last_sample_unix_ms: Option<u64>,
     errors: Vec<String>,
     cpu: Option<CpuSnapshot>,
@@ -657,10 +680,8 @@ struct NodeCard {
     memory: Option<telemetry::hardware::memory::HostMemorySample>,
     net: Option<crate::hardware_view::NetSnapshot>,
     storage: Option<telemetry::hardware::storage::HostStorageSample>,
-    process: Option<crate::hardware_view::ProcessSnapshot>,
     history: Vec<HardwareHistorySnapshot>,
     output: NodeOutputSnapshot,
-    actor_summary: ActorSummarySnapshot,
     runtime_pressure: Value,
     /// Aggregate-only roster rows; heavy per-actor detail lives behind the
     /// detail endpoint so snapshot payload stays independent of ring sizes.
@@ -757,9 +778,31 @@ fn stream_key(stream: &StreamEvent) -> String {
     format!("{}#{}", stream.node, stream.life)
 }
 
-fn node_card(node: &FusedNode, now: Instant) -> NodeCard {
-    let summary = node.hardware.summary();
+fn node_status(node: &FusedNode, live: bool, now: Instant) -> NodeStatus {
     let totals = node.actors.totals_at(now);
+    NodeStatus {
+        stream: StreamKeySnapshot {
+            key: stream_key(&node.stream),
+            node: node.stream.node.clone(),
+            life: node.stream.life,
+            origin: node.origin.clone(),
+            label: node.label.clone(),
+        },
+        live,
+        last_seen_ms_ago: duration_ms(now.duration_since(node.last_seen)),
+        process: node.hardware.process.clone(),
+        actor_summary: ActorSummarySnapshot {
+            actors: totals.actors,
+            msg_per_sec: totals.msg_per_sec,
+            mailbox_depth: totals.mailbox_depth,
+            poisoned: totals.poisoned,
+            uptime_ms: node.actors.uptime_ms,
+            num_workers: node.actors.num_workers,
+        },
+    }
+}
+
+fn node_card(node: &FusedNode, live: bool, now: Instant, hardware: &NodeHardwareState) -> NodeCard {
     // Address-keyed map order is the stable default. Volatile telemetry must
     // not move a row out from under the pointer; the page offers explicit sorts.
     let roster: Vec<RosterRow> = node
@@ -769,25 +812,15 @@ fn node_card(node: &FusedNode, now: Instant) -> NodeCard {
         .map(|actor| roster_row(actor, now))
         .collect();
     NodeCard {
-        stream: StreamKeySnapshot {
-            key: stream_key(&node.stream),
-            node: node.stream.node.clone(),
-            life: node.stream.life,
-            origin: node.origin.clone(),
-            label: node.label.clone(),
-        },
-        live: node.is_live(now),
-        last_seen_ms_ago: duration_ms(now.duration_since(node.last_seen)),
-        last_sample_unix_ms: summary.sample_unix_ms,
-        errors: node.hardware.errors(),
-        cpu: node.hardware.cpu.as_ref().map(CpuSnapshot::from),
-        gpu: node.hardware.gpu.as_ref().map(GpuSnapshot::from),
-        memory: node.hardware.memory.clone(),
-        net: node.hardware.net.clone(),
-        storage: node.hardware.storage.clone(),
-        process: node.hardware.process.clone(),
-        history: node
-            .hardware
+        status: node_status(node, live, now),
+        last_sample_unix_ms: hardware.last_sample_unix_ms(),
+        errors: hardware.errors(),
+        cpu: hardware.cpu.as_ref().map(CpuSnapshot::from),
+        gpu: hardware.gpu.as_ref().map(GpuSnapshot::from),
+        memory: hardware.memory.clone(),
+        net: hardware.net.clone(),
+        storage: hardware.storage.clone(),
+        history: hardware
             .history
             .iter()
             .map(|sample| HardwareHistorySnapshot {
@@ -813,14 +846,6 @@ fn node_card(node: &FusedNode, now: Instant) -> NodeCard {
                 .last_output
                 .map(|last| duration_ms(now.duration_since(last))),
             lines: node.output.snapshot_lines(),
-        },
-        actor_summary: ActorSummarySnapshot {
-            actors: totals.actors,
-            msg_per_sec: totals.msg_per_sec,
-            mailbox_depth: totals.mailbox_depth,
-            poisoned: totals.poisoned,
-            uptime_ms: node.actors.uptime_ms,
-            num_workers: node.actors.num_workers,
         },
         runtime_pressure: {
             let mut pressure = node.pressure.snapshot(now);
@@ -1067,6 +1092,10 @@ mod tests {
             .expect("pending card");
         assert_eq!(pending_card["stream"]["origin"], "bootstrap");
         assert_eq!(pending_card["output"]["phase"], "requested");
+        let detail = view.detail_json("stream=7%2342").expect("pending detail");
+        assert_eq!(detail["output"]["lines"], pending_card["output"]["lines"]);
+        assert_eq!(detail["live"], true);
+        assert_eq!(view.overview_at(Instant::now())["provisioning"][0]["phase"], "requested");
         {
             let mut state = view.state.write();
             state
@@ -1502,6 +1531,14 @@ mod tests {
             json!(1.25)
         );
         assert_eq!(node["history"][0]["io_pressure_some_avg10"], json!(2.5));
+        let overview = view.snapshot_json_with_query("projection=overview");
+        let hardware = &overview["live"][0]["hardware"];
+        assert_eq!(hardware["cpu_percent"], 42.5);
+        assert_eq!(hardware["gpu_percent"], 71);
+        assert_eq!(hardware["storage_percent"], 80.0);
+        assert_eq!(hardware["used_bytes"], 12_000);
+        assert_eq!(hardware["rx_bps"], 1_000.0);
+        assert_eq!(hardware["tx_bps"], 1_500.0);
         assert_eq!(node["last_sample_unix_ms"], json!(2_000));
         assert!(node["errors"].as_array().expect("errors").is_empty());
     }
@@ -1685,7 +1722,74 @@ mod tests {
     }
 
     #[test]
-    fn detail_requires_stream_and_actor_params() {
+    fn overview_keeps_pool_identity_but_only_the_selected_node_materializes_detail() {
+        let view = ControlPlaneView::default();
+        let start = Instant::now();
+        let actors: Vec<_> = (0..32).map(|i| json!({"address":format!("actor-{i}"),"actor_type":"Fixture","messages_processed":i})).collect();
+        for i in 0..3 {
+            let stream = StreamEvent {
+                node: format!("node-{i}"),
+                life: 7,
+                origin: (i == 2).then(|| "orchestrator".to_owned()),
+                label: Some(format!("fixture {i}")),
+            };
+            let mut event = FrameEvent {
+                stream,
+                channel: "runtime.actors".into(),
+                position: 0,
+                payload: actors_payload(0, json!(actors)),
+                content: ChannelContent::JsonRecord { schema: None },
+            };
+            view.ingest_at(&event, start);
+            event.channel = "host.memory".into();
+            for tick in 0..30 {
+                event.position = tick;
+                event.payload = serde_json::to_vec(&json!({
+                    "schema":"host.memory.v1","seq":tick,"sample_unix_ms":tick*1000,
+                    "query_elapsed_ms":1,"total_bytes":8000,"used_bytes":1000+i,
+                })).unwrap();
+                view.ingest_at(&event, start + Duration::from_secs(tick));
+            }
+            event.channel = "proc.example.stdout".into();
+            event.content = ChannelContent::TextStream;
+            event.payload = format!("selected output {i}\n").into_bytes();
+            view.ingest_at(&event, start + Duration::from_secs(29));
+        }
+        let now = start + Duration::from_secs(40);
+        let full = view.snapshot_at(now);
+        let overview = view.overview_at(now);
+        assert_eq!(overview["totals"], full["totals"]);
+        assert_eq!(overview["live"][0]["stream"]["node"], "node-2");
+        assert_eq!(overview["stale"].as_array().unwrap().len(), 2);
+        for pool in ["live", "stale"] {
+            for (card, summary) in full[pool].as_array().unwrap().iter().zip(overview[pool].as_array().unwrap()) {
+                for field in ["stream", "actor_summary", "live", "last_seen_ms_ago", "process"] {
+                    assert_eq!(summary[field], card[field]);
+                }
+                assert_eq!(card["history"].as_array().unwrap().len(), 30);
+                assert_eq!(card["roster"].as_array().unwrap().len(), 32);
+                assert_eq!(card["output"]["lines"].as_array().unwrap().len(), 1);
+                assert_eq!(summary["phase"], card["output"]["phase"]);
+                for field in ["history", "roster", "output", "cpu", "net"] {
+                    assert!(summary.get(field).is_none());
+                }
+                assert!(summary["runtime_pressure"].get("groups").is_none());
+            }
+        }
+        let focused = view.detail_at("stream=node-0%237", now).unwrap();
+        assert_eq!(focused, full["stale"][0]);
+        let mirrored = view.detail_at("stream=node-0%237&hardware=orchestrator", now).unwrap();
+        assert_eq!(mirrored["memory"], full["live"][0]["memory"]);
+        assert_eq!(mirrored["output"], focused["output"]);
+        assert_eq!(mirrored["hardware_mirrored"], true);
+        assert!(view.detail_at("stream=node-0%236", now).is_none());
+        let size = |value: &Value| serde_json::to_vec(value).unwrap().len();
+        eprintln!("fleet JSON bytes: full={} overview={} selected={}", size(&full), size(&overview), size(&focused));
+        assert!(size(&overview) < size(&full) / 10);
+    }
+
+    #[test]
+    fn detail_requires_known_stream() {
         let view = ControlPlaneView::default();
         assert!(view.detail_json("").is_none());
         assert!(view.detail_json("stream=node%231").is_none());

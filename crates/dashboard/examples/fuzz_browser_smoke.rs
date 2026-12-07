@@ -43,6 +43,20 @@ async fn main() {
             payload: b"hello from the browser smoke\n".to_vec(),
             content: ChannelContent::TextStream,
         });
+        // A second life makes eager, unselected-node requests observable in
+        // the browser's network trace. It ages into the stale pool naturally.
+        handle.publish(FrameEvent {
+            stream: StreamEvent {
+                node: "other-node".into(),
+                life: 8,
+                origin: None,
+                label: Some("unselected fixture".into()),
+            },
+            channel: "proc.running.stdout".into(),
+            position: 1,
+            payload: b"this output belongs to the other node\n".to_vec(),
+            content: ChannelContent::TextStream,
+        });
         // Keep the catalog identity types exercised even though published events
         // carry the dashboard's already-decoded stream view.
         let _ = (

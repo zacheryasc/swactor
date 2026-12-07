@@ -62,6 +62,7 @@
     .node-card.orchestrator .role { margin-bottom: 6px; color: var(--muted); font: 600 9px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .12em; }
     :is(a, button, input, summary):focus-visible, tr[data-addr]:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+    .grid[hidden] { display: none; }
     .node-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--r); padding: 14px; cursor: pointer; transition: border-color var(--t), background var(--t); }
     .node-card:hover { border-color: var(--amber); background: var(--card-hover); }
     .node-card[data-live="false"] { opacity: .55; }
@@ -188,11 +189,13 @@ let rosterFilter = '';
 let rosterSort = { key: 'address', direction: 'asc' };
 let hardwareSource = 'node';
 let lastSnapshot = null;
+let selectedNode = null;
+let nodeRequest = null;
+let detailRequest = null;
 let detailTimer = null;
 let refreshInFlight = false;
 // Cache markup to avoid unnecessary work; changed samples patch owned regions
 // in place rather than replacing the reader's panel or its ancestors.
-let lastPageHtml = null;
 let lastRosterHtml = null;
 let lastMachineHtml = null;
 let lastDossierHtml = null;
@@ -203,12 +206,15 @@ window.addEventListener('dashboard-hardware-source', event => {
   if (next === hardwareSource) return;
   hardwareSource = next;
   lastMachineHtml = null;
-  if (lastSnapshot) render();
+  nodeRequest?.abort();
+  nodeRequest = null;
+  if (currentCard()) refreshNode();
+  else if (lastSnapshot) render();
 });
 
 // Receipt ages (dossier) render as empty spans carrying an absolute epoch —
 // stable across polls — and a 1 Hz pass rewrites their textContent. All other
-// ticking text (card seen/stats) is written per-poll by updateCardTexts.
+// ticking text (card seen/stats) is written per poll by updateCard.
 function agoSpan(epochMs) {
   return `<span data-ago-at="${Math.round(epochMs)}"></span>`;
 }
@@ -342,17 +348,64 @@ function pushUrl() {
   if (selectedStream) next.searchParams.set('stream', selectedStream); else next.searchParams.delete('stream');
   if (selectedActor) next.searchParams.set('actor', selectedActor); else next.searchParams.delete('actor');
   if (selectedTask) next.searchParams.set('task', selectedTask); else next.searchParams.delete('task');
-  window.history.replaceState(null, '', next);
+  if (next.href !== window.location.href) window.history.pushState(null, '', next);
+}
+
+function currentCard() {
+  if (!selectedStream || !lastSnapshot) return null;
+  for (const pool of ['provisioning', 'live', 'stale']) {
+    const card = lastSnapshot[pool].find(node => node.stream.key === selectedStream);
+    if (card) return card;
+  }
+  return null;
+}
+
+function forgetNode() {
+  nodeRequest?.abort();
+  nodeRequest = null;
+  selectedNode = null;
+  stopDetailPolling();
+}
+
+async function refreshNode() {
+  if (nodeRequest) return;
+  const request = nodeRequest = new AbortController();
+  const query = new URLSearchParams({stream:selectedStream});
+  if (hardwareSource === 'orchestrator') query.set('hardware', 'orchestrator');
+  try {
+    const response = await fetch('/api/view/fleet/detail?' + query, {signal:request.signal});
+    if (response.ok) {
+      const node = await response.json();
+      if (!request.signal.aborted) selectedNode = node;
+    } else if (response.status === 404 && !request.signal.aborted) {
+      selectedNode = null;
+      stopDetailPolling();
+    }
+  } catch {
+    // Navigation cancels the old request; transient errors retain the reader's panel.
+  } finally {
+    if (nodeRequest === request) {
+      nodeRequest = null;
+      render();
+    }
+  }
 }
 
 async function refresh() {
   if (refreshInFlight) return;
   refreshInFlight = true;
   try {
-    const response = await fetch('/api/view/fleet');
+    const response = await fetch('/api/view/fleet?projection=overview');
+    if (!response.ok) return;
     const data = await response.json();
     lastSnapshot = data;
-    render();
+    if (currentCard()) {
+      if (!selectedNode) render();
+      refreshNode();
+    } else {
+      forgetNode();
+      render();
+    }
   } catch {
     // Keep the last good snapshot while the next scheduled refresh retries.
   } finally {
@@ -370,52 +423,77 @@ function render() {
   const totals = data.totals || {};
   status.textContent = `${fmt(totals.provisioning_nodes)} provisioning · ${fmt(totals.live_nodes)} live · ${fmt(totals.stale_nodes)} stale`;
 
-  const node = provisioning.concat(live, stale).find(n => n.stream.key === selectedStream);
-  if (node) {
-    renderNode(page, node, live, stale);
+  const card = currentCard();
+  if (card && selectedNode) {
+    renderNode(page, selectedNode, live, stale);
+  } else if (card) {
+    if (page.dataset.view !== 'loading') {
+      page.dataset.view = 'loading';
+      page.innerHTML = '<a class="focus-back" href="/">← Fleet</a><div class="empty">Waiting for node detail…</div>';
+    }
   } else {
-    renderFleet(page, provisioning, live, stale, totals);
+    renderFleet(page, provisioning, live, stale);
   }
   updateAgo();
-  window.dispatchEvent(new CustomEvent('dashboard-fleet-render', {detail: {snapshot:data, stream:selectedStream}}));
+  window.dispatchEvent(new CustomEvent('dashboard-fleet-render', {
+    detail: {snapshot:data, stream:selectedStream, node:selectedNode}
+  }));
 }
 
-function renderFleet(page, provisioning, live, stale, totals) {
-  stopDetailPolling();
-  page.dataset.view = 'fleet';
-  dossierIdentity = null;
-  const orchestrators = live.filter(n => (n.stream.origin || '') === 'orchestrator');
-  const workers = live.filter(n => (n.stream.origin || '') !== 'orchestrator');
-  const parts = [];
-  if (!provisioning.length && !live.length && !stale.length) {
-    parts.push('<div class="empty">No telemetry streams yet. A live swactor runtime or host publisher will populate this page.</div>');
-  } else {
-    if (provisioning.length) {
-      parts.push(`<h2>Provisioning (${provisioning.length})</h2><div class="grid">${provisioning.map(nodeCard).join('')}</div>`);
+function renderFleet(page, provisioning, live, stale) {
+  if (page.dataset.view !== 'fleet') {
+    stopDetailPolling();
+    dossierIdentity = null;
+    page.dataset.view = 'fleet';
+    page.innerHTML = `<div class="empty" data-no-streams>No telemetry streams yet. A live swactor runtime or host publisher will populate this page.</div>
+      <h2 data-heading="provisioning"></h2><div class="grid" data-pool="provisioning"></div>
+      <h2 data-heading="live"></h2><div class="grid" data-pool="live"></div>
+      <details class="stale"><summary data-heading="stale"></summary><div class="grid" data-pool="stale"></div></details>`;
+  }
+  page.querySelector('[data-no-streams]').hidden = provisioning.length + live.length + stale.length !== 0;
+  const mirror = hardwareSource === 'orchestrator' && live.find(n => n.stream.origin === 'orchestrator');
+  // Keep plugin-decorated links and open disclosures, even when other nodes
+  // join or leave. A pending run and runtime life can share a numeric key.
+  const remaining = new Map(Array.from(page.querySelectorAll('a.node-card'), card => [card.dataset.cardKey, card]));
+  for (const [pool, nodes] of [['provisioning', provisioning], ['live', live], ['stale', stale]]) {
+    const grid = page.querySelector(`[data-pool="${pool}"]`);
+    const heading = page.querySelector(`[data-heading="${pool}"]`);
+    if (pool === 'stale') {
+      grid.parentElement.hidden = !nodes.length;
+      setText(heading, `Stale nodes (${nodes.length}) — stopped or no recent telemetry`);
+    } else {
+      grid.hidden = heading.hidden = !nodes.length;
+      setText(heading, `${pool === 'live' ? 'Live' : 'Provisioning'} (${nodes.length})`);
     }
-    if (live.length) {
-      parts.push(`<h2>Live (${live.length})</h2><div class="grid">${orchestrators.concat(workers).map(nodeCard).join('')}</div>`);
-    }
-    if (stale.length) {
-      parts.push(`<details class="stale">
-        <summary>Stale nodes (${stale.length}) — stopped or no recent telemetry</summary>
-        <div class="grid">${stale.map(nodeCard).join('')}</div>
-      </details>`);
+    let cursor = grid.firstElementChild;
+    for (const node of nodes) {
+      const id = (pool === 'provisioning' ? 'pending:' : 'stream:') + node.stream.key;
+      let card = remaining.get(id);
+      if (card) remaining.delete(id);
+      else {
+        card = document.createElement('a');
+        card.className = 'node-card';
+        card.dataset.cardKey = id;
+        card.dataset.stream = node.stream.key;
+        card.dataset.node = node.stream.node;
+        card.href = '?stream=' + encodeURIComponent(node.stream.key);
+        const body = document.createElement('div');
+        body.dataset.cardBody = '';
+        card.append(body);
+      }
+      if (cursor !== card) grid.insertBefore(card, cursor);
+      cursor = card.nextElementSibling;
+      updateCard(card, node, mirror);
     }
   }
-  const html = parts.join('');
-  if (html !== lastPageHtml) {
-    page.innerHTML = html;
-    lastPageHtml = html;
-  }
-  updateCardTexts(provisioning.concat(orchestrators, workers, stale));
+  for (const card of remaining.values()) card.remove();
 }
 
-function nodeCard(node) {
+function updateCard(card, node, mirror) {
   const summary = node.actor_summary || {};
   const origin = node.stream.origin || '';
   const isProvisioning = origin === 'bootstrap';
-  const phase = node.output?.phase || 'requested';
+  const phase = node.phase || 'requested';
   const proc = isProvisioning
     ? `<span class="pill provisioning">${esc(phase)}</span> `
     : node.process ? `<span class="pill">${esc(node.process.state)}</span> ` : '';
@@ -425,14 +503,30 @@ function nodeCard(node) {
   // The stats line (actors · msg/s · uptime) jitters every frame on busy
   // supervisors; it renders as a pass-filled span so the card markup — and
   // with it the whole grid — stays byte-identical between polls.
-  return `<a class="node-card${isOrchestrator ? ' orchestrator' : ''}" data-stream="${esc(node.stream.key)}" data-node="${esc(node.stream.node)}" data-origin="${esc(origin)}" data-live="${node.live ? 'true' : 'false'}" href="?stream=${encodeURIComponent(node.stream.key)}">
-    ${role}
+  card.classList.toggle('orchestrator', isOrchestrator);
+  card.dataset.origin = origin;
+  card.dataset.live = node.live;
+  const body = card.querySelector(':scope > [data-card-body]');
+  const html = `${role}
     <h3 data-node-title title="${esc(node.stream.node)}">${esc(label)} <span class="muted" style="font-size:12px">life ${fmt(node.stream.life)}</span></h3>
     <div class="meta">${proc}updated <span data-seen></span> ago · <span data-stats></span></div>
     <div data-hardware></div>
     <div data-pressure class="meta"></div>
-    ${summary.poisoned ? `<div class="notice err">${fmt(summary.poisoned)} poisoned actor(s)</div>` : ''}
-  </a>`;
+    ${summary.poisoned ? `<div class="notice err">${fmt(summary.poisoned)} poisoned actor(s)</div>` : ''}`;
+  if (body.rendered !== html) {
+    patchRegion(body, html);
+    body.rendered = html;
+  }
+  setText(body.querySelector('[data-seen]'), ago(node.last_seen_ms_ago));
+  setText(body.querySelector('[data-stats]'), cardStats(node));
+  setText(body.querySelector('[data-pressure]'), pressureSummary(node.runtime_pressure));
+  const hardware = body.querySelector('[data-hardware]');
+  const source = mirror && !isOrchestrator ? mirror : node;
+  const gauges = cardHardware(source, source !== node);
+  if (hardware.rendered !== gauges || !hardware.firstChild) {
+    patchRegion(hardware, gauges);
+    hardware.rendered = gauges;
+  }
 }
 
 function cardStats(node) {
@@ -446,52 +540,18 @@ function cardStats(node) {
 }
 
 function cardHardware(node, mirrored) {
-  const cpu = node.cpu?.host?.total_percent;
-  const memory = percentOf(node.memory?.used_bytes, node.memory?.total_bytes);
-  const filesystem = node.storage?.filesystems?.[0];
-  const gpuLoads = (node.gpu?.gpus || []).map(device => device.utilization_gpu_percent).filter(value => value != null);
-  const gpu = gpuLoads.length ? Math.max(...gpuLoads) : null;
-  const rows = [['CPU', cpu], ['Memory', memory], ['Storage', filesystem?.used_percent], ['GPU', gpu]];
-  const interfaces = node.net?.interfaces || [];
-  const rate = key => {
-    const values = interfaces.map(nic => nic[key]).filter(value => value != null);
-    return values.length ? values.reduce((sum, value) => sum + value, 0) : null;
-  };
+  const h = node.hardware;
+  const rows = [['CPU', h.cpu_percent], ['Memory', percentOf(h.used_bytes, h.total_bytes)],
+    ['Storage', h.storage_percent], ['GPU', h.gpu_percent]];
   return `${mirrored ? '<div class="muted">Local orchestrator hardware</div>' : ''}
     <div class="bars">${rows.map(([label, value]) => `<div class="bar-row"><span class="name">${label}</span>${bar(value)}<span class="num">${value == null ? '—' : fmt(value, 1) + '%'}</span></div>`).join('')}</div>
-    <div class="notice mono">RAM ${fmtBytes(node.memory?.used_bytes)} / ${fmtBytes(node.memory?.total_bytes)}</div>
-    <div class="notice mono">Network ${fmtRate(rate('rx_bps'))} B/s ↓ · ${fmtRate(rate('tx_bps'))} B/s ↑</div>
-    ${node.errors?.length ? `<div class="notice err">${fmt(node.errors.length)} hardware probe error(s) · open node for details</div>` : ''}`;
+    <div class="notice mono">RAM ${fmtBytes(h.used_bytes)} / ${fmtBytes(h.total_bytes)}</div>
+    <div class="notice mono">Network ${fmtRate(h.rx_bps)} B/s ↓ · ${fmtRate(h.tx_bps)} B/s ↑</div>
+    ${h.error_count ? `<div class="notice err">${fmt(h.error_count)} hardware probe error(s) · open node for details</div>` : ''}`;
 }
 
-function updateCardTexts(nodes) {
-  const byStream = new Map(nodes.map(node => [node.stream.key, node]));
-  for (const card of document.querySelectorAll('a.node-card')) {
-    const node = byStream.get(card.getAttribute('data-stream'));
-    const seen = card.querySelector('[data-seen]');
-    if (seen) seen.textContent = node ? ago(node.last_seen_ms_ago) : '—';
-    const stats = card.querySelector('[data-stats]');
-    if (stats) stats.textContent = node ? cardStats(node) : 'no runtime stats';
-    const pressure = card.querySelector('[data-pressure]');
-    if (pressure && node) pressure.textContent = pressureSummary(node.runtime_pressure);
-    const hardware = card.querySelector('[data-hardware]');
-    if (hardware && node) {
-      const source = hardwareNodeFor(node, nodes, []);
-      const html = cardHardware(source.node, source.mirrored);
-      if (hardware.dataset.rendered !== html) {
-        hardware.innerHTML = html;
-        hardware.dataset.rendered = html;
-      }
-    }
-  }
-}
-
-function hardwareNodeFor(node, live, stale) {
-  if (hardwareSource !== 'orchestrator' || node.stream.origin === 'orchestrator') {
-    return { node, mirrored: false };
-  }
-  const orchestrator = live.concat(stale).find(candidate => candidate.stream.origin === 'orchestrator');
-  return orchestrator ? { node: orchestrator, mirrored: true } : { node, mirrored: false };
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
 }
 
 function renderNode(page, node, live, stale) {
@@ -520,7 +580,6 @@ function renderNode(page, node, live, stale) {
   if (page.dataset.view !== node.stream.key) {
     page.innerHTML = html;
     page.dataset.view = node.stream.key;
-    lastPageHtml = null;
     lastMachineHtml = null;
     lastRosterHtml = null;
     lastDossierHtml = null;
@@ -549,8 +608,7 @@ function renderNode(page, node, live, stale) {
   if (actorCount) actorCount.textContent = fmt(summary.actors);
   const seen = page.querySelector('h2 [data-seen]');
   if (seen) seen.textContent = node.live ? 'live' : 'stale ' + ago(node.last_seen_ms_ago) + ' ago';
-  const machineSource = hardwareNodeFor(node, live, stale);
-  const machine = machineDetail(machineSource.node, machineSource.mirrored);
+  const machine = machineDetail(node, Boolean(node.hardware_mirrored));
   const machineSlot = document.getElementById('machine-detail');
   if (machineSlot && machine !== lastMachineHtml) {
     patchRegion(machineSlot, machine);
@@ -568,7 +626,7 @@ function renderNode(page, node, live, stale) {
 
 function pressureSummary(p) {
   if (!p || p.sample_seq == null) return 'Runtime pressure unavailable';
-  const active = p.groups.reduce((sum, g) => sum + (g.counts.active || 0), 0);
+  const active = p.active_tasks ?? p.groups.reduce((sum, g) => sum + (g.counts.active || 0), 0);
   return `${p.available ? active + ' active tasks' : 'Runtime unavailable'} · blocking ${p.blocking_active == null ? 'unavailable' : fmt(p.blocking_active)} · ${p.metrics_level} · ${p.stale ? 'STALE' : 'sample ' + ago(p.sample_age_ms) + ' ago'}${p.incomplete ? ' · incomplete publication' : ''}${p.error ? ' · ' + p.error : ''}`;
 }
 function renderPressure(node) {
@@ -671,9 +729,10 @@ function renderNodeOutput(node) {
   const lines = output.lines || [];
   const wasAtBottom = tail.dataset.initialized !== 'true'
     || tail.scrollHeight - tail.clientHeight - tail.scrollTop < 8;
-  tail.textContent = lines.length
+  const text = lines.length
     ? lines.map(line => `[${line.source || '?'} · ${line.phase || '?'}] ${line.text || ''}`).join('\n')
     : 'No output observed yet.';
+  if (tail.textContent !== text) tail.textContent = text;
   tail.dataset.initialized = 'true';
   if (wasAtBottom) tail.scrollTop = tail.scrollHeight;
   const phase = output.phase || 'waiting';
@@ -926,21 +985,33 @@ function shortAddr(address) {
 
 function stopDetailPolling() {
   if (detailTimer) { clearInterval(detailTimer); detailTimer = null; }
+  detailRequest?.abort();
+  detailRequest = null;
 }
 
 function startDetailPolling() {
   stopDetailPolling();
+  const request = detailRequest = new AbortController();
+  const query = new URLSearchParams({stream:selectedStream});
+  if (selectedTask) query.set('task', selectedTask); else query.set('actor', selectedActor);
   let pollInFlight = false;
   const poll = async () => {
-    if (!selectedStream || (!selectedActor && !selectedTask) || pollInFlight) return;
+    if (pollInFlight || request.signal.aborted) return;
     pollInFlight = true;
     try {
-      const streamAtRequest = selectedStream, taskAtRequest = selectedTask, actorAtRequest = selectedActor;
-      const selector = selectedTask ? `task=${encodeURIComponent(selectedTask)}` : `actor=${encodeURIComponent(selectedActor)}`;
-      const response = await fetch(`/api/view/fleet/detail?stream=${encodeURIComponent(selectedStream)}&${selector}`);
-      if (!response.ok) { stopDetailPolling(); return; }
+      const response = await fetch('/api/view/fleet/detail?' + query, {signal:request.signal});
+      if (request.signal.aborted) return;
+      if (response.status === 404) {
+        const slot = document.getElementById('dossier-slot');
+        if (slot && lastDossierHtml !== 'missing') {
+          slot.innerHTML = '<section class="panel dossier"><button id="dossier-close">Close</button><p>No detail for this selection.</p></section>';
+          lastDossierHtml = 'missing';
+        }
+        return;
+      }
+      if (!response.ok) return;
       const detail = await response.json();
-      if (streamAtRequest !== selectedStream || taskAtRequest !== selectedTask || actorAtRequest !== selectedActor) return;
+      if (request.signal.aborted) return;
       if (selectedTask) renderTaskDetail(detail); else renderDossier(detail);
     } catch {
       // Keep the current dossier while the next scheduled refresh retries.
@@ -1009,7 +1080,17 @@ function renderDossier(d) {
   const canvas = document.getElementById('dossier-spark');
   if (canvas && history.length > 1) {
     const ctx = canvas.getContext('2d');
-    drawLine(ctx, history.map(h => h.msg_per_sec), '#60a5fa');
+    const values = history.map(point => point.msg_per_sec);
+    const max = Math.max(1, ...values);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = '#60a5fa';
+    ctx.beginPath();
+    values.forEach((value, i) => {
+      const x = i / (values.length - 1) * canvas.width;
+      const y = (1 - value / max) * (canvas.height - 2) + 1;
+      if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+    });
+    ctx.stroke();
   }
   updateAgo();
 }
@@ -1017,18 +1098,29 @@ function renderDossier(d) {
 
 // Delegate events from the persistent page; live updates retain their targets.
 const pageEl = document.getElementById('page');
+function navigate(stream, actor = null, task = null, push = true) {
+  const changed = stream !== selectedStream;
+  if (changed) forgetNode();
+  selectedStream = stream;
+  selectedActor = actor;
+  selectedTask = task;
+  if (push) pushUrl();
+  if (lastSnapshot) render();
+  if (changed && currentCard()) refreshNode();
+}
+window.addEventListener('popstate', () => {
+  const p = new URLSearchParams(location.search);
+  navigate(p.get('stream'), p.get('actor'), p.get('task'), false);
+});
 pageEl.addEventListener('click', e => {
   if (e.target.closest('#dossier-close')) {
-    selectedActor = null;
-    selectedTask = null;
-    pushUrl();
-    render();
+    navigate(selectedStream);
     return;
   }
   const task = e.target.closest('[data-task]');
   if (task) {
-    selectedTask = task.dataset.task; selectedActor = null;
-    stopDetailPolling(); pushUrl(); render(); return;
+    navigate(selectedStream, null, task.dataset.task);
+    return;
   }
   const sortButton = e.target.closest('.roster-sort-button');
   if (sortButton) {
@@ -1038,30 +1130,20 @@ pageEl.addEventListener('click', e => {
   }
   const rosterRow = e.target.closest('tr[data-addr]');
   if (rosterRow) {
-    selectedActor = rosterRow.getAttribute('data-addr');
-    selectedTask = null;
-    pushUrl();
-    render();
+    navigate(selectedStream, rosterRow.getAttribute('data-addr'));
     return;
   }
-  const card = e.target.closest('a.node-card');
-  if (card && !e.defaultPrevented && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+  const link = e.target.closest('a.node-card, a.focus-back');
+  if (link && !e.defaultPrevented && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault();
-    selectedStream = card.getAttribute('data-stream');
-    selectedActor = null;
-    selectedTask = null;
-    pushUrl();
-    render();
+    navigate(link.dataset.stream || null);
   }
 });
 pageEl.addEventListener('keydown', e => {
   if (e.key !== 'Enter') return;
   const rosterRow = e.target.closest('tr[data-addr]');
   if (rosterRow) {
-    selectedActor = rosterRow.getAttribute('data-addr');
-    selectedTask = null;
-    pushUrl();
-    render();
+    navigate(selectedStream, rosterRow.getAttribute('data-addr'));
   }
 });
 refresh();
