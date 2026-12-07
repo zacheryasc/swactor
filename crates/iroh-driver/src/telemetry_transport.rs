@@ -169,7 +169,9 @@ pub fn spawn_pull_collector(
     config: PullCollectorConfig,
     on_header: std::sync::mpsc::Sender<TelemetryQuicHeader>,
 ) -> PullCollectorHandle {
-    spawn_pull_collector_with_sink(tasks, engine, config, PullHeaderSink::Channel(on_header))
+    spawn_pull_collector_with_sink(tasks, engine, config, move |header| {
+        on_header.send(header).is_ok()
+    })
 }
 
 /// Supervisor side variant that delivers each connection header directly to
@@ -182,36 +184,18 @@ pub fn spawn_pull_collector_to_actor(
     sender: ExternalSender,
     actor: ActorAddress,
 ) -> PullCollectorHandle {
-    spawn_pull_collector_with_sink(
-        tasks,
-        engine,
-        config,
-        PullHeaderSink::Actor { sender, actor },
-    )
+    spawn_pull_collector_with_sink(tasks, engine, config, move |header| {
+        sender.send_to(actor, header).is_ok()
+    })
 }
 
-enum PullHeaderSink {
-    Channel(std::sync::mpsc::Sender<TelemetryQuicHeader>),
-    Actor {
-        sender: ExternalSender,
-        actor: ActorAddress,
-    },
-}
-
-impl PullHeaderSink {
-    fn deliver(&self, header: TelemetryQuicHeader) -> bool {
-        match self {
-            Self::Channel(sender) => sender.send(header).is_ok(),
-            Self::Actor { sender, actor } => sender.send_to(*actor, header).is_ok(),
-        }
-    }
-}
-
-fn spawn_pull_collector_with_sink(
+/// Deliver connection headers to a caller-supplied sink before receiving events.
+/// Returning false stops the collector (the consumer has gone away).
+pub fn spawn_pull_collector_with_sink(
     tasks: &TaskSpawner,
     engine: &EngineHandle,
     config: PullCollectorConfig,
-    on_header: PullHeaderSink,
+    on_header: impl Fn(TelemetryQuicHeader) -> bool + Send + Sync + 'static,
 ) -> PullCollectorHandle {
     let PullCollectorConfig {
         endpoint,
@@ -277,7 +261,7 @@ struct PullSession<'a> {
     token: &'a [u8],
     request: &'a telemetry::SubscriptionRequest,
     fanout: &'a telemetry::DeliveryFanout,
-    on_header: &'a PullHeaderSink,
+    on_header: &'a (dyn Fn(TelemetryQuicHeader) -> bool + Sync),
     cursor: &'a mut Option<(StreamId, Position)>,
 }
 
@@ -312,7 +296,7 @@ async fn collect_pull_once(
     let header = read_header(&mut recv)
         .await
         .map_err(|error| format!("answer header unreadable: {error}"))?;
-    if !on_header.deliver(header.clone()) {
+    if !on_header(header.clone()) {
         return Ok(());
     }
     let stream = header.stream;
