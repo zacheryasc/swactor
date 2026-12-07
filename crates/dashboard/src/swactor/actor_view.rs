@@ -28,7 +28,6 @@ use serde_json::Value;
 
 use crate::swactor::{RUNTIME_ACTORS, RUNTIME_STATS};
 
-const HISTORY_CAP: usize = 512;
 const HISTORY_MIN_INTERVAL: Duration = Duration::from_millis(250);
 const PER_ACTOR_HISTORY_CAP: usize = 120;
 const GROWTH_WINDOW: usize = 12;
@@ -53,7 +52,6 @@ pub(crate) struct RuntimeState {
     pub(crate) num_workers: Option<u32>,
     pub(crate) uptime_ms: Option<u64>,
     pub(crate) actors: BTreeMap<String, ActorState>,
-    pub(crate) history: VecDeque<HistorySample>,
     actor_snapshot_generation: u64,
     telemetry_generation: Option<u64>,
     telemetry_sequence: Option<u64>,
@@ -67,7 +65,6 @@ impl RuntimeState {
             num_workers: None,
             uptime_ms: None,
             actors: BTreeMap::new(),
-            history: VecDeque::with_capacity(HISTORY_CAP),
             actor_snapshot_generation: 0,
             telemetry_generation: None,
             telemetry_sequence: None,
@@ -92,7 +89,6 @@ impl RuntimeState {
             RUNTIME_STATS => self.apply_stats(value, now),
             _ => {}
         }
-        self.push_history(now);
     }
 
     fn accept_protocol_frame(&mut self, value: &Value) -> bool {
@@ -232,43 +228,18 @@ impl RuntimeState {
         }
     }
 
-    fn push_history(&mut self, now: Instant) {
-        let totals = self.totals();
-        if let Some(last) = self.history.back_mut()
-            && now.duration_since(last.at) < HISTORY_MIN_INTERVAL
-        {
-            last.mailbox_depth = totals.mailbox_depth;
-            last.msg_per_sec = totals.msg_per_sec;
-            return;
-        }
-        if self.history.len() == HISTORY_CAP {
-            self.history.pop_front();
-        }
-        self.history.push_back(HistorySample {
-            at: now,
-            mailbox_depth: totals.mailbox_depth,
-            msg_per_sec: totals.msg_per_sec,
-        });
-    }
-
-    pub(crate) fn totals(&self) -> Totals {
+    pub(crate) fn totals_at(&self, now: Instant) -> Totals {
         let mut totals = Totals {
             actors: self.actors.len().min(u32::MAX as usize) as u32,
             ..Totals::default()
         };
         for actor in self.actors.values() {
             totals.mailbox_depth = totals.mailbox_depth.saturating_add(actor.mailbox_depth);
-            totals.msg_per_sec += actor.msg_per_sec;
+            totals.msg_per_sec += actor.rate_at(now);
             if actor.poisoned {
                 totals.poisoned = totals.poisoned.saturating_add(1);
             }
         }
-        totals
-    }
-
-    pub(crate) fn totals_at(&self, now: Instant) -> Totals {
-        let mut totals = self.totals();
-        totals.msg_per_sec = self.actors.values().map(|actor| actor.rate_at(now)).sum();
         totals
     }
 }
@@ -513,13 +484,6 @@ impl ActorState {
             0.0
         };
     }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct HistorySample {
-    pub(crate) at: Instant,
-    pub(crate) mailbox_depth: u32,
-    pub(crate) msg_per_sec: f64,
 }
 
 #[derive(Clone, Copy)]
