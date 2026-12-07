@@ -14,7 +14,10 @@ use crate::case::{
 use crate::evidence::{Evidence, save_plan};
 use crate::fleet::{
     Fleet, REMOTE_ID_COMMAND, Remote, Result, Session, check, fail, io_fail, pid_namespace,
+    wire_frame,
 };
+
+mod copy_quic;
 
 struct PrivateRoot(PathBuf);
 
@@ -75,11 +78,15 @@ fn exercise(binary: &str, root: &Path) -> Result<()> {
         shell: None,
     };
     let mut fleet = Fleet::new(&inputs, &nodes, &plan.limits, &mut evidence, root, 0)?;
-    for node in [1, 0, 2] {
+    fleet.start(1)?;
+    copy_quic::member_ingress(&mut fleet)?;
+    for node in [0, 2] {
         fleet.start(node)?;
     }
     fleet.membership(1, true)?;
     fleet.membership(2, true)?;
+    file_copy(&mut fleet)?;
+    copy_quic::operator_relay(&mut fleet)?;
 
     cancel_under_backpressure(&mut fleet, 1)?;
 
@@ -107,6 +114,56 @@ fn exercise(binary: &str, root: &Path) -> Result<()> {
 
     missing_backend(&mut fleet)?;
     fleet.shutdown()
+}
+
+fn file_copy(fleet: &mut Fleet<'_>) -> Result<()> {
+    const NAME: &str = "copy [literal].bin";
+    let operator = fleet.nodes[&0].home.clone();
+    let member = fleet.nodes[&1].home.clone();
+    let target = fleet.nodes[&1].public.clone();
+    let source = operator.join(NAME);
+    let received = member.join(NAME);
+    let destination = operator.join("download.bin");
+    let bytes: Vec<_> = (0..256 * 1024 + 3).map(|i| (i % 251) as u8).collect();
+    fs::write(&source, &bytes).map_err(|e| io_fail("copy-source", e))?;
+    fs::write(&received, b"old upload").map_err(|e| io_fail("copy-upload-destination", e))?;
+    fs::write(&destination, b"old download")
+        .map_err(|e| io_fail("copy-download-destination", e))?;
+
+    let mut denied = Vec::new();
+    for field in [target.as_str(), NAME, NAME] {
+        denied.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        denied.extend_from_slice(field.as_bytes());
+    }
+    denied.extend_from_slice(&0u64.to_be_bytes());
+    fleet.network_attempt(iroh::SecretKey::generate(), wire_frame(27, &denied), true)?;
+    check(
+        fs::read(&received).map_err(|e| io_fail("copy-denied-destination", e))? == b"old upload",
+        "copy-authority",
+        "file-copy",
+        "an unpinned peer changed the destination",
+    )?;
+
+    let mut upload = fleet.command(0);
+    upload.arg("cp").arg(&source).arg(format!("{target}:./"));
+    let mut download = fleet.command(0);
+    download
+        .arg("cp")
+        .arg(format!("{target}:{NAME}"))
+        .arg(&destination);
+    for (command, file) in [(upload, received), (download, destination)] {
+        let client = fleet.spawn(command, "file-copy")?;
+        fleet.eof(client);
+        fleet.expect(client, 0, &Expected::Empty, &Expected::Empty)?;
+        fleet.discard(client);
+        check(
+            fs::read(file).map_err(|e| io_fail("copy-content", e))? == bytes,
+            "copy-content",
+            "file-copy",
+            "published content differs from the source",
+        )?;
+    }
+    Ok(())
 }
 
 fn cancel_under_backpressure(fleet: &mut Fleet<'_>, node: u32) -> Result<()> {

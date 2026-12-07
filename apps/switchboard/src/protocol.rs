@@ -61,6 +61,21 @@ pub enum Frame {
     MeasureReleased {
         run_id: [u8; 16],
     },
+    CopyPut {
+        target: String,
+        path: String,
+        name: String,
+        bytes: u64,
+    },
+    CopyGet {
+        target: String,
+        path: String,
+    },
+    CopyData {
+        name: String,
+        bytes: u64,
+    },
+    CopyDone,
 }
 
 pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Option<Frame>> {
@@ -249,6 +264,31 @@ pub(crate) async fn read_frame_reusing(
                 Frame::MeasureReleased { run_id }
             }
         }
+        27..=29 => {
+            let mut data = reader.take(len as u64);
+            let frame = match tag {
+                27 => Frame::CopyPut {
+                    target: read_copy_text(&mut data, 256).await?,
+                    path: read_copy_text(&mut data, 4096).await?,
+                    name: read_copy_text(&mut data, 4096).await?,
+                    bytes: data.read_u64().await?,
+                },
+                28 => Frame::CopyGet {
+                    target: read_copy_text(&mut data, 256).await?,
+                    path: read_copy_text(&mut data, 4096).await?,
+                },
+                _ => Frame::CopyData {
+                    name: read_copy_text(&mut data, 4096).await?,
+                    bytes: data.read_u64().await?,
+                },
+            };
+            ensure!(data.limit() == 0, "trailing copy header data");
+            frame
+        }
+        30 => {
+            ensure!(len == 0, "invalid copy completion");
+            Frame::CopyDone
+        }
         other => bail!("unknown shell frame {other}"),
     };
     Ok(Some(frame))
@@ -280,6 +320,28 @@ async fn read_exec_text(reader: &mut tokio::io::Take<impl AsyncRead + Unpin>) ->
     let len = reader.read_u16().await? as usize;
     ensure!(len as u64 <= reader.limit(), "exec field exceeds payload");
     read_text(reader, len).await
+}
+
+fn copy_text_len(text: &str, max: usize) -> Result<usize> {
+    ensure!(
+        !text.is_empty() && text.len() <= max && !text.contains('\0'),
+        "invalid copy header field"
+    );
+    Ok(2 + text.len())
+}
+
+async fn read_copy_text(
+    reader: &mut tokio::io::Take<impl AsyncRead + Unpin>,
+    max: usize,
+) -> Result<String> {
+    let len = reader.read_u16().await? as usize;
+    ensure!(
+        (1..=max).contains(&len) && len as u64 <= reader.limit(),
+        "invalid copy header field length"
+    );
+    let text = read_text(reader, len).await?;
+    ensure!(!text.contains('\0'), "copy header field contains NUL");
+    Ok(text)
 }
 
 fn exec_len(target: &str, program: &str, args: &[String]) -> Result<usize> {
@@ -402,6 +464,20 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) 
         }
         Frame::MeasureEnd { .. } => (25, 16),
         Frame::MeasureReleased { .. } => (26, 16),
+        Frame::CopyPut {
+            target, path, name, ..
+        } => (
+            27,
+            copy_text_len(target, 256)?
+                + copy_text_len(path, 4096)?
+                + copy_text_len(name, 4096)?
+                + 8,
+        ),
+        Frame::CopyGet { target, path } => {
+            (28, copy_text_len(target, 256)? + copy_text_len(path, 4096)?)
+        }
+        Frame::CopyData { name, .. } => (29, copy_text_len(name, 4096)? + 8),
+        Frame::CopyDone => (30, 0),
     };
     ensure!(len <= MAX_DATA, "shell frame exceeds {MAX_DATA} bytes");
     let [a, b, c, d] = (len as u32).to_be_bytes();
@@ -496,7 +572,26 @@ async fn write_body(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) -> Re
         Frame::MeasureEnd { run_id } | Frame::MeasureReleased { run_id } => {
             writer.write_all(run_id).await?;
         }
-        Frame::Describe | Frame::Ready | Frame::StdinClosed | Frame::Ping => {}
+        Frame::CopyPut {
+            target,
+            path,
+            name,
+            bytes,
+        } => {
+            write_exec_text(writer, target).await?;
+            write_exec_text(writer, path).await?;
+            write_exec_text(writer, name).await?;
+            writer.write_u64(*bytes).await?;
+        }
+        Frame::CopyGet { target, path } => {
+            write_exec_text(writer, target).await?;
+            write_exec_text(writer, path).await?;
+        }
+        Frame::CopyData { name, bytes } => {
+            write_exec_text(writer, name).await?;
+            writer.write_u64(*bytes).await?;
+        }
+        Frame::Describe | Frame::Ready | Frame::StdinClosed | Frame::Ping | Frame::CopyDone => {}
     }
     Ok(())
 }
@@ -552,6 +647,21 @@ mod tests {
                 },
                 Frame::MeasureEnd { run_id: [7; 16] },
                 Frame::MeasureReleased { run_id: [7; 16] },
+                Frame::CopyPut {
+                    target: "member".to_owned(),
+                    path: "/tmp/one file".to_owned(),
+                    name: "one:file".to_owned(),
+                    bytes: u64::MAX,
+                },
+                Frame::CopyGet {
+                    target: "member".to_owned(),
+                    path: "literal[*]".to_owned(),
+                },
+                Frame::CopyData {
+                    name: "one:file".to_owned(),
+                    bytes: 0,
+                },
+                Frame::CopyDone,
             ];
             let send = async {
                 for frame in &frames {
@@ -791,7 +901,7 @@ mod fuzz_tests {
 
         #[test]
         fn unknown_frame_tags_are_never_interpreted_as_commands(
-            tag in 16u8..=255,
+            tag in prop_oneof![20u8..=21, 31u8..=255],
             payload in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
             engine_test!({

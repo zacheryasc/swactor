@@ -1,0 +1,15 @@
+# name mode declared_bytes event=accept|reject ... final_phase
+unauthorized quic 0 unauthorized=reject marker=reject fin=reject begin=reject published=reject ack=reject await_admission
+wrong_target ipc 0 wrong_target=reject bytes:0=reject marker=reject begin=reject await_admission
+admission_required ipc 1 bytes:1=reject admit=accept admit=reject marker=reject bytes:1=accept marker=accept ready
+empty_ipc ipc 0 admit=accept fin=reject marker=accept begin=accept ack=reject published=accept ack=accept begin=reject success
+empty_quic quic 0 admit=accept marker=accept marked
+empty_quic_finished quic 0 admit=accept marker=accept fin=accept begin=accept published=accept ack=accept success
+oversized quic 5 admit=accept bytes:3=accept bytes:3=reject marker=reject bytes:2=accept bytes:1=reject marker=accept bytes:0=reject begin=reject fin=accept ready
+max_length quic 18446744073709551615 admit=accept bytes:18446744073709551614=accept bytes:18446744073709551615=reject bytes:1=accept marker=accept fin=accept begin=accept published=accept ack=accept success
+premature_fin quic 1 admit=accept fin=reject bytes:1=accept fin=reject begin=reject marker=accept marker=reject begin=reject marked
+loss_before_begin quic 0 admit=accept marker=accept fin=accept lost=accept begin=reject fail=reject admit=reject failed
+loss_during_publish ipc 0 admit=accept marker=accept begin=accept begin=reject lost=accept published=reject ack=reject unknown
+lost_ack quic 1 admit=accept bytes:1=accept marker=accept fin=accept begin=accept published=accept fail=reject lost=accept ack=reject published=reject begin=reject unknown
+backend_failed ipc 0 admit=accept marker=accept begin=accept fail=accept published=reject ack=reject begin=reject lost=reject failed
+success_terminal ipc 0 admit=accept marker=accept begin=accept published=accept published=reject ack=accept admit=reject bytes:0=reject marker=reject fin=reject begin=reject published=reject ack=reject fail=reject lost=reject success

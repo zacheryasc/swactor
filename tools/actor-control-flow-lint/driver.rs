@@ -41,6 +41,7 @@ const EXECUTION_OWNERS: &[&str] = &[
 const FIXTURE_MINT_ROOTS: &[&str] = &[
     "fleet::Fleet::<'a>::new",
     "fleet::Fleet::<'_>::network_attempt",
+    "fleet::Fleet::<'a>::fixture_task",
     "platform::Relay::start",
     "platform::Relay::unauthorized",
 ];

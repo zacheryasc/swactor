@@ -4441,6 +4441,7 @@ dependencies = [
  "swactor-transport",
  "switchboard-e2e-fuzz",
  "telemetry",
+ "tempfile",
  "tokio",
  "tower",
  "windows-sys 0.61.2",

@@ -35,6 +35,7 @@ mod bootstrap;
 mod cli_terminal;
 #[cfg(not(test))]
 mod cluster;
+mod file_copy;
 mod generation;
 mod lifecycle;
 mod live_publication;
@@ -109,6 +110,7 @@ Usage: switchboard [identity] [OPTIONS]\n\
        switchboard forget-name <computer>\n\
   connect COMPUTER         Open an interactive terminal (redirected I/O uses ordinary pipes)\n\
   exec COMPUTER -- PROGRAM [ARG...]  Execute directly with byte-exact pipes (no shell expansion)\n\
+  cp SOURCE DEST           Copy one file; exactly one operand is COMPUTER:PATH\n\
   trace COMPUTER           Default performance sweep: 16,64,256 MiB, 3 interleaved repeats\n\
   trace connect COMPUTER   Run the real client, keep a trace, and show its report\n\
   trace exec COMPUTER -- PROGRAM [ARG...]  Byte-exact exec with a trace and report\n\
@@ -632,6 +634,18 @@ fn main() -> Result<()> {
         ensure!(args.next().is_none(), "{USAGE}");
         return machine_member::install(std::path::Path::new(&directory));
     }
+    if first.as_deref() == Some("cp") {
+        let copy = file_copy::Command::parse(args)?;
+        let (engine, _) = client_engine()?;
+        let tasks = engine.task_spawner().with_label(TaskKind::Client);
+        let clock = engine.handle();
+        let code = wait_for_client(
+            engine,
+            tasks,
+            async move { copy.run(&clock).await.map(|()| 0) },
+        )?;
+        std::process::exit(code);
+    }
     if first.as_deref() == Some("trace") {
         let code = trace_cli::run(args.collect(), |spec| {
             let (engine, runtime) = client_engine()?;
@@ -942,6 +956,7 @@ fn main() -> Result<()> {
         measurement: measurement::Source::new(runtime.clone(), &engine),
         measurement_lease: measurement::LeaseSlot::default(),
         connections: remote_shell::Connections::default(),
+        copy_slots: tokio::sync::Semaphore::new(file_copy::SLOTS),
     });
     let telemetry_tasks = engine.task_spawner().with_label(TaskKind::Telemetry);
     let telemetry_wake = telemetry.spawn(

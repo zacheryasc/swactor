@@ -584,6 +584,32 @@ impl<'a> Fleet<'a> {
         self.deadline
             .min(Instant::now() + Duration::from_secs(self.limits.operation_seconds))
     }
+    pub fn fixture_task<F>(&self, work: F) -> std::sync::mpsc::Receiver<Result<()>>
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let (done, completion) = std::sync::mpsc::sync_channel(1);
+        self.engine.task_spawner().spawn(async move {
+            let _ = done.send(work.await);
+        });
+        completion
+    }
+    pub fn fixture_join(
+        &mut self,
+        task: std::sync::mpsc::Receiver<Result<()>>,
+        role: &str,
+    ) -> Result<()> {
+        let end = self.limit();
+        loop {
+            match task.try_recv() {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.wait(end, "fixture-task", role)?;
+                }
+                Err(error) => return Err(io_fail(role, error)),
+            }
+        }
+    }
     pub fn pump(&mut self) -> Result<()> {
         for process in self.processes.values_mut() {
             process.poll(self.evidence, self.limits.stream_bytes)?;

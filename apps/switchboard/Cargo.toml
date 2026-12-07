@@ -32,6 +32,7 @@ swactor-engine = { path = "../../crates/engine" }
 swactor-process = { path = "../../crates/process" }
 telemetry = { path = "../../crates/telemetry" }
 swactor-transport = { path = "../../crates/transport" }
+tempfile = "3"
 tokio = { workspace = true, features = ["fs", "io-std"] }
 
 [target.'cfg(unix)'.dependencies]

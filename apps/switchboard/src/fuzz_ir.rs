@@ -1,15 +1,17 @@
 //! Switchboard local behavioral programs (spec §14).
 //!
-//! Five crate-local languages execute the real component: `frames` (wire
+//! Six crate-local languages execute the real component: `frames` (wire
 //! interpretation), `names` (durable pins, identity, bootstrap, telemetry
 //! generation), `session` (real shell pumps and children), `ipc` (private Unix
-//! endpoints) and `lifecycle` (actor transitions and engine timers). Each
+//! endpoints), `lifecycle` (actor transitions and engine timers), and `copy`
+//! (streamed file receipt and destination publication). Each
 //! language has an independent model, replay, reduction and an oracle-negative
 //! test on a corrupted copy of a real history.
 //!
 //! Controls:
 //! - `SWITCHBOARD_COMPONENT_FUZZ_SEED` (u64)
-//! - `SWITCHBOARD_COMPONENT_FUZZ_CASES` (additional programs *per language*, maximum 16)
+//! - `SWITCHBOARD_COMPONENT_FUZZ_CASES` (additional programs per non-copy language, maximum 16)
+//! - `SWITCHBOARD_COPY_FUZZ_CASES` (additional copy programs, default and maximum 16)
 //! - `SWITCHBOARD_COMPONENT_FUZZ_REPLAY` (one saved case)
 //! - `SWITCHBOARD_COMPONENT_FUZZ_CORPUS_DIR` (fresh run directory)
 //! - `SWITCHBOARD_COMPONENT_FUZZ_ARTIFACT_DIR` (failure directory root)
@@ -20,6 +22,8 @@
 //! telemetry identity remain handoffs to the companion fleet runner. Native
 //! Windows console/ConPTY is unsupported by this unit target.
 
+#[path = "fuzz_ir/copy.rs"]
+mod copy;
 #[path = "fuzz_ir/frames.rs"]
 mod frames;
 #[cfg(unix)]
@@ -43,7 +47,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u32 = 1;
-const GENERATOR_VERSION: u32 = 2;
+const GENERATOR_VERSION: u32 = 3;
 const MAX_CASE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SHRINK_ATTEMPTS: usize = 40;
 const MAX_ADDITIONAL_CASES: u64 = 16;
@@ -85,6 +89,7 @@ enum Program {
     Frames(frames::Case),
     Names(names::Case),
     Lifecycle(lifecycle::Case),
+    Copy(copy::Case),
     #[cfg(unix)]
     Session(session::Case),
     #[cfg(unix)]
@@ -97,6 +102,7 @@ enum Observation {
     Frames(frames::Observation),
     Names(names::Observation),
     Lifecycle(lifecycle::Observation),
+    Copy(copy::Observation),
     #[cfg(unix)]
     Session(session::Observation),
     #[cfg(unix)]
@@ -112,6 +118,7 @@ impl SavedCase {
             Program::Frames(case) => case.validate(),
             Program::Names(case) => case.validate(),
             Program::Lifecycle(case) => case.validate(),
+            Program::Copy(case) => case.validate(),
             #[cfg(unix)]
             Program::Session(case) => case.validate(),
             #[cfg(unix)]
@@ -127,6 +134,7 @@ impl SavedCase {
             Program::Frames(case) => case.run().map(Observation::Frames),
             Program::Names(case) => case.run().map(Observation::Names),
             Program::Lifecycle(case) => case.run().map(Observation::Lifecycle),
+            Program::Copy(case) => case.run().map(Observation::Copy),
             #[cfg(unix)]
             Program::Session(case) => case.run().map(Observation::Session),
             #[cfg(unix)]
@@ -164,6 +172,11 @@ impl SavedCase {
                 .reductions()
                 .into_iter()
                 .map(|case| wrap(Program::Lifecycle(case)))
+                .collect(),
+            Program::Copy(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Copy(case)))
                 .collect(),
             #[cfg(unix)]
             Program::Session(case) => case
@@ -276,7 +289,7 @@ fn failed_case(case: &SavedCase, failure: &Failure) -> ! {
     );
 }
 
-fn build_cases(seed: u64, additional: u64) -> Vec<SavedCase> {
+fn build_cases(seed: u64, additional: u64, copy_additional: u64) -> Vec<SavedCase> {
     let mut programs = Vec::new();
     for case in frames::seeds() {
         programs.push(Program::Frames(case));
@@ -295,6 +308,12 @@ fn build_cases(seed: u64, additional: u64) -> Vec<SavedCase> {
     }
     for case in lifecycle::generate(seed ^ 0x6c69_6665_6379, additional as usize) {
         programs.push(Program::Lifecycle(case));
+    }
+    for case in copy::seeds() {
+        programs.push(Program::Copy(case));
+    }
+    for case in copy::generate(seed ^ 0x636f_7079_0001, copy_additional as usize) {
+        programs.push(Program::Copy(case));
     }
     #[cfg(unix)]
     {
@@ -329,6 +348,15 @@ struct CampaignCounts {
     unsupported: usize,
 }
 
+#[derive(Serialize)]
+struct CampaignSummary<'a> {
+    #[serde(flatten)]
+    total: &'a CampaignCounts,
+    copy: &'a CampaignCounts,
+    generated_per_non_copy_language: u64,
+    generated_copy: u64,
+}
+
 impl CampaignCounts {
     fn record(&mut self, result: &Result<Observation, Failure>) {
         self.attempted += 1;
@@ -358,6 +386,15 @@ fn programs() {
     support::install_mint(|engine| engine.task_spawner());
     let seed = number("SWITCHBOARD_COMPONENT_FUZZ_SEED", 0x1465_2026, u64::MAX);
     let additional = number("SWITCHBOARD_COMPONENT_FUZZ_CASES", 1, MAX_ADDITIONAL_CASES);
+    let copy_additional = number(
+        "SWITCHBOARD_COPY_FUZZ_CASES",
+        MAX_ADDITIONAL_CASES,
+        MAX_ADDITIONAL_CASES,
+    );
+    assert!(
+        copy_additional > 0,
+        "SWITCHBOARD_COPY_FUZZ_CASES must be positive"
+    );
     assert!(
         additional > 0,
         "SWITCHBOARD_COMPONENT_FUZZ_CASES must be positive"
@@ -367,7 +404,7 @@ fn programs() {
     let cases = if let Some(path) = &replay {
         vec![load_case(Path::new(path))]
     } else {
-        build_cases(seed, additional)
+        build_cases(seed, additional, copy_additional)
     };
     assert!(
         !cases.is_empty(),
@@ -379,6 +416,7 @@ fn programs() {
         eprintln!("switchboard component fuzz corpus={}", directory.display());
     }
     let mut counts = CampaignCounts::default();
+    let mut copy_counts = CampaignCounts::default();
     for (index, case) in cases.iter().enumerate() {
         case.validate()
             .unwrap_or_else(|error| panic!("invalid generated case {index}: {error}"));
@@ -388,6 +426,9 @@ fn programs() {
         }
         let result = case.execute();
         counts.record(&result);
+        if matches!(&case.program, Program::Copy(_)) {
+            copy_counts.record(&result);
+        }
         match result {
             Ok(observation) => {
                 if let Some(directory) = &corpus {
@@ -414,12 +455,28 @@ fn programs() {
             Err(failure) => failed_case(case, &failure),
         }
     }
+    let (generated_per_non_copy_language, generated_copy) = if replay.is_some() {
+        (0, 0)
+    } else {
+        (additional, copy_additional)
+    };
     eprintln!(
-        "switchboard component fuzz attempted={}, completed={}, unsupported={} ({} generated per language); seed={seed}",
-        counts.attempted, counts.completed, counts.unsupported, additional
+        "switchboard component fuzz attempted={}, completed={}, unsupported={}; copy attempted={}, completed={}, unsupported={} ({generated_per_non_copy_language} generated per non-copy language, {generated_copy} generated copy); seed={seed}",
+        counts.attempted,
+        counts.completed,
+        counts.unsupported,
+        copy_counts.attempted,
+        copy_counts.completed,
+        copy_counts.unsupported,
     );
     if let Some(directory) = &corpus {
-        support::save(&directory.join("summary.json"), &counts).expect("save campaign counts");
+        let summary = CampaignSummary {
+            total: &counts,
+            copy: &copy_counts,
+            generated_per_non_copy_language,
+            generated_copy,
+        };
+        support::save(&directory.join("summary.json"), &summary).expect("save campaign counts");
     }
     // Capability gaps are not product findings: do not minimize or relabel them.
     counts
@@ -535,6 +592,16 @@ fn fuzz_ir_saved_replay_does_not_use_the_generator() {
     let decoded: SavedCase =
         serde_json::from_slice(&serde_json::to_vec(&frame_case).unwrap()).unwrap();
     assert!(matches!(decoded.execute(), Ok(Observation::Frames(_))));
+    support::install_mint(|engine| engine.task_spawner());
+    let copy_case = SavedCase {
+        schema_version: SCHEMA_VERSION,
+        generator_version: GENERATOR_VERSION,
+        seed: 9,
+        program: Program::Copy(copy::seeds().remove(0)),
+    };
+    let decoded: SavedCase =
+        serde_json::from_slice(&serde_json::to_vec(&copy_case).unwrap()).unwrap();
+    assert!(matches!(decoded.execute(), Ok(Observation::Copy(_))));
 }
 
 #[test]

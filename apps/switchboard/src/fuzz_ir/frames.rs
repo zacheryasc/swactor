@@ -79,6 +79,21 @@ pub enum Value {
     MeasureReleased {
         run_id: [u8; 16],
     },
+    CopyPut {
+        target: String,
+        path: String,
+        name: String,
+        bytes: u64,
+    },
+    CopyGet {
+        target: String,
+        path: String,
+    },
+    CopyData {
+        name: String,
+        bytes: u64,
+    },
+    CopyDone,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -272,6 +287,19 @@ fn validate_value(value: &Value, allow_invalid: bool) -> Result<(), String> {
             }
             Ok(())
         }
+        Value::CopyPut {
+            target, path, name, ..
+        } => {
+            check_text(target, 257, "selector")?;
+            check_text(path, 4097, "path")?;
+            check_text(name, 4097, "name")
+        }
+        Value::CopyGet { target, path } => {
+            check_text(target, 257, "selector")?;
+            check_text(path, 4097, "path")
+        }
+        Value::CopyData { name, .. } => check_text(name, 4097, "name"),
+        Value::CopyDone => Ok(()),
         Value::Resize { .. } => Ok(()),
         Value::Describe | Value::Ready | Value::Exit(_) | Value::StdinClosed | Value::Ping => {
             Ok(())
@@ -393,6 +421,15 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
         }
         Value::MeasureEnd { .. } => (25, 16),
         Value::MeasureReleased { .. } => (26, 16),
+        Value::CopyPut {
+            target, path, name, ..
+        } => (
+            27,
+            model_copy_size(&[(target, 256), (path, 4096), (name, 4096)])? + 8,
+        ),
+        Value::CopyGet { target, path } => (28, model_copy_size(&[(target, 256), (path, 4096)])?),
+        Value::CopyData { name, .. } => (29, model_copy_size(&[(name, 4096)])? + 8),
+        Value::CopyDone => (30, 0),
     };
     if len > MODEL_MAX_DATA {
         return Err(());
@@ -466,9 +503,40 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
         Value::MeasureEnd { run_id } | Value::MeasureReleased { run_id } => {
             bytes.extend_from_slice(run_id)
         }
-        Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping => {}
+        Value::CopyPut {
+            target,
+            path,
+            name,
+            bytes: size,
+        } => {
+            append_copy_fields(&mut bytes, &[target, path, name]);
+            bytes.extend_from_slice(&size.to_be_bytes());
+        }
+        Value::CopyGet { target, path } => append_copy_fields(&mut bytes, &[target, path]),
+        Value::CopyData { name, bytes: size } => {
+            append_copy_fields(&mut bytes, &[name]);
+            bytes.extend_from_slice(&size.to_be_bytes());
+        }
+        Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping | Value::CopyDone => {}
     }
     Ok(bytes)
+}
+
+fn model_copy_size(fields: &[(&str, usize)]) -> Result<usize, ()> {
+    if fields
+        .iter()
+        .any(|(text, limit)| text.is_empty() || text.len() > *limit || text.contains('\0'))
+    {
+        return Err(());
+    }
+    Ok(fields.iter().map(|(text, _)| 2 + text.len()).sum())
+}
+
+fn append_copy_fields(out: &mut Vec<u8>, fields: &[&str]) {
+    for text in fields {
+        out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
 }
 
 /// Independent single-frame decoder over an already materialized buffer.
@@ -697,9 +765,42 @@ pub fn decode_model(bytes: &[u8]) -> Result<(Option<Value>, usize), ()> {
                 Value::MeasureReleased { run_id }
             }
         }
+        27 | 28 => {
+            let mut fields = take(declared)?;
+            let target = model_copy_text(&mut fields, 256)?;
+            let path = model_copy_text(&mut fields, 4096)?;
+            if tag == 27 {
+                let name = model_copy_text(&mut fields, 4096)?;
+                let bytes = u64::from_be_bytes(fields.try_into().map_err(|_| ())?);
+                Value::CopyPut {
+                    target,
+                    path,
+                    name,
+                    bytes,
+                }
+            } else {
+                if !fields.is_empty() {
+                    return Err(());
+                }
+                Value::CopyGet { target, path }
+            }
+        }
+        29 => {
+            let mut fields = take(declared)?;
+            let name = model_copy_text(&mut fields, 4096)?;
+            let bytes = u64::from_be_bytes(fields.try_into().map_err(|_| ())?);
+            Value::CopyData { name, bytes }
+        }
+        30 if declared == 0 => Value::CopyDone,
         _ => return Err(()),
     };
     Ok((Some(frame), 5 + declared))
+}
+
+fn model_copy_text(fields: &mut &[u8], limit: usize) -> Result<String, ()> {
+    let text = exec_text(fields)?;
+    model_copy_size(&[(&text, limit)])?;
+    Ok(text)
 }
 
 fn exec_u16(fields: &mut &[u8]) -> Result<usize, ()> {
@@ -795,6 +896,20 @@ pub(super) fn from_protocol(frame: Frame) -> Value {
         },
         Frame::MeasureEnd { run_id } => Value::MeasureEnd { run_id },
         Frame::MeasureReleased { run_id } => Value::MeasureReleased { run_id },
+        Frame::CopyPut {
+            target,
+            path,
+            name,
+            bytes,
+        } => Value::CopyPut {
+            target,
+            path,
+            name,
+            bytes,
+        },
+        Frame::CopyGet { target, path } => Value::CopyGet { target, path },
+        Frame::CopyData { name, bytes } => Value::CopyData { name, bytes },
+        Frame::CopyDone => Value::CopyDone,
     }
 }
 
@@ -992,6 +1107,26 @@ fn to_protocol(value: &Value) -> Frame {
         },
         Value::MeasureEnd { run_id } => Frame::MeasureEnd { run_id: *run_id },
         Value::MeasureReleased { run_id } => Frame::MeasureReleased { run_id: *run_id },
+        Value::CopyPut {
+            target,
+            path,
+            name,
+            bytes,
+        } => Frame::CopyPut {
+            target: target.clone(),
+            path: path.clone(),
+            name: name.clone(),
+            bytes: *bytes,
+        },
+        Value::CopyGet { target, path } => Frame::CopyGet {
+            target: target.clone(),
+            path: path.clone(),
+        },
+        Value::CopyData { name, bytes } => Frame::CopyData {
+            name: name.clone(),
+            bytes: *bytes,
+        },
+        Value::CopyDone => Frame::CopyDone,
     }
 }
 
@@ -1396,6 +1531,10 @@ fn reduce_value(value: &Value) -> Vec<Value> {
             }
         }
         Value::MeasureEnd { .. } | Value::MeasureReleased { .. } => {}
+        Value::CopyPut { .. }
+        | Value::CopyGet { .. }
+        | Value::CopyData { .. }
+        | Value::CopyDone => {}
         Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping => {}
     }
     reduced
@@ -1704,7 +1843,7 @@ fn random_value(random: &mut Random) -> Value {
             .map(|_| (b'a' + random.below(26) as u8) as char)
             .collect::<String>()
     };
-    match random.below(26) {
+    match random.below(30) {
         0 => Value::Open {
             target: text(random, 12),
         },
@@ -1766,6 +1905,21 @@ fn random_value(random: &mut Random) -> Value {
         25 => Value::MeasureReleased {
             run_id: [random.below(256) as u8; 16],
         },
+        26 => Value::CopyPut {
+            target: text(random, 8),
+            path: text(random, 24),
+            name: text(random, 8),
+            bytes: random.next(),
+        },
+        27 => Value::CopyGet {
+            target: text(random, 8),
+            path: text(random, 24),
+        },
+        28 => Value::CopyData {
+            name: text(random, 8),
+            bytes: random.next(),
+        },
+        29 => Value::CopyDone,
         _ => {
             let len = 1 + random.below(12);
             Value::ForgetName {
