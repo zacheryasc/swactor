@@ -136,9 +136,16 @@ impl NodeTelemetry {
                 (sampler, sample)
             },
         );
-        self.spawn_sampler(tasks, engine, gpu::GPU_SAMPLE_INTERVAL, (), |(), seq| {
-            ((), gpu::sample(seq))
-        });
+        self.spawn_sampler(
+            tasks,
+            engine,
+            gpu::GPU_SAMPLE_INTERVAL,
+            gpu::GpuSampler::default(),
+            |mut sampler, seq| {
+                let sample = sampler.sample(seq);
+                (sampler, sample)
+            },
+        );
         self.spawn_sampler(
             tasks,
             engine,

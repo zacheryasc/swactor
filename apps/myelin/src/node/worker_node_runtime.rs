@@ -802,10 +802,6 @@ where
     progress
 }
 
-fn sample_host_gpu((): (), seq: u64) -> ((), telemetry::hardware::gpu::HostGpuSample) {
-    ((), telemetry::hardware::gpu::sample(seq))
-}
-
 fn spawn_host_gpu_sampler(
     tasks: TaskSpawner,
     engine: EngineHandle,
@@ -817,8 +813,11 @@ fn spawn_host_gpu_sampler(
     spawn_blocking_sampler_task(
         tasks,
         engine,
-        (),
-        sample_host_gpu,
+        telemetry::hardware::gpu::GpuSampler::default(),
+        |mut sampler, seq| {
+            let sample = sampler.sample(seq);
+            (sampler, sample)
+        },
         BlockingSamplerConfig {
             endpoint,
             channel,

@@ -93,6 +93,7 @@ fn spawn_orchestrator_hardware_samplers(
     let _ = requests.try_send(());
     tasks.spawn(async move {
         let mut cpu = telemetry::hardware::cpu::CpuSampler::new([std::process::id()]);
+        let mut gpu = telemetry::hardware::gpu::GpuSampler::default();
         let mut seq = 0_u64;
         while incoming.recv().await.is_some() {
             let (complete, result) = tokio::sync::oneshot::channel();
@@ -100,23 +101,23 @@ fn spawn_orchestrator_hardware_samplers(
                 .submit(Box::new(move || {
                     let samples = (
                         cpu.sample(seq),
-                        telemetry::hardware::gpu::sample(seq),
+                        gpu.sample(seq),
                         telemetry::hardware::memory::sample(seq),
                         telemetry::hardware::net::sample(seq),
                         telemetry::hardware::storage::sample(seq),
                     );
-                    let _ = complete.send((cpu, samples));
+                    let _ = complete.send(((cpu, gpu), samples));
                 }))
                 .is_err()
             {
                 return;
             }
-            let Ok((sampler, (cpu_sample, gpu, memory, net, storage))) = result.await else {
+            let Ok((samplers, (cpu_sample, gpu_sample, memory, net, storage))) = result.await else {
                 return;
             };
-            cpu = sampler;
+            (cpu, gpu) = samplers;
             producer.submit_record(cpu_channel, &cpu_sample);
-            producer.submit_record(gpu_channel, &gpu);
+            producer.submit_record(gpu_channel, &gpu_sample);
             producer.submit_record(memory_channel, &memory);
             producer.submit_record(net_channel, &net);
             producer.submit_record(storage_channel, &storage);
