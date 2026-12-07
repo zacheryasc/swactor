@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey, endpoint::presets};
 use swactor::{
-    actor::{ActorInterface, Ctx},
+    actor::{ActorAddress, ActorInterface, Ctx},
     runtime::{Runtime, RuntimeParts},
 };
 use swactor_engine::{
@@ -118,19 +118,16 @@ async fn run(
                 true,
             )
             .await?;
-            io_deadline(&clock, SETUP_TIMEOUT, endpoint.online())
-                .await
-                .context("Matrix relay did not come online")?;
+            wait_for_matrix_relay(&clock, &endpoint).await?;
             let address = endpoint.addr();
             let relay = address.relay_urls().next().context("missing relay URL")?;
             println!("Matrix server {} via {relay}", address.id);
-            let (_timer, reload) = allowlist_reloads(&runtime, &clock)?;
             serve(
                 endpoint,
                 SocketAddrV4::new(matrix_ip, HTTPS),
                 allow,
                 guests,
-                reload,
+                runtime,
                 clock,
                 tasks,
             )
@@ -167,36 +164,127 @@ async fn run(
     }
 }
 
-fn io_deadline<F: Future>(
-    clock: &EngineHandle,
-    delay: Duration,
-    future: F,
-) -> impl Future<Output = io::Result<F::Output>> {
-    let timer = clock.timeout(delay, future);
-    async move { timer.await.map_err(|_| io::ErrorKind::TimedOut.into()) }
+#[cfg(not(test))]
+async fn wait_for_matrix_relay(clock: &EngineHandle, endpoint: &Endpoint) -> Result<()> {
+    clock
+        .timeout(SETUP_TIMEOUT, endpoint.online())
+        .await
+        .map_err(|_| anyhow::anyhow!("Matrix relay did not come online"))
 }
 
-struct AllowlistTicker(mpsc::Sender<()>);
+#[derive(Clone)]
+enum AllowlistEvent {
+    ReloadDue,
+    FileRead(Result<Guests, String>),
+}
 
-impl ActorInterface for AllowlistTicker {
-    type Incoming = ();
+struct AllowlistPolicy {
+    read: mpsc::Sender<()>,
+    allowed: watch::Sender<Guests>,
+    applied: mpsc::Sender<()>,
+    unreadable: bool,
+}
+
+impl ActorInterface for AllowlistPolicy {
+    type Incoming = AllowlistEvent;
     type Response = ();
 
-    fn handle(&mut self, _: &Ctx<'_>, (): ()) {
-        let _ = self.0.try_send(());
+    fn handle(&mut self, ctx: &Ctx<'_>, event: AllowlistEvent) {
+        match event {
+            AllowlistEvent::ReloadDue => {
+                // One queued reread is enough if the filesystem is slow.
+                if let Err(mpsc::error::TrySendError::Closed(())) = self.read.try_send(()) {
+                    ctx.stop_self();
+                }
+            }
+            AllowlistEvent::FileRead(result) => {
+                let guests = match result {
+                    Ok(guests) => {
+                        self.unreadable = false;
+                        guests
+                    }
+                    Err(error) => {
+                        if !self.unreadable {
+                            eprintln!("{error}; denying all Matrix guests");
+                            self.unreadable = true;
+                        }
+                        Guests::new()
+                    }
+                };
+                self.allowed.send_if_modified(|previous| {
+                    if *previous == guests {
+                        return false;
+                    }
+                    *previous = guests;
+                    true
+                });
+                // The reader waits for this decision before submitting another observation.
+                if self.applied.try_send(()).is_err() {
+                    ctx.stop_self();
+                }
+            }
+        }
     }
 }
 
-fn allowlist_reloads(
-    runtime: &Runtime,
-    clock: &EngineHandle,
-) -> Result<(ActorTimer, mpsc::Receiver<()>)> {
-    let (tick, reload) = mpsc::channel(1);
-    let actor = runtime
-        .spawn(AllowlistTicker(tick))
-        .map_err(|error| anyhow::anyhow!("start allowlist watcher: {error:?}"))?;
-    let timer = clock.send_every(RELOAD_INTERVAL, runtime.create_sender(), actor, ());
-    Ok((timer, reload))
+struct AllowlistWatcher {
+    runtime: Runtime,
+    actor: ActorAddress,
+    timer: ActorTimer,
+    reads: mpsc::Receiver<()>,
+    applied: mpsc::Receiver<()>,
+}
+
+impl AllowlistWatcher {
+    fn start(
+        runtime: Runtime,
+        clock: &EngineHandle,
+        allowed: watch::Sender<Guests>,
+    ) -> Result<Self> {
+        let (read, reads) = mpsc::channel(1);
+        let (applied, confirmations) = mpsc::channel(1);
+        let actor = runtime
+            .spawn(AllowlistPolicy {
+                read,
+                allowed,
+                applied,
+                unreadable: false,
+            })
+            .map_err(|error| anyhow::anyhow!("start allowlist watcher: {error:?}"))?;
+        let timer = clock.send_every(
+            RELOAD_INTERVAL,
+            runtime.create_sender(),
+            actor,
+            AllowlistEvent::ReloadDue,
+        );
+        Ok(Self {
+            runtime,
+            actor,
+            timer,
+            reads,
+            applied: confirmations,
+        })
+    }
+
+    async fn reload(&mut self, path: &Path) -> Result<()> {
+        let result = read_guests(path)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        self.runtime
+            .send_to(self.actor, AllowlistEvent::FileRead(result))
+            .map_err(|error| anyhow::anyhow!("report allowlist read: {error:?}"))?;
+        self.applied
+            .recv()
+            .await
+            .context("allowlist watcher stopped")
+    }
+}
+
+impl Drop for AllowlistWatcher {
+    fn drop(&mut self) {
+        self.timer.cancel();
+        let _ = self.runtime.stop_actor(self.actor);
+    }
 }
 
 async fn bind(key: SecretKey, relay: RelayMode, server: bool) -> Result<Endpoint> {
@@ -243,37 +331,18 @@ async fn serve(
     target: SocketAddrV4,
     allow: PathBuf,
     initial_guests: Guests,
-    mut reload: mpsc::Receiver<()>,
+    runtime: Runtime,
     clock: EngineHandle,
     tasks: TaskSpawner,
 ) -> Result<()> {
-    let (allowed, _) = watch::channel(initial_guests);
+    let (allowed, guests) = watch::channel(initial_guests);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut unreadable = false;
+    let mut watcher = AllowlistWatcher::start(runtime, &clock, allowed)?;
     loop {
         tokio::select! {
-            tick = reload.recv() => {
-                tick.context("allowlist watcher stopped")?;
-                let guests = match read_guests(&allow).await {
-                    Ok(guests) => {
-                        unreadable = false;
-                        guests
-                    }
-                    Err(error) => {
-                        if !unreadable {
-                            eprintln!("{error:#}; denying all Matrix guests");
-                            unreadable = true;
-                        }
-                        Guests::new()
-                    }
-                };
-                allowed.send_if_modified(|previous| {
-                    if *previous == guests {
-                        return false;
-                    }
-                    *previous = guests;
-                    true
-                });
+            read = watcher.reads.recv() => {
+                read.context("allowlist watcher stopped")?;
+                watcher.reload(&allow).await?;
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { return Ok(()) };
@@ -281,30 +350,38 @@ async fn serve(
                     incoming.refuse();
                     continue;
                 };
-                let mut guests = allowed.subscribe();
+                let guests = guests.clone();
                 let clock = clock.clone();
                 tasks.spawn(async move {
                     let _slot = slot;
-                    if let Ok(Ok(connection)) =
-                        io_deadline(&clock, SETUP_TIMEOUT, async move { incoming.await }).await
-                    {
-                        let peer = connection.remote_id();
-                        if !guests.borrow_and_update().contains(&peer) {
-                            connection.close(1u32.into(), b"Matrix access denied");
-                            return;
-                        }
-                        tokio::select! {
-                            // Prefer revocation if both branches become ready together.
-                            biased;
-                            _ = guests.wait_for(|keys| !keys.contains(&peer)) => {
-                                connection.close(1u32.into(), b"Matrix access revoked");
-                            }
-                            _ = serve_stream(&clock, &connection, target) => {}
-                        }
-                    }
+                    serve_matrix_connection(&clock, incoming, guests, target).await;
                 });
             }
         }
+    }
+}
+
+async fn serve_matrix_connection(
+    clock: &EngineHandle,
+    incoming: iroh::endpoint::Incoming,
+    mut guests: watch::Receiver<Guests>,
+    target: SocketAddrV4,
+) {
+    let Ok(Ok(connection)) = clock.timeout(SETUP_TIMEOUT, incoming.into_future()).await else {
+        return;
+    };
+    let peer = connection.remote_id();
+    if !guests.borrow_and_update().contains(&peer) {
+        connection.close(1u32.into(), b"Matrix access denied");
+        return;
+    }
+    tokio::select! {
+        // Prefer revocation if both branches become ready together.
+        biased;
+        _ = guests.wait_for(|keys| !keys.contains(&peer)) => {
+            connection.close(1u32.into(), b"Matrix access revoked");
+        }
+        _ = serve_stream(clock, &connection, target) => {}
     }
 }
 
@@ -313,19 +390,20 @@ async fn serve_stream(
     connection: &iroh::endpoint::Connection,
     target: SocketAddrV4,
 ) -> Result<()> {
-    let (mut send, recv, mut tcp) = io_deadline(clock, SETUP_TIMEOUT, async {
-        let (send, mut recv) = connection.accept_bi().await?;
-        ensure!(recv.read_u8().await? == OPEN, "invalid Matrix open message");
-        let tcp = TcpStream::connect(target).await?;
-        Ok::<_, anyhow::Error>((send, recv, tcp))
-    })
-    .await??;
+    let (mut send, recv, mut tcp) = clock
+        .timeout(SETUP_TIMEOUT, async {
+            let (send, mut recv) = connection.accept_bi().await?;
+            ensure!(recv.read_u8().await? == OPEN, "invalid Matrix open message");
+            let tcp = TcpStream::connect(target).await?;
+            Ok::<_, anyhow::Error>((send, recv, tcp))
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Matrix inbound stream setup timed out"))??;
     send.write_all(&[READY]).await?;
     let mut stream = io::join(recv, send);
     io::copy_bidirectional(&mut tcp, &mut stream).await?;
     let (_, send) = stream.into_inner();
-    io_deadline(clock, SETUP_TIMEOUT, send.stopped()).await??;
-    Ok(())
+    finish_matrix_stream(clock, send).await
 }
 
 async fn connect(
@@ -364,19 +442,20 @@ async fn connect_stream(
     server: EndpointAddr,
     mut tcp: io::BufStream<TcpStream>,
 ) -> Result<()> {
-    let opening = io_deadline(clock, SETUP_TIMEOUT, async {
-        let connection = endpoint.connect(server, ALPN).await?;
-        let (mut send, mut recv) = connection.open_bi().await?;
-        send.write_all(&[OPEN]).await?;
-        ensure!(
-            recv.read_u8().await? == READY,
-            "invalid Matrix ready message"
-        );
-        Ok::<_, anyhow::Error>((connection, recv, send))
-    })
-    .await
-    .context("connecting to Matrix server timed out")
-    .and_then(|result| result);
+    let opening = clock
+        .timeout(SETUP_TIMEOUT, async {
+            let connection = endpoint.connect(server, ALPN).await?;
+            let (mut send, mut recv) = connection.open_bi().await?;
+            send.write_all(&[OPEN]).await?;
+            ensure!(
+                recv.read_u8().await? == READY,
+                "invalid Matrix ready message"
+            );
+            Ok::<_, anyhow::Error>((connection, recv, send))
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("connecting to Matrix server timed out"))
+        .and_then(|result| result);
     let (_connection, recv, send) = match opening {
         Ok(streams) => streams,
         Err(error) => {
@@ -388,7 +467,17 @@ async fn connect_stream(
     let mut stream = io::join(recv, send);
     io::copy_bidirectional(&mut tcp, &mut stream).await?;
     let (_, send) = stream.into_inner();
-    io_deadline(clock, SETUP_TIMEOUT, send.stopped()).await??;
+    finish_matrix_stream(clock, send).await
+}
+
+async fn finish_matrix_stream(
+    clock: &EngineHandle,
+    send: iroh::endpoint::SendStream,
+) -> Result<()> {
+    clock
+        .timeout(SETUP_TIMEOUT, send.stopped())
+        .await
+        .map_err(|_| anyhow::anyhow!("waiting for Matrix QUIC stream delivery timed out"))??;
     Ok(())
 }
 

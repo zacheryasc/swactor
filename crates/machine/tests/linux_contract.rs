@@ -140,7 +140,7 @@ fn launch_fixture_member() {
     let engine = Engine::new(parts, TokioBackend::new(TokioConfig::default()).unwrap()).unwrap();
     let clock = engine.handle();
     let tasks = engine.task_spawner();
-    let launcher = Launcher::new(&runtime, &clock, exec_flow::TIMING).unwrap();
+    let launcher = Launcher::new(&clock, exec_flow::TIMING).unwrap();
     let budget = || Budget::from_remaining(&clock, Duration::from_secs(10)).unwrap();
     let key = Key {
         store: meta.store_id,

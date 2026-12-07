@@ -97,7 +97,7 @@ pub(super) fn member(
 ) {
     let mounts = Path::new(HOME).join("mounts");
     let (service, mut native, owner) =
-        Service::start(&clock, tasks, ledger, Some(policy), Limits::default()).unwrap();
+        Service::start(runtime, &clock, ledger, Some(policy), Limits::default()).unwrap();
 
     let (fence, mut native) = run(tasks, async move {
         (native.fence.recv().await.unwrap(), native)

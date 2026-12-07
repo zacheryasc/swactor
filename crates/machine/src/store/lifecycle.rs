@@ -232,6 +232,17 @@ impl Ledger {
         result: SetupResult<'_>,
         resources: OwnedResources,
     ) -> Result<LifecycleAction, StoreError> {
+        self.setup_finished_observed(id, source, resources, || result)
+    }
+
+    /// Evaluate live init evidence at the transaction's ordering point.
+    pub(crate) fn setup_finished_observed<'a>(
+        &mut self,
+        id: InstanceId,
+        source: SetupIntent,
+        resources: OwnedResources,
+        result: impl FnOnce() -> SetupResult<'a>,
+    ) -> Result<LifecycleAction, StoreError> {
         self.require_resolved()?;
         if source.instance_id != id {
             return Ok(LifecycleAction::Stale);
@@ -254,7 +265,7 @@ impl Ledger {
             });
         }
         let phase = load_phase(&tx, id)?.ok_or(StoreError::InvalidLedger)?;
-        let (outcome, error) = match result {
+        let (outcome, error) = match result() {
             SetupResult::Ready(evidence) if verified_readiness(&tx, id, evidence, resources)? => {
                 ("ready", None)
             }

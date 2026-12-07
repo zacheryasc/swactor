@@ -1,8 +1,6 @@
 use std::time::Duration;
 
 use rusqlite::Connection;
-use swactor::runtime::{RuntimeConfig, RuntimeParts};
-use swactor_engine::{Engine, SteppingBackend};
 use swactor_machine::model::{CreateRequest, PlacementError, RootfsId};
 use swactor_machine::protocol::init;
 use swactor_machine::service::{
@@ -58,12 +56,9 @@ impl Workers {
     }
 }
 
-pub(super) type EngineFactory = dyn Fn() -> (Engine, SteppingBackend, swactor_engine::TaskSpawner);
-
-pub(super) struct Driver<'a> {
+pub(super) struct Driver {
     // Close the owner and the snapshot connection before deleting the directory.
     actor: Option<Harness>,
-    engine: &'a EngineFactory,
     db: Connection,
     directory: tempfile::TempDir,
     fixture: Fixture,
@@ -78,8 +73,8 @@ pub(super) struct Driver<'a> {
     fence: Option<FenceWork>,
 }
 
-impl<'a> Driver<'a> {
-    pub(super) fn new(engine: &'a EngineFactory) -> Self {
+impl Driver {
+    pub(super) fn new() -> Self {
         let directory = private_tempdir();
         let ledger = Ledger::install(directory.path()).unwrap();
         let db = raw(directory.path());
@@ -94,11 +89,10 @@ impl<'a> Driver<'a> {
             |row| row.get(0),
         ).unwrap();
         assert!(empty);
-        let actor = start(engine, ledger, meta.owner_epoch);
+        let actor = start(ledger, meta.owner_epoch);
         assert_eq!(*actor.service.recovery().borrow(), Recovery::AwaitingFence);
         let mut driver = Self {
             actor: Some(actor),
-            engine,
             db,
             directory,
             fixture: Fixture::new(),
@@ -514,7 +508,7 @@ impl<'a> Driver<'a> {
         // actor, not the closing service or the retained reply handles.
         let ledger = Ledger::open(self.directory.path(), self.store).unwrap();
         self.epoch += 1;
-        self.actor = Some(start(self.engine, ledger, self.epoch));
+        self.actor = Some(start(ledger, self.epoch));
         self.collect_fence();
         assert!(self.fence.is_some(), "restart must request a new fence");
     }
@@ -818,7 +812,7 @@ impl<'a> Driver<'a> {
     }
 }
 
-impl Drop for Driver<'_> {
+impl Drop for Driver {
     fn drop(&mut self) {
         if let Some(actor) = self.actor.take() {
             actor.shutdown();
@@ -826,20 +820,10 @@ impl Drop for Driver<'_> {
     }
 }
 
-pub(super) fn stepping_engine() -> (Engine, SteppingBackend) {
-    let clock = SteppingBackend::new();
-    let engine = Engine::new(RuntimeParts::new(RuntimeConfig::default()), clock.clone()).unwrap();
-    (engine, clock)
-}
-
-fn start(factory: &EngineFactory, ledger: Ledger, epoch: i64) -> Harness {
-    let (engine, clock, tasks) = factory();
+fn start(ledger: Ledger, epoch: i64) -> Harness {
     let mut fixture = Fixture::new();
     fixture.roots[0].1 = RootfsGeneration([epoch as u8; 16]);
     let actor = start_unfenced(
-        engine,
-        clock,
-        &tasks,
         ledger,
         fixture,
         Limits {

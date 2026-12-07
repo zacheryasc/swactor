@@ -12,6 +12,10 @@ fn forbidden_engine_controls(handle: &EngineHandle, backend: &dyn ExecutionBacke
     handle.timer(Duration::from_millis(1));
 }
 
+fn deadline<F: Future>(handle: &EngineHandle, work: F) {
+    let _ = EngineHandle::timeout(handle, Duration::from_secs(1), work);
+}
+
 fn forbidden_thread_and_receive() {
     std::thread::spawn(|| {});
     local_sleep_wrapper();

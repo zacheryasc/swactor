@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use swactor::actor::{ActorAddress, ActorInterface, Ctx};
 use swactor::runtime::{ExternalSender, Runtime};
-use swactor_engine::{ActorCompletion, ActorTimer, EngineHandle, TaskSpawner};
+use swactor_engine::{ActorCompletion, EngineHandle, TaskSpawner};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::model::{Bytes, StoreId};
 use crate::protocol::workspace::{MAX_FRAME, Request, decode_request, encode_reply};
@@ -107,7 +107,7 @@ pub fn serve(
     let done = ActorCompletion::new();
     let exit = ListenerExit {
         address: runtime
-            .spawn(BoundarySignals(done.clone()))
+            .spawn(ListenerCompletion(done.clone()))
             .map_err(|error| {
                 io::Error::other(format!("start workspace boundary actor: {error:?}"))
             })?,
@@ -117,32 +117,22 @@ pub fn serve(
     tasks.spawn(async move {
         let _entry = entry;
         let mut exit = exit;
-        exit.result = serve_connections(listener, member, owner, clock, peers, &exit)
+        exit.result = serve_connections(listener, member, owner, clock, peers)
             .await
             .map_err(|error| error.to_string());
     });
     done.wait().map_err(|error| io::Error::other(error).into())
 }
 
-#[derive(Clone)]
-enum BoundarySignal {
-    Expired(Arc<Notify>),
-    Stopped(Result<(), String>),
-}
+struct ListenerCompletion(ActorCompletion<Result<(), String>>);
 
-struct BoundarySignals(ActorCompletion<Result<(), String>>);
-
-impl ActorInterface for BoundarySignals {
-    type Incoming = BoundarySignal;
+impl ActorInterface for ListenerCompletion {
+    type Incoming = Result<(), String>;
     type Response = ();
 
-    fn handle(&mut self, _ctx: &Ctx<'_>, signal: Self::Incoming) {
-        match signal {
-            BoundarySignal::Expired(notice) => notice.notify_one(),
-            BoundarySignal::Stopped(result) => {
-                let _ = self.0.complete(result);
-            }
-        }
+    fn handle(&mut self, ctx: &Ctx<'_>, result: Self::Incoming) {
+        let _ = self.0.complete(result);
+        ctx.stop_self();
     }
 }
 
@@ -154,34 +144,9 @@ struct ListenerExit {
 
 impl Drop for ListenerExit {
     fn drop(&mut self) {
-        let _ = self.sender.send_to(
-            self.address,
-            BoundarySignal::Stopped(std::mem::replace(&mut self.result, Ok(()))),
-        );
-    }
-}
-
-struct RequestDeadline {
-    notice: Arc<Notify>,
-    timer: ActorTimer,
-}
-
-impl RequestDeadline {
-    fn start(clock: &EngineHandle, sender: &ExternalSender, address: ActorAddress) -> Self {
-        let notice = Arc::new(Notify::new());
-        let timer = clock.send_after(
-            RPC_BUDGET,
-            sender.clone(),
-            address,
-            BoundarySignal::Expired(notice.clone()),
-        );
-        Self { notice, timer }
-    }
-}
-
-impl Drop for RequestDeadline {
-    fn drop(&mut self) {
-        self.timer.cancel();
+        let _ = self
+            .sender
+            .send_to(self.address, std::mem::replace(&mut self.result, Ok(())));
     }
 }
 
@@ -191,7 +156,6 @@ async fn serve_connections(
     owner: Arc<Owner>,
     clock: EngineHandle,
     tasks: TaskSpawner,
-    exit: &ListenerExit,
 ) -> io::Result<()> {
     let listener = UnixListener::from_std(listener)?;
     println!("workspace inspection ready");
@@ -213,13 +177,11 @@ async fn serve_connections(
             continue;
         };
         let deadline = clock.now().to_instant() + RPC_BUDGET;
-        let sender = exit.sender.clone();
-        let address = exit.address;
         let owner = owner.clone();
         let clock = clock.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            let _ = serve_peer(stream, owner, clock, sender, address, deadline).await;
+            let _ = serve_peer(stream, owner, clock, deadline).await;
         });
     }
 }
@@ -228,17 +190,12 @@ async fn serve_peer(
     mut stream: UnixStream,
     owner: Arc<Owner>,
     clock: EngineHandle,
-    sender: ExternalSender,
-    address: ActorAddress,
     deadline: std::time::Instant,
 ) -> io::Result<()> {
-    let expiry = RequestDeadline::start(&clock, &sender, address);
-    let received = tokio::select! {
-        biased;
-        _ = expiry.notice.notified() => return Ok(()),
-        received = read_request(&mut stream) => received,
+    let remaining = deadline.saturating_duration_since(clock.now().to_instant());
+    let Ok(received) = clock.timeout(remaining, read_request(&mut stream)).await else {
+        return Ok(());
     };
-    drop(expiry);
     let Some(request) = received? else {
         return Ok(());
     };
@@ -260,14 +217,9 @@ async fn serve_peer(
     // The header budget bounds idle peers, not journaled native work (which
     // includes a formatter with its own deadline). Give a completed reply its
     // own bounded write window; a disconnected caller cannot undo that work.
-    let expiry = RequestDeadline::start(&clock, &sender, address);
     let mut bytes = [0; MAX_FRAME];
     let frame = encode_reply(&mut bytes, &reply).map_err(io::Error::other)?;
-    tokio::select! {
-        biased;
-        _ = expiry.notice.notified() => (),
-        _ = stream.write_all(frame) => (),
-    }
+    let _ = clock.timeout(RPC_BUDGET, stream.write_all(frame)).await;
     Ok(())
 }
 

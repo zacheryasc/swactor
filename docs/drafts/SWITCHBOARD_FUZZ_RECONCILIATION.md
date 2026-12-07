@@ -207,7 +207,7 @@ These failures were observed on earlier binaries. This review does **not** estab
 
 ### Q02 — P2 platform prerequisite: native Windows build instructions need a viable route
 
-**Historical evidence:** the README at review time instructed native Windows `cargo build`. The repository [.cargo/config.toml](../../.cargo/config.toml#L4) installs a Python rustc wrapper that [unconditionally imports Unix-only `fcntl`](../../tools/actor-control-flow-lint/rustc-wrapper.py#L6). This build infrastructure conflicted with that route; it was not proof of a Windows runtime defect. The [current Windows qualification guide](../../apps/switchboard/TESTING.md#native-windows) documents the cross-build route.
+**Historical evidence:** the README at review time instructed native Windows `cargo build`. The repository [.cargo/config.toml](../../.cargo/config.toml#L4) installs a Python rustc wrapper that [unconditionally imports Unix-only `fcntl`](../../tools/actor-control-flow-lint/workspace-rustc.py#L6). This build infrastructure conflicted with that route; it was not proof of a Windows runtime defect. The [current Windows qualification guide](../../apps/switchboard/TESTING.md#native-windows) documents the cross-build route.
 
 **Reconcile:** either provide a genuinely supported native build with equivalent architecture-policy enforcement, or document the tested Linux cross-build/copy/native-execution workflow for both executables. Prefer an honest tested delivery route over expanding platform scope just to repair a command example. Do not recommend silently disabling the policy wrapper.
 

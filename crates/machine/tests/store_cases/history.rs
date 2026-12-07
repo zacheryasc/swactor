@@ -565,7 +565,7 @@ fn observe_coverage(
     }
 }
 
-fn campaign(faulted: bool, engine: &driver::EngineFactory) {
+fn campaign(faulted: bool) {
     use driver::Driver;
     let histories = match std::env::var("SWACTOR_MACHINE_HISTORY_CASES") {
         Ok(value) => value
@@ -587,7 +587,7 @@ fn campaign(faulted: bool, engine: &driver::EngineFactory) {
         let keys = std::array::from_fn(|i| ((start + stride * i) % KEYS) as Key);
         let scripted = prefix(keys, history % 3, faulted);
         let no_bias = history % 8 == 0;
-        let mut driver = Driver::new(engine);
+        let mut driver = Driver::new();
         let mut oracle = Reference::new();
         let mut previous = driver.snapshot();
         assert_eq!(previous, oracle.view);
@@ -628,7 +628,7 @@ fn campaign(faulted: bool, engine: &driver::EngineFactory) {
         );
         drop(driver);
         if !samples.is_empty() {
-            let mut replay = Driver::new(engine);
+            let mut replay = Driver::new();
             for (step, (action, recorded)) in trace.iter().copied().zip(samples).enumerate() {
                 assert_eq!(
                     replay.apply(action),
@@ -692,18 +692,10 @@ fn campaign(faulted: bool, engine: &driver::EngineFactory) {
 
 #[test]
 fn m01_m15_seeded_strict_service_histories() {
-    campaign(false, &|| {
-        let (engine, clock) = driver::stepping_engine();
-        let tasks = engine.task_spawner();
-        (engine, clock, tasks)
-    });
+    campaign(false);
 }
 
 #[test]
 fn m01_m15_seeded_faulted_service_histories() {
-    campaign(true, &|| {
-        let (engine, clock) = driver::stepping_engine();
-        let tasks = engine.task_spawner();
-        (engine, clock, tasks)
-    });
+    campaign(true);
 }

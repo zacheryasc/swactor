@@ -2,7 +2,7 @@
 profile-hint-mostly-unused = true
 
 [build]
-rustc-workspace-wrapper = "tools/actor-control-flow-lint/rustc-wrapper.py"
+rustc-workspace-wrapper = "tools/actor-control-flow-lint/workspace-rustc.py"
 
 [alias]
 xtask = "run --package xtask --"

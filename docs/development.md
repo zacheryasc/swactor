@@ -73,6 +73,22 @@ cargo lint              # compiler-enforced architecture and timeout policy
 cargo xtask test          # see `cargo xtask --help`
 ```
 
+`cargo lint` runs the actor-policy compiler and Clippy separately over the
+host workspace, including all targets and features. Policy changes invalidate
+the affected workspace compilations; no clean build is necessary.
+
+To review one package's task submissions, blocking work, actor timers, and
+approved timing exceptions, request compiler notes with source locations:
+
+```sh
+MYELIN_ACTOR_LINT_TRACE=audit:switchboard cargo check -p switchboard --all-features
+```
+
+Review who *decides*, not just who schedules. An I/O adapter can perform a
+bounded operation and report its outcome; an actor owns the next lifecycle
+transition. Register external deadlines at concrete operations, not around
+arbitrary futures. Normal actor sends and transitions need no registry entry.
+
 ### CI gate and pre-push hook
 
 There is no hosted runner. The gate is a command that records what it ran:

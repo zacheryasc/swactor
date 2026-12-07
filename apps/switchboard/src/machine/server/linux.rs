@@ -27,60 +27,51 @@ impl Server {
         remaining: Duration,
         send: &mut SendStream,
     ) -> io::Result<()> {
-        let key = request.key;
-        let clock = self.deadlines.clock();
-        let deadline = clock.now().to_instant() + remaining;
-        let budget = Budget::from_remaining(clock, remaining);
-        let time_left = || deadline.saturating_duration_since(clock.now().to_instant());
-        let outcome = match request.operation {
-            Operation::Exec { id, argv } => {
-                match self
-                    .timed(remaining, start_exec(member, budget, id, argv))
-                    .await?
-                {
-                    Ok(ticket) => return self.stream_exec(send, key, ticket, time_left()).await,
-                    Err(error) => Err(error),
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let deadline = self.clock.now().to_instant() + remaining;
+        let budget = Budget::from_remaining(&self.clock, remaining);
+        // Only the initial QUIC reply is leased. An acknowledged Exec keeps
+        // streaming until the guest exits or this peer disconnects.
+        let stream = self
+            .clock
+            .timeout(remaining, async {
+                let key = request.key;
+                let (outcome, stream) = match request.operation {
+                    Operation::Exec { id, argv } => {
+                        match start_exec(member, budget, id, argv).await {
+                            Ok(ticket) => {
+                                let exec = ticket.id();
+                                let identity = ExecKey {
+                                    request: key,
+                                    id: exec.instance_id.0,
+                                    epoch: exec.owner_epoch,
+                                    sequence: exec.sequence,
+                                };
+                                let ack = Outcome::Exec {
+                                    id: identity.id,
+                                    epoch: identity.epoch,
+                                    sequence: identity.sequence,
+                                };
+                                (Ok(ack), Some((ticket, identity)))
+                            }
+                            Err(error) => (Err(error), None),
+                        }
+                    }
+                    op => (dispatch_control(member, budget, op).await, None),
+                };
+                if self.clock.now().to_instant() >= deadline {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
-            }
-            operation => {
-                self.timed(remaining, dispatch_control(member, budget, operation))
-                    .await?
-            }
+                self.reply(send, key, outcome).await?;
+                Ok(stream)
+            })
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        let Some((mut ticket, identity)) = stream else {
+            return Ok(());
         };
-        self.timed(time_left(), self.reply(send, key, outcome))
-            .await?
-    }
-
-    async fn stream_exec(
-        &self,
-        send: &mut SendStream,
-        key: wire::Key,
-        mut ticket: ExecTicket,
-        remaining: Duration,
-    ) -> io::Result<()> {
-        let exec = ticket.id();
-        let id = exec.instance_id.0;
-        let epoch = exec.owner_epoch;
-        let sequence = exec.sequence;
-        let identity = ExecKey {
-            request: key,
-            id,
-            epoch,
-            sequence,
-        };
-        self.timed(
-            remaining,
-            self.reply(
-                send,
-                key,
-                Ok(Outcome::Exec {
-                    id,
-                    epoch,
-                    sequence,
-                }),
-            ),
-        )
-        .await??;
         loop {
             match ticket.next().await.map_err(io::Error::other)? {
                 Some(ExecEvent::Output(frame)) => {
@@ -103,17 +94,6 @@ impl Server {
                 }
             }
         }
-    }
-
-    async fn timed<T>(
-        &self,
-        remaining: Duration,
-        operation: impl Future<Output = T>,
-    ) -> io::Result<T> {
-        self.deadlines
-            .within(remaining, operation)
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))
     }
 }
 

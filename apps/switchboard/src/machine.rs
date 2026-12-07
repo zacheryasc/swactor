@@ -6,12 +6,10 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 mod client;
-mod deadlines;
 mod server;
 pub mod wire;
 
 pub use client::{Call, Client, Exec};
-pub use deadlines::{Deadlines, Expired};
 pub use server::Server;
 
 const MAX_BUDGET: Duration = Duration::from_secs(60);

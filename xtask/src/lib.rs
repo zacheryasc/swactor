@@ -267,23 +267,36 @@ fn lint_ok() -> bool {
         return false;
     }
 
-    let mut clippy = cargo_command();
-    clippy.args([
-        "clippy",
-        "--locked",
-        "--workspace",
-        "--all-targets",
-        "--all-features",
-        "--keep-going",
-    ]);
-    match swactor_process::command_status(&mut clippy) {
-        Ok(status) if status.success() => true,
-        Ok(_) => false,
-        Err(error) => {
-            eprintln!("Failed to execute cargo clippy: {error}");
-            false
+    let root = workspace_root();
+    // Clippy installs its own RUSTC_WORKSPACE_WRAPPER; it cannot run the
+    // actor driver. Check the real workspace with each driver independently.
+    for driver in ["check", "clippy"] {
+        let mut command = cargo_command();
+        command.current_dir(&root).args([
+            driver,
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--keep-going",
+        ]);
+        if driver == "check" {
+            command.env(
+                "RUSTC_WORKSPACE_WRAPPER",
+                root.join("tools/actor-control-flow-lint/workspace-rustc.py"),
+            );
+        }
+        println!("\n=== workspace {driver} ===");
+        match swactor_process::command_status(&mut command) {
+            Ok(status) if status.success() => (),
+            Ok(_) => return false,
+            Err(error) => {
+                eprintln!("Failed to execute cargo {driver}: {error}");
+                return false;
+            }
         }
     }
+    true
 }
 
 fn exit_code(ok: bool) -> ExitCode {

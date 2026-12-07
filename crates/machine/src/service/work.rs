@@ -5,13 +5,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use super::{ExecEnd, ExecFrame, ExecId, Limits, ServiceError, channel_error};
+use super::{Event, ExecEnd, ExecFrame, ExecId, Limits, Route, ServiceError, reserve};
 use crate::model::Allocation;
 use crate::store::{
     CleanupIntent, CleanupResult, Instance, InstanceId, Metadata, OwnedResources, Readiness,
     RootfsGeneration, SetupIntent, SetupResult, StoreId,
 };
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 /// One native owner per lane. Workers never need to wait for space to report
 /// completion; their result slot was acquired before dispatch.
@@ -24,26 +24,18 @@ pub struct NativeWork {
 
 pub(super) struct Ports {
     pub fence: mpsc::Sender<FenceWork>,
-    pub fence_result: mpsc::Sender<FenceResult>,
-    pub fenced: mpsc::Receiver<FenceResult>,
     pub setup: mpsc::Sender<SetupWork>,
     pub cleanup: mpsc::Sender<CleanupWork>,
     pub exec: mpsc::Sender<ExecWork>,
-    pub completed: mpsc::Sender<Completion>,
-    pub results: mpsc::Receiver<Completion>,
-    pub init: mpsc::Sender<Completion>,
-    pub liveness: mpsc::Receiver<Completion>,
-    pub wake: Arc<Notify>,
+    pub completed: Arc<Semaphore>,
+    pub init: Arc<Semaphore>,
 }
 
-pub(super) fn ports(limits: Limits, wake: &Arc<Notify>) -> (NativeWork, Ports) {
+pub(super) fn ports(limits: Limits) -> (NativeWork, Ports) {
     let (fence, fence_rx) = mpsc::channel(1);
-    let (fence_result, fenced) = mpsc::channel(1);
     let (setup, setup_rx) = mpsc::channel(limits.setup);
     let (cleanup, cleanup_rx) = mpsc::channel(limits.cleanup);
     let (exec, exec_rx) = mpsc::channel(limits.exec);
-    let (completed, results) = mpsc::channel(limits.setup + limits.cleanup + limits.exec);
-    let (init, liveness) = mpsc::channel(limits.instances);
     (
         NativeWork {
             fence: fence_rx,
@@ -53,16 +45,11 @@ pub(super) fn ports(limits: Limits, wake: &Arc<Notify>) -> (NativeWork, Ports) {
         },
         Ports {
             fence,
-            fence_result,
-            fenced,
             setup,
             cleanup,
             exec,
-            completed,
-            results,
-            init,
-            liveness,
-            wake: wake.clone(),
+            completed: Arc::new(Semaphore::new(limits.setup + limits.cleanup + limits.exec)),
+            init: Arc::new(Semaphore::new(limits.instances)),
         },
     )
 }
@@ -72,8 +59,7 @@ pub(super) fn ports(limits: Limits, wake: &Arc<Notify>) -> (NativeWork, Ports) {
 /// store/epoch, and inventory checked for unbound or foreign objects.
 pub struct FenceWork {
     metadata: Metadata,
-    permit: Option<mpsc::OwnedPermit<FenceResult>>,
-    wake: Arc<Notify>,
+    route: Option<Route>,
 }
 
 pub(super) enum FenceResult {
@@ -86,15 +72,10 @@ pub(super) enum FenceResult {
 }
 
 impl FenceWork {
-    pub(super) fn new(
-        metadata: Metadata,
-        permit: mpsc::OwnedPermit<FenceResult>,
-        wake: Arc<Notify>,
-    ) -> Self {
+    pub(super) fn new(metadata: Metadata, route: Route) -> Self {
         Self {
             metadata,
-            permit: Some(permit),
-            wake,
+            route: Some(route),
         }
     }
 
@@ -117,16 +98,16 @@ impl FenceWork {
     }
 
     fn send(&mut self, result: FenceResult) {
-        if let Some(permit) = self.permit.take() {
-            permit.send(result);
-            self.wake.notify_one();
+        if let Some(route) = self.route.take() {
+            // Only the single outstanding fence can return a receipt.
+            let _ = route.send(Event::Fenced(result), None);
         }
     }
 }
 
 impl Drop for FenceWork {
     fn drop(&mut self) {
-        if self.permit.is_some() {
+        if self.route.is_some() {
             self.send(FenceResult::Failed(
                 "native fence owner lost before acknowledgment".into(),
             ));
@@ -152,20 +133,17 @@ pub(super) enum Completion {
 }
 
 pub(super) struct Slot {
-    permit: Option<mpsc::OwnedPermit<Completion>>,
-    wake: Arc<Notify>,
+    permit: Option<OwnedSemaphorePermit>,
+    route: Route,
     lost: Option<Completion>,
 }
 
 impl Slot {
-    pub fn reserve(
-        lane: &mpsc::Sender<Completion>,
-        wake: &Arc<Notify>,
-    ) -> Result<Self, ServiceError> {
-        let permit = lane.clone().try_reserve_owned().map_err(channel_error)?;
+    pub fn reserve(lane: &Arc<Semaphore>, route: &Route) -> Result<Self, ServiceError> {
+        let permit = reserve(lane)?;
         Ok(Self {
             permit: Some(permit),
-            wake: wake.clone(),
+            route: route.clone(),
             lost: None,
         })
     }
@@ -177,8 +155,7 @@ impl Slot {
 
     fn send(&mut self, result: Completion) {
         if let Some(permit) = self.permit.take() {
-            permit.send(result);
-            self.wake.notify_one();
+            let _ = self.route.send(Event::Completed(result), permit);
         }
     }
 }

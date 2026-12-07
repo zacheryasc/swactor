@@ -3,14 +3,11 @@
 
 use std::fs::File;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-use swactor::actor::{ActorAddress, ActorInterface, Ctx};
-use swactor::runtime::{ExternalSender, Runtime};
-use swactor_engine::{ActorTimer, EngineHandle};
+use swactor_engine::EngineHandle;
 use swactor_process::{ProcessOutput, ProcessOutputStream, ProcessStdin, spawn_process_stream};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 
 use super::host::{Diagnostic, Host, cgroup, workspace};
 use crate::model::StoreId;
@@ -191,17 +188,6 @@ fn prepare_workspace(
         .map_err(|error| Diagnostic::new("workspace", error))
 }
 
-struct DeadlineSignals;
-
-impl ActorInterface for DeadlineSignals {
-    type Incoming = Arc<Notify>;
-    type Response = ();
-
-    fn handle(&mut self, _ctx: &Ctx<'_>, expiry: Arc<Notify>) {
-        expiry.notify_one();
-    }
-}
-
 /// Installation timing. Only startup, cancellation and post-leader drainage
 /// are timed; there is no command runtime deadline.
 #[derive(Clone, Copy, Debug)]
@@ -216,17 +202,11 @@ pub struct ExecTiming {
 #[derive(Clone)]
 pub struct Launcher {
     clock: EngineHandle,
-    expiry: ActorAddress,
-    sender: ExternalSender,
     timing: ExecTiming,
 }
 
 impl Launcher {
-    pub fn new(
-        runtime: &Runtime,
-        clock: &EngineHandle,
-        timing: ExecTiming,
-    ) -> Result<Self, Diagnostic> {
+    pub fn new(clock: &EngineHandle, timing: ExecTiming) -> Result<Self, Diagnostic> {
         if [
             timing.startup,
             timing.cancellation_grace,
@@ -242,13 +222,8 @@ impl Launcher {
                 "startup, cancellation grace and drain limits must be positive u32 milliseconds",
             ));
         }
-        let expiry = runtime
-            .spawn(DeadlineSignals)
-            .map_err(|error| launch_error(format_args!("start launch timer actor: {error:?}")))?;
         Ok(Self {
             clock: clock.clone(),
-            expiry,
-            sender: runtime.create_sender(),
             timing,
         })
     }
@@ -268,7 +243,6 @@ impl Launcher {
             }
             let spec = prepared.pins.spec(prepared.identity, self.timing)?;
             let session = init::Session::new(prepared.identity).map_err(launch_error)?;
-            let deadline = self.deadline(budget);
             #[cfg(feature = "fixture")]
             crate::linux::fixture::launch_gate();
             let (output, input) = spawn_process_stream(&self.clock.blocking_work_sender(), spec)
@@ -278,7 +252,7 @@ impl Launcher {
                 input,
                 session,
                 prepared,
-                deadline,
+                budget,
                 launcher: self.clone(),
                 helper_pid: None,
                 diagnostic: Vec::new(),
@@ -289,50 +263,6 @@ impl Launcher {
             resources,
         })
     }
-
-    pub(super) async fn pause(&self, duration: Duration) {
-        let budget = Budget::from_remaining(&self.clock, duration).expect("bounded launch pause");
-        let deadline = self.deadline(budget);
-        deadline.expiry.notified().await;
-    }
-
-    fn deadline(&self, budget: Budget) -> StartDeadline {
-        let expiry = Arc::new(Notify::new());
-        let timer = self.clock.send_after(
-            budget.remaining(&self.clock),
-            self.sender.clone(),
-            self.expiry,
-            expiry.clone(),
-        );
-        StartDeadline {
-            clock: self.clock.clone(),
-            budget,
-            expiry,
-            timer,
-        }
-    }
-}
-
-struct StartDeadline {
-    clock: EngineHandle,
-    budget: Budget,
-    expiry: Arc<Notify>,
-    timer: ActorTimer,
-}
-
-impl StartDeadline {
-    fn check(&self) -> Result<(), Diagnostic> {
-        if self.budget.remaining(&self.clock).is_zero() {
-            return Err(launch_error("startup budget elapsed before init Ready"));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for StartDeadline {
-    fn drop(&mut self) {
-        self.timer.cancel();
-    }
 }
 
 pub struct Starting {
@@ -341,7 +271,7 @@ pub struct Starting {
     input: ProcessStdin,
     session: init::Session,
     prepared: Prepared,
-    deadline: StartDeadline,
+    budget: Budget,
     launcher: Launcher,
     helper_pid: Option<u32>,
     diagnostic: Vec<u8>,
@@ -403,12 +333,13 @@ impl Starting {
                 init::SupervisorFrame::Hello(self.prepared.identity),
             )
             .map_err(launch_error)?;
-        self.deadline.check()?;
-        let hello_write = tokio::select! {
-            biased;
-            _ = self.deadline.expiry.notified() => return Err(launch_error("startup budget elapsed writing init Hello")),
-            write = self.input.write_all(frame.into()) => write,
-        };
+        let remaining = self.startup_remaining()?;
+        let hello_write = self
+            .launcher
+            .clock
+            .timeout(remaining, self.input.write_all(frame.into()))
+            .await
+            .map_err(|_| launch_error("startup budget elapsed writing init Hello"))?;
         // Startup accepts one Ready. The accepted frame completes the handshake
         // even when a duplicate Ready is still incomplete in the same read: the
         // trailing bytes are handed to the Exec reader, which ignores a valid
@@ -438,14 +369,23 @@ impl Starting {
         }
     }
 
+    fn startup_remaining(&self) -> Result<Duration, Diagnostic> {
+        let remaining = self.budget.remaining(&self.launcher.clock);
+        if remaining.is_zero() {
+            return Err(launch_error("startup budget elapsed before init Ready"));
+        }
+        Ok(remaining)
+    }
+
     async fn next(&mut self) -> Result<ProcessOutput, Diagnostic> {
-        self.deadline.check()?;
-        let result = tokio::select! {
-            biased;
-            _ = self.deadline.expiry.notified() => return Err(launch_error("startup budget elapsed before init Ready")),
-            event = self.output.recv() => event,
-        };
-        self.deadline.check()?;
+        let remaining = self.startup_remaining()?;
+        let result = self
+            .launcher
+            .clock
+            .timeout(remaining, self.output.recv())
+            .await
+            .map_err(|_| launch_error("startup budget elapsed before init Ready"))?;
+        self.startup_remaining()?;
         result.ok_or_else(|| launch_error("launcher closed before init Ready"))
     }
 

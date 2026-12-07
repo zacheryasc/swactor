@@ -181,7 +181,7 @@ pub(super) async fn contract(
     );
     let quiet = browser
         .clock
-        .within(CALL, async {
+        .fuse(CALL, async {
             let response = open(browser, headers, &direct, &[PROBE, "quiet"]).await;
             let ready = marker.with_file_name("quiet-ready");
             while !ready.exists() {
@@ -191,10 +191,7 @@ pub(super) async fn contract(
         })
         .await
         .expect("quiet Exec did not reach the guest");
-    let _ = browser
-        .clock
-        .within(Duration::from_millis(5250), std::future::pending::<()>())
-        .await;
+    browser.clock.pause(Duration::from_millis(5250)).await;
     let status = browser
         .request("GET", &instance, headers, None)
         .await
@@ -274,7 +271,7 @@ async fn open(
 async fn run(browser: &Browser<'_>, headers: &HeaderMap, route: &str, argv: &[&str]) -> ExecOutput {
     let result = browser
         .clock
-        .within(HTTP_CALL, async {
+        .fuse(HTTP_CALL, async {
             open(browser, headers, route, argv).await.finish().await
         })
         .await
@@ -295,7 +292,7 @@ async fn wait_idle(
 ) {
     browser
         .clock
-        .within(CALL, async {
+        .fuse(CALL, async {
             loop {
                 let status = browser.request("GET", route, headers, None).await.json(200);
                 assert_eq!(status["node"], node.to_string());
@@ -399,7 +396,7 @@ async fn before_ack(
     };
     let (response, request) = browser
         .clock
-        .within(HTTP_CALL, async {
+        .fuse(HTTP_CALL, async {
             tokio::join!(
                 browser.request("POST", &route, headers, Some(&body)),
                 relay_once
@@ -577,7 +574,7 @@ async fn after_ack(
     };
     let (output, (request, (stdout, stderr))) = browser
         .clock
-        .within(HTTP_CALL, async { tokio::join!(caller, relay_once) })
+        .fuse(HTTP_CALL, async { tokio::join!(caller, relay_once) })
         .await
         .unwrap_or_else(|_| {
             panic!("fixture did not complete Exec stream cut {cut:?}, stderr_first={stderr_first}")

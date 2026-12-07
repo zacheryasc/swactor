@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use swactor::actor::{ActorAddress, ActorInterface, Ctx};
 use swactor::runtime::Runtime;
-use swactor_engine::{EngineHandle, TaskSpawner};
+use swactor_engine::{ActorTimer, EngineHandle, TaskSpawner};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::host::{Diagnostic, Host, cgroup, workspace};
@@ -75,9 +76,10 @@ impl Member {
         let held = ledger
             .recovery_resources(&config.host.workspace_pool)
             .map_err(|failure| Diagnostic::new("ledger", failure))?;
-        let launcher = Launcher::new(runtime, clock, TIMING)?;
-        let (service, work, owner) = Service::start(clock, tasks, ledger, None, Limits::default())
-            .map_err(|failure| error(&failure))?;
+        let launcher = Launcher::new(clock, TIMING)?;
+        let (service, work, owner) =
+            Service::start(runtime, clock, ledger, None, Limits::default())
+                .map_err(|failure| error(&failure))?;
         let (stop, stopping) = watch::channel(false);
         let (done, joined) = oneshot::channel();
         let state = Arc::new(Native {
@@ -96,7 +98,11 @@ impl Member {
             let _ = done.send(());
         });
         Ok(Self {
-            control: MemberControl { state, service },
+            control: MemberControl {
+                state,
+                service,
+                runtime: runtime.clone(),
+            },
             owner,
             stop,
             joined,
@@ -135,6 +141,54 @@ impl Member {
 pub struct MemberControl {
     state: Arc<Native>,
     service: Service,
+    runtime: Runtime,
+}
+
+type RefreshResult = Result<HostStatus, ServiceError>;
+
+#[derive(Clone)]
+enum RefreshEvent {
+    ProbeReturned,
+    CallerDeadline,
+}
+
+// The actor address identifies this caller, not the native probe. Timing out
+// the reply never retracts an admitted probe or settles a workspace fence.
+struct RefreshReply {
+    probe: oneshot::Receiver<RefreshResult>,
+    reply: Option<oneshot::Sender<RefreshResult>>,
+}
+
+impl ActorInterface for RefreshReply {
+    type Incoming = RefreshEvent;
+    type Response = ();
+
+    fn handle(&mut self, ctx: &Ctx<'_>, event: RefreshEvent) {
+        if let Some(reply) = self.reply.take() {
+            let decision = match event {
+                RefreshEvent::ProbeReturned => self
+                    .probe
+                    .try_recv()
+                    .expect("probe deposited before delivery"),
+                RefreshEvent::CallerDeadline => Err(ServiceError::Deadline),
+            };
+            let _ = reply.send(decision);
+        }
+        ctx.stop_self();
+    }
+}
+
+struct PendingRefresh<'a> {
+    runtime: &'a Runtime,
+    actor: ActorAddress,
+    deadline: ActorTimer,
+}
+
+impl Drop for PendingRefresh<'_> {
+    fn drop(&mut self) {
+        self.deadline.cancel();
+        let _ = self.runtime.stop_actor(self.actor);
+    }
 }
 
 impl MemberControl {
@@ -147,6 +201,26 @@ impl MemberControl {
     }
 
     pub async fn refresh(&self, budget: Budget) -> Result<HostStatus, ServiceError> {
+        let (returned, probe) = oneshot::channel();
+        let (reply, mut decision) = oneshot::channel();
+        let actor = self
+            .runtime
+            .spawn(RefreshReply {
+                probe,
+                reply: Some(reply),
+            })
+            .map_err(|_| ServiceError::Unavailable)?;
+        let sender = self.runtime.create_sender();
+        let _pending = PendingRefresh {
+            actor,
+            runtime: &self.runtime,
+            deadline: self.state.clock.send_after(
+                budget.remaining(&self.state.clock),
+                sender.clone(),
+                actor,
+                RefreshEvent::CallerDeadline,
+            ),
+        };
         let mut recovery = self.service.recovery();
         let refresh = async {
             if !matches!(*recovery.borrow(), Recovery::Fenced { .. }) {
@@ -167,9 +241,14 @@ impl MemberControl {
         };
         tokio::select! {
             biased;
-            result = refresh => result,
-            _ = self.state.launcher.pause(budget.remaining(&self.state.clock)) => Err(ServiceError::Deadline),
+            result = refresh => {
+                let _ = returned.send(result);
+                let _ = sender.send_to(actor, RefreshEvent::ProbeReturned);
+                decision.await
+            }
+            result = &mut decision => result,
         }
+        .map_err(|_| ServiceError::Unavailable)?
     }
 }
 
@@ -385,7 +464,7 @@ impl Native {
             }
             tokio::select! {
                 _ = stop_requested(stopping) => return Err(Diagnostic::new("startup", "member is stopping")),
-                _ = self.launcher.pause(remaining.min(FENCE_RETRY)) => {}
+                _ = self.clock.timer(remaining.min(FENCE_RETRY)) => {}
             }
         }
         let host = self.host.clone();

@@ -18,12 +18,13 @@ fn only_the_enrolled_peer_reaches_matrix_and_revocation_closes_live_streams() ->
     let clock = engine.handle();
     let service_tasks = tasks.clone();
     run_task(tasks, async move {
-        io_deadline(
-            &clock,
-            Duration::from_secs(12),
-            scenario(&runtime, &clock, service_tasks),
-        )
-        .await?
+        clock
+            .timeout(
+                Duration::from_secs(12),
+                scenario(&runtime, &clock, service_tasks),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("Matrix revocation scenario timed out"))?
     })
 }
 
@@ -40,13 +41,12 @@ async fn scenario(runtime: &Runtime, clock: &EngineHandle, tasks: TaskSpawner) -
     let guests = read_guests(&allow.0).await?;
     let matrix = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, matrix.local_addr()?.port());
-    let (_timer, reload) = allowlist_reloads(runtime, clock)?;
     let serving = serve(
         server,
         target,
         allow.0.clone(),
         guests,
-        reload,
+        runtime.clone(),
         clock.clone(),
         tasks.clone(),
     );
@@ -65,7 +65,8 @@ async fn scenario(runtime: &Runtime, clock: &EngineHandle, tasks: TaskSpawner) -
             .is_err()
     );
     assert!(
-        io_deadline(clock, Duration::from_millis(100), matrix.accept())
+        clock
+            .timeout(Duration::from_millis(100), matrix.accept())
             .await
             .is_err()
     );
