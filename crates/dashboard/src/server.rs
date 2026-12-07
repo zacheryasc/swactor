@@ -329,7 +329,10 @@ async fn view_snapshot(
             None => (StatusCode::NOT_FOUND, "unknown dashboard detail").into_response(),
         };
     }
-    match state.views.snapshot(&path, query.as_deref().unwrap_or_default()) {
+    match state
+        .views
+        .snapshot(&path, query.as_deref().unwrap_or_default())
+    {
         Some(snapshot) => Json(snapshot).into_response(),
         None => (StatusCode::NOT_FOUND, "unknown dashboard view").into_response(),
     }

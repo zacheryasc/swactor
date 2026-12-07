@@ -338,8 +338,8 @@ impl ControlPlaneView {
             let node = pending.or_else(|| state.streams.get(&stream))?;
             let mirror = (query_param(query, "hardware").as_deref() == Some("orchestrator")
                 && !node.is_orchestrator())
-                .then(|| state.streams.values().find(|n| n.is_orchestrator()))
-                .flatten();
+            .then(|| state.streams.values().find(|n| n.is_orchestrator()))
+            .flatten();
             let card = node_card(
                 node,
                 pending.is_some() || node.is_live(now),
@@ -381,12 +381,17 @@ impl FusedState {
         let mut provisioning: Vec<_> = self.provisioning.values().collect();
         let (mut live, mut stale): (Vec<_>, Vec<_>) =
             self.streams.values().partition(|node| node.is_live(now));
-        provisioning.sort_by(|a, b| (&a.stream.node, a.stream.life).cmp(&(&b.stream.node, b.stream.life)));
+        provisioning
+            .sort_by(|a, b| (&a.stream.node, a.stream.life).cmp(&(&b.stream.node, b.stream.life)));
         live.sort_by(|a, b| {
-            (!a.is_orchestrator(), &a.stream.node, a.stream.life)
-                .cmp(&(!b.is_orchestrator(), &b.stream.node, b.stream.life))
+            (!a.is_orchestrator(), &a.stream.node, a.stream.life).cmp(&(
+                !b.is_orchestrator(),
+                &b.stream.node,
+                b.stream.life,
+            ))
         });
-        stale.sort_by_key(|node| std::cmp::Reverse(duration_ms(now.duration_since(node.last_seen))));
+        stale
+            .sort_by_key(|node| std::cmp::Reverse(duration_ms(now.duration_since(node.last_seen))));
         stale.truncate(STALE_POOL_CAP);
         FusedSnapshot {
             totals: fused_totals(provisioning.len(), live.len(), stale.len()),
@@ -1095,7 +1100,10 @@ mod tests {
         let detail = view.detail_json("stream=7%2342").expect("pending detail");
         assert_eq!(detail["output"]["lines"], pending_card["output"]["lines"]);
         assert_eq!(detail["live"], true);
-        assert_eq!(view.overview_at(Instant::now())["provisioning"][0]["phase"], "requested");
+        assert_eq!(
+            view.overview_at(Instant::now())["provisioning"][0]["phase"],
+            "requested"
+        );
         {
             let mut state = view.state.write();
             state
@@ -1747,7 +1755,8 @@ mod tests {
                 event.payload = serde_json::to_vec(&json!({
                     "schema":"host.memory.v1","seq":tick,"sample_unix_ms":tick*1000,
                     "query_elapsed_ms":1,"total_bytes":8000,"used_bytes":1000+i,
-                })).unwrap();
+                }))
+                .unwrap();
                 view.ingest_at(&event, start + Duration::from_secs(tick));
             }
             event.channel = "proc.example.stdout".into();
@@ -1762,8 +1771,19 @@ mod tests {
         assert_eq!(overview["live"][0]["stream"]["node"], "node-2");
         assert_eq!(overview["stale"].as_array().unwrap().len(), 2);
         for pool in ["live", "stale"] {
-            for (card, summary) in full[pool].as_array().unwrap().iter().zip(overview[pool].as_array().unwrap()) {
-                for field in ["stream", "actor_summary", "live", "last_seen_ms_ago", "process"] {
+            for (card, summary) in full[pool]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(overview[pool].as_array().unwrap())
+            {
+                for field in [
+                    "stream",
+                    "actor_summary",
+                    "live",
+                    "last_seen_ms_ago",
+                    "process",
+                ] {
                     assert_eq!(summary[field], card[field]);
                 }
                 assert_eq!(card["history"].as_array().unwrap().len(), 30);
@@ -1778,13 +1798,20 @@ mod tests {
         }
         let focused = view.detail_at("stream=node-0%237", now).unwrap();
         assert_eq!(focused, full["stale"][0]);
-        let mirrored = view.detail_at("stream=node-0%237&hardware=orchestrator", now).unwrap();
+        let mirrored = view
+            .detail_at("stream=node-0%237&hardware=orchestrator", now)
+            .unwrap();
         assert_eq!(mirrored["memory"], full["live"][0]["memory"]);
         assert_eq!(mirrored["output"], focused["output"]);
         assert_eq!(mirrored["hardware_mirrored"], true);
         assert!(view.detail_at("stream=node-0%236", now).is_none());
         let size = |value: &Value| serde_json::to_vec(value).unwrap().len();
-        eprintln!("fleet JSON bytes: full={} overview={} selected={}", size(&full), size(&overview), size(&focused));
+        eprintln!(
+            "fleet JSON bytes: full={} overview={} selected={}",
+            size(&full),
+            size(&overview),
+            size(&focused)
+        );
         assert!(size(&overview) < size(&full) / 10);
     }
 

@@ -286,7 +286,10 @@ fn reentrant_terminate_cannot_overtake_committed_notifications() {
         reader.recv_record().unwrap(),
         Some((RecordKind::Data, b"published".to_vec()))
     );
-    assert_eq!(*source_events.0.lock(), [Ready, CapacityAvailable, Quiesced]);
+    assert_eq!(
+        *source_events.0.lock(),
+        [Ready, CapacityAvailable, Quiesced]
+    );
     assert_eq!(*sink_events.0.lock(), [Ready, DataAvailable, Quiesced]);
 }
 
@@ -369,7 +372,9 @@ fn reinstall_while_old_termination_is_delivering_quiescence() {
         .unwrap();
     resume.send(()).unwrap();
     worker.join().unwrap();
-    writer.send_record(RecordKind::Data, b"replacement").unwrap();
+    writer
+        .send_record(RecordKind::Data, b"replacement")
+        .unwrap();
     transport.source_progress(incarnation);
     assert_eq!(
         reader.recv_record().unwrap(),
@@ -379,7 +384,10 @@ fn reinstall_while_old_termination_is_delivering_quiescence() {
     transport.terminate(incarnation);
     assert_eq!(*old_source_events.0.lock(), [Ready, Quiesced]);
     assert_eq!(*old_sink_events.0.lock(), [Ready, Quiesced]);
-    assert_eq!(*source_events.0.lock(), [Ready, CapacityAvailable, Quiesced]);
+    assert_eq!(
+        *source_events.0.lock(),
+        [Ready, CapacityAvailable, Quiesced]
+    );
     assert_eq!(*sink_events.0.lock(), [Ready, DataAvailable, Quiesced]);
 }
 
