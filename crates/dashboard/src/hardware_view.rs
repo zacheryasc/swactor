@@ -280,11 +280,26 @@ impl NodeHardwareState {
 
     fn probe_errors(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
-            (HOST_CPU_CHANNEL, self.cpu.as_ref().and_then(|s| s.error.as_deref())),
-            (HOST_GPU_CHANNEL, self.gpu.as_ref().and_then(|s| s.error.as_deref())),
-            (HOST_MEMORY_CHANNEL, self.memory.as_ref().and_then(|s| s.error.as_deref())),
-            (HOST_NET_CHANNEL, self.net.as_ref().and_then(|s| s.error.as_deref())),
-            (HOST_STORAGE_CHANNEL, self.storage.as_ref().and_then(|s| s.error.as_deref())),
+            (
+                HOST_CPU_CHANNEL,
+                self.cpu.as_ref().and_then(|s| s.error.as_deref()),
+            ),
+            (
+                HOST_GPU_CHANNEL,
+                self.gpu.as_ref().and_then(|s| s.error.as_deref()),
+            ),
+            (
+                HOST_MEMORY_CHANNEL,
+                self.memory.as_ref().and_then(|s| s.error.as_deref()),
+            ),
+            (
+                HOST_NET_CHANNEL,
+                self.net.as_ref().and_then(|s| s.error.as_deref()),
+            ),
+            (
+                HOST_STORAGE_CHANNEL,
+                self.storage.as_ref().and_then(|s| s.error.as_deref()),
+            ),
         ]
         .into_iter()
         .filter_map(|(key, error)| Some((key, error?)))
@@ -292,7 +307,10 @@ impl NodeHardwareState {
 
     pub(crate) fn errors(&self) -> Vec<String> {
         let mut errors = self.decode_errors.values().cloned().collect::<Vec<_>>();
-        errors.extend(self.probe_errors().map(|(channel, error)| format!("{channel}: {error}")));
+        errors.extend(
+            self.probe_errors()
+                .map(|(channel, error)| format!("{channel}: {error}")),
+        );
         errors
     }
 }
