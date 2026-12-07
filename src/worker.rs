@@ -67,6 +67,88 @@ fn route_runtime_message(
     }
 }
 
+/// Park ingress by destination. Installing a spawn makes its FIFO runnable;
+/// items for uninstalled actors never consume retry budget.
+struct DeferredIngress<T> {
+    by_actor: AddrMap<VecDeque<T>>,
+    ready: VecDeque<ActorAddress>,
+    len: usize,
+    prefer_ready: bool,
+}
+
+impl<T> DeferredIngress<T> {
+    fn new() -> Self {
+        Self {
+            by_actor: HashMap::with_hasher(AddrBuildHasher),
+            ready: VecDeque::new(),
+            len: 0,
+            prefer_ready: false,
+        }
+    }
+
+    fn on_spawn(&mut self, actor: ActorAddress) {
+        if self.by_actor.contains_key(&actor) {
+            self.ready.push_back(actor);
+        }
+    }
+
+    fn dispatch_or_park(
+        &mut self,
+        pool: &mut ActorPool,
+        tc: &TickContext,
+        actor: Option<ActorAddress>,
+        item: T,
+        apply: impl FnOnce(&mut ActorPool, &TickContext, T),
+    ) {
+        if let Some(actor) = actor
+            && (self.by_actor.contains_key(&actor)
+                || (!pool.contains(&actor) && tc.worker_of(&actor) == Some(tc.worker_id())))
+        {
+            // Even after installation, newer items cannot overtake the FIFO.
+            self.by_actor.entry(actor).or_default().push_back(item);
+            self.len += 1;
+        } else {
+            apply(pool, tc, item);
+        }
+    }
+
+    fn drain(
+        &mut self,
+        pool: &mut ActorPool,
+        tc: &TickContext,
+        rx: &Receiver<T>,
+        target: impl Fn(&T) -> Option<ActorAddress>,
+        apply: impl Fn(&mut ActorPool, &TickContext, T),
+    ) -> bool {
+        let budget = tc.config.worker_ingress_budget;
+        let mut count = 0;
+        while budget == 0 || count < budget {
+            // Alternate fresh and runnable work, including across budget-one passes.
+            if (!self.prefer_ready || self.ready.is_empty())
+                && let Some(item) = rx.try_recv()
+            {
+                self.dispatch_or_park(pool, tc, target(&item), item, &apply);
+                self.prefer_ready = true;
+            } else if let Some(actor) = self.ready.pop_front() {
+                let queue = self.by_actor.get_mut(&actor).expect("runnable FIFO");
+                let item = queue.pop_front().expect("nonempty FIFO");
+                if queue.is_empty() {
+                    self.by_actor.remove(&actor);
+                } else {
+                    self.ready.push_back(actor);
+                }
+                self.len -= 1;
+                apply(pool, tc, item);
+                self.prefer_ready = false;
+            } else {
+                break;
+            }
+            count += 1;
+        }
+        count != 0
+    }
+}
+
 /// A worker owns a disjoint set of actors and processes them via [`Worker::try_tick`].
 ///
 /// Each worker is owned by exactly one execution host (a [`SingleThreadRuntime`]
@@ -90,11 +172,8 @@ pub struct Worker {
     /// True if the previous tick did work — ensures one full tick follows a productive
     /// tick so pending_local messages delivered to mailboxes get drained.
     has_backlog: bool,
-    /// Transfers whose address is mapped to this worker but whose spawn request
-    /// has not reached the pool yet.
-    deferred_transfers: VecDeque<Envelope>,
-    /// Targeted admin commands waiting for their mapped spawn to be installed.
-    deferred_admin: VecDeque<AdminCommand>,
+    deferred_transfers: DeferredIngress<Envelope>,
+    deferred_admin: DeferredIngress<AdminCommand>,
 }
 
 impl Worker {
@@ -119,8 +198,8 @@ impl Worker {
             last_census_snapshot: None,
             worker_ext: None,
             has_backlog: false,
-            deferred_transfers: VecDeque::new(),
-            deferred_admin: VecDeque::new(),
+            deferred_transfers: DeferredIngress::new(),
+            deferred_admin: DeferredIngress::new(),
         }
     }
 
@@ -128,9 +207,9 @@ impl Worker {
         self.has_backlog
             || !self.spawn_rx.is_empty()
             || !self.transfer_rx.is_empty()
-            || !self.deferred_transfers.is_empty()
+            || !self.deferred_transfers.ready.is_empty()
             || !self.admin_rx.is_empty()
-            || !self.deferred_admin.is_empty()
+            || !self.deferred_admin.ready.is_empty()
             || self
                 .worker_ext
                 .as_ref()
@@ -145,10 +224,10 @@ impl Worker {
         let wid = self.id;
         self.stats.count(&self.stats.ticks, 1);
         self.stats.record_queue_depths(
-            self.transfer_rx.len() + self.deferred_transfers.len(),
+            self.transfer_rx.len() + self.deferred_transfers.len,
             self.transfer_rx.overflow_len(),
             self.spawn_rx.len(),
-            self.admin_rx.len() + self.deferred_admin.len(),
+            self.admin_rx.len() + self.deferred_admin.len,
         );
 
         // Fast idle path: only the infrequent reconciliation census can be due.
@@ -200,28 +279,28 @@ impl Worker {
             &mut self.pool,
             &self.spawn_rx,
             &tc,
-            tc.config.worker_ingress_budget,
+            &mut self.deferred_transfers,
+            &mut self.deferred_admin,
         );
         let t1 = self.stats.control.start_timing();
 
-        // 2. Drain retained transfers first, then the transfer queue → deliver
-        // envelopes to actors or retain them until their mapped spawn installs.
-        did_work |= Self::drain_transfers(
+        // 2. Deliver transfer ingress, parking items for budget-delayed spawns.
+        did_work |= self.deferred_transfers.drain(
             &mut self.pool,
-            &self.transfer_rx,
-            &mut self.deferred_transfers,
             &tc,
-            tc.config.worker_ingress_budget,
+            &self.transfer_rx,
+            |envelope| Some(envelope.dest()),
+            Self::deliver_transfer,
         );
         let t2 = self.stats.control.start_timing();
 
         // 3. Drain admin queue → inspect or mutate worker-owned slots before handlers
-        did_work |= Self::drain_admin(
+        did_work |= self.deferred_admin.drain(
             &mut self.pool,
-            &self.admin_rx,
-            &mut self.deferred_admin,
             &tc,
-            tc.config.worker_ingress_budget,
+            &self.admin_rx,
+            Self::admin_target,
+            Self::apply_admin_command,
         );
 
         // 4. Fire per-worker extension (e.g., timers) → deliver before tick_all
@@ -280,7 +359,8 @@ impl Worker {
             &mut self.pool,
             &self.spawn_rx,
             &tc,
-            tc.config.worker_ingress_budget,
+            &mut self.deferred_transfers,
+            &mut self.deferred_admin,
         );
         let t4 = self.stats.control.start_timing();
 
@@ -290,11 +370,12 @@ impl Worker {
             did_work = true;
         }
         for (addr, msg) in pending {
-            Self::deliver_or_defer_transfer(
+            self.deferred_transfers.dispatch_or_park(
                 &mut self.pool,
                 &tc,
-                &mut self.deferred_transfers,
+                Some(addr),
                 Envelope::new(addr, msg),
+                Self::deliver_transfer,
             );
         }
 
@@ -462,12 +543,14 @@ impl Worker {
         pool: &mut ActorPool,
         spawn_rx: &Receiver<SpawnRequest>,
         tc: &TickContext,
-        budget: usize,
+        deferred_transfers: &mut DeferredIngress<Envelope>,
+        deferred_admin: &mut DeferredIngress<AdminCommand>,
     ) -> bool {
         let mut did_work = false;
         let mut count = 0usize;
         #[cfg(feature = "tracing")]
         let mut spawn_count: usize = 0;
+        let budget = tc.config.worker_ingress_budget;
         while let Some(mut req) = spawn_rx.try_recv() {
             if let Some(ext) = tc.extension {
                 req.env = ext.on_spawn(
@@ -477,6 +560,8 @@ impl Worker {
                     tc.created_at.elapsed().as_millis() as u64,
                 );
             }
+            deferred_transfers.on_spawn(req.addr);
+            deferred_admin.on_spawn(req.addr);
             pool.insert(req);
             #[cfg(feature = "tracing")]
             {
@@ -499,54 +584,8 @@ impl Worker {
         did_work
     }
 
-    fn deliver_or_defer_transfer(
-        pool: &mut ActorPool,
-        tc: &TickContext,
-        deferred: &mut VecDeque<Envelope>,
-        envelope: Envelope,
-    ) -> bool {
-        let dest = envelope.dest();
-        if pool.contains(&dest) {
-            pool.deliver(&dest, envelope.into_payload());
-            true
-        } else if tc.worker_of(&dest) == Some(tc.worker_id()) {
-            deferred.push_back(envelope);
-            false
-        } else {
-            true
-        }
-    }
-
-    fn drain_transfers(
-        pool: &mut ActorPool,
-        transfer_rx: &Receiver<Envelope>,
-        deferred: &mut VecDeque<Envelope>,
-        tc: &TickContext,
-        budget: usize,
-    ) -> bool {
-        let mut did_work = false;
-        let mut count = 0usize;
-
-        while budget == 0 || count < budget {
-            let Some(envelope) = deferred.pop_front() else {
-                break;
-            };
-            if Self::deliver_or_defer_transfer(pool, tc, deferred, envelope) {
-                did_work = true;
-            }
-            count += 1;
-        }
-
-        while budget == 0 || count < budget {
-            let Some(envelope) = transfer_rx.try_recv() else {
-                break;
-            };
-            did_work = true;
-            Self::deliver_or_defer_transfer(pool, tc, deferred, envelope);
-            count += 1;
-        }
-
-        did_work
+    fn deliver_transfer(pool: &mut ActorPool, _: &TickContext, envelope: Envelope) {
+        pool.deliver(&envelope.dest(), envelope.into_payload());
     }
 
     fn admin_target(cmd: &AdminCommand) -> Option<ActorAddress> {
@@ -559,59 +598,6 @@ impl Worker {
             | AdminCommand::SuspendActor { actor, .. }
             | AdminCommand::ResumeActor { actor, .. } => Some(*actor),
         }
-    }
-
-    fn should_defer_admin_command(pool: &ActorPool, tc: &TickContext, cmd: &AdminCommand) -> bool {
-        Self::admin_target(cmd).is_some_and(|actor| {
-            !pool.contains(&actor) && tc.worker_of(&actor) == Some(tc.worker_id())
-        })
-    }
-
-    fn apply_or_defer_admin_command(
-        pool: &mut ActorPool,
-        tc: &TickContext,
-        deferred: &mut VecDeque<AdminCommand>,
-        cmd: AdminCommand,
-    ) -> bool {
-        if Self::should_defer_admin_command(pool, tc, &cmd) {
-            deferred.push_back(cmd);
-            false
-        } else {
-            Self::apply_admin_command(pool, tc, cmd);
-            true
-        }
-    }
-
-    fn drain_admin(
-        pool: &mut ActorPool,
-        admin_rx: &Receiver<AdminCommand>,
-        deferred: &mut VecDeque<AdminCommand>,
-        tc: &TickContext,
-        budget: usize,
-    ) -> bool {
-        let mut did_work = false;
-        let mut count = 0usize;
-
-        while budget == 0 || count < budget {
-            let Some(cmd) = deferred.pop_front() else {
-                break;
-            };
-            if Self::apply_or_defer_admin_command(pool, tc, deferred, cmd) {
-                did_work = true;
-            }
-            count += 1;
-        }
-
-        while budget == 0 || count < budget {
-            let Some(cmd) = admin_rx.try_recv() else {
-                break;
-            };
-            did_work = true;
-            Self::apply_or_defer_admin_command(pool, tc, deferred, cmd);
-            count += 1;
-        }
-
-        did_work
     }
 
     fn send_admin_reply<T: crate::actor::Message>(
@@ -704,7 +690,7 @@ impl Worker {
     fn cleanup_dead_actors(
         pool: &mut ActorPool,
         worker_ext: &mut Option<Box<dyn WorkerExtension>>,
-        deferred_transfers: &mut VecDeque<Envelope>,
+        deferred_transfers: &mut DeferredIngress<Envelope>,
         tc: &TickContext,
     ) -> bool {
         let cleanup_pending: RefCell<Vec<(ActorAddress, Box<dyn Any + Send>)>> =
@@ -748,7 +734,13 @@ impl Worker {
 
         // Deliver any messages sent during on_stop callbacks.
         for (addr, msg) in cleanup_pending.into_inner() {
-            Self::deliver_or_defer_transfer(pool, tc, deferred_transfers, Envelope::new(addr, msg));
+            deferred_transfers.dispatch_or_park(
+                pool,
+                tc,
+                Some(addr),
+                Envelope::new(addr, msg),
+                Self::deliver_transfer,
+            );
         }
 
         // GC per-worker extension state for dead actors
