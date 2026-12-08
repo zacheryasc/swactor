@@ -193,12 +193,12 @@ impl Case {
                     ),
                 ));
             }
-            if step.from_phone != model.from_phone_names() {
+            if step.from_phone != model.incoming_names() {
                 return Err(Failure::model(
                     "exchange.from_phone",
                     format!(
                         "step {index}: expected From phone {:?}, observed {:?}",
-                        model.from_phone_names(),
+                        model.incoming_names(),
                         step.from_phone
                     ),
                 ));
@@ -358,7 +358,7 @@ impl Model {
         names
     }
 
-    fn from_phone_names(&self) -> Vec<String> {
+    fn incoming_names(&self) -> Vec<String> {
         let mut names: Vec<_> = self.from_phone.keys().cloned().collect();
         names.sort_unstable();
         names
