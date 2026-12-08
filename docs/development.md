@@ -170,6 +170,10 @@ IDs, execute the real components, and check independently modeled behavior:
   deterministic discarding substrate for queued-work cancellation. The native
   companion holds blocking and owned-I/O work behind gates while actor and
   supporting-task progress, shutdown, and post-drop joins are observed.
+- `apps/switchboard-files/src/fuzz_ir`: durable host claim/revoke state, the
+  real share directories and upload publication, record/body framing, a real
+  loopback host endpoint and phone client, and the Android UI/service contract
+  model. The default campaign is seconds; the exchange lane uses no relay.
 - `crates/data-plane/tests/fuzz_ir.rs`: Linux ring ownership under fail-fast
   opens, FIFO leases, fragmentation, cancellation, release and shutdown.
   Both lanes run all 243 five-step one-ring histories and fixed mixed-size

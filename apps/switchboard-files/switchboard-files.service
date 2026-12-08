@@ -1,0 +1,12 @@
+[Unit]
+Description=Swactor Files
+
+[Service]
+ExecStart=%h/.local/lib/switchboard-files/switchboard-files-host serve %h/.local/share/switchboard-files "%h/Swactor Files"
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
