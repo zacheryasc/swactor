@@ -60,7 +60,27 @@ with `zstd -9 -k target/switchboard-dist/switchboard`. Transfer the `.zst` and
 decompress it once with `zstd -d switchboard.zst`, then set the executable bit
 if needed. Switchboard runs the extracted executable, not the archive.
 
-On a Unix member, from that directory:
+### Linux
+
+On a new systemd member, from the directory containing `switchboard` and the
+pinned `bootstrap.json`:
+
+```sh
+chmod +x switchboard
+sudo ./switchboard install-service
+```
+
+This enables **Switchboard Remote Access** at boot. The pinned operator's
+shell, exec and file-copy requests run as host root; no remote `sudo` is
+needed. Share the device ID printed by setup with the operator.
+
+Use `sudo systemctl disable --now switchboard-remote-access.service` to turn
+off access, or `sudo /opt/switchboard-remote-access/switchboard uninstall-service`
+to remove the service and its identity.
+
+On Linux with another supervisor, run the member as root with `--host-admin`
+and a private `--state` directory. For an unprivileged member or a macOS
+member, run from the executable directory:
 
 ```sh
 chmod +x switchboard
@@ -201,17 +221,21 @@ copies.
 A daemon allows eight active copies at a time. A copy that stops making
 stream progress for 30 seconds times out without closing other sessions.
 
-On Linux, both commands require `/usr/bin/bwrap` (Bubblewrap) and a host that
-allows the member account to create user and PID namespaces. Install Bubblewrap
-on the member, not the operator. If containment cannot start, the request fails
-without running the command. Container installations also need the host policy
-to permit those namespaces; installing the package alone is not enough.
+On Linux, unprivileged and default foreground members use `/usr/bin/bwrap`
+for shell and exec. They need a host that allows the member account to create
+user and PID namespaces. Installed root members use the host namespaces instead.
+If containment cannot start, the request fails without running the command.
+Container installations also need host policy to permit those namespaces.
 
-Each Linux shell or exec has its own PID namespace and `/proc`. Its descendants
-are stopped on cleanup, including when the member daemon is killed. PIDs printed
-by commands are namespace-local. This is process-lifetime containment, not file,
+Each contained Linux shell or exec has its own PID namespace and `/proc`.
+Its descendants stop on cleanup, including when the member daemon is killed.
+PIDs printed by commands are namespace-local. This is process-lifetime containment, not file,
 network, CPU, or memory isolation: commands retain the member account's file and
 network permissions, and Switchboard does not set per-session resource quotas.
+
+Root member sessions use normal process-group and terminal cleanup. If a
+command deliberately detaches from its session, systemd still owns it until
+it exits or the member service stops.
 
 Repeated sessions can reuse an authenticated connection to an upgraded Linux
 member. Each command still starts a new session; cancelling it does not close

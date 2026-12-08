@@ -38,6 +38,8 @@ mod cluster;
 mod file_copy;
 mod generation;
 mod lifecycle;
+#[cfg(all(not(test), target_os = "linux"))]
+mod linux_service;
 mod live_publication;
 #[cfg(any(not(test), unix))]
 mod local_control;
@@ -147,6 +149,12 @@ const WINDOWS_HELP: &str = "\n\nWindows service (run as Administrator):\n\
   install-service          Install and start Switchboard Remote Access as LocalSystem\n\
   uninstall-service        Stop and remove the service and its identity";
 
+#[cfg(all(not(test), target_os = "linux"))]
+const LINUX_HELP: &str = "\n\nLinux admin access:\n\
+  install-service          Install and start the root member on systemd (run as root)\n\
+  uninstall-service        Stop and remove the installed root member and its identity\n\
+  --host-admin              Run a root member in the host namespaces";
+
 #[cfg(all(not(test), feature = "machine", target_os = "linux"))]
 const MACHINE_HELP: &str = "\n\nMachine (opt-in):\n\
   machine-install DIR      Install an empty machine ledger as the unprivileged member\n\
@@ -162,6 +170,8 @@ struct Options {
     peers: Vec<PublicKey>,
     dashboard_port: Option<u16>,
     shell: String,
+    #[cfg(target_os = "linux")]
+    host_admin: bool,
     #[cfg(all(feature = "machine", target_os = "linux"))]
     machine_config: Option<PathBuf>,
 }
@@ -182,6 +192,8 @@ impl Options {
             } else {
                 std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned())
             },
+            #[cfg(target_os = "linux")]
+            host_admin: false,
             #[cfg(all(feature = "machine", target_os = "linux"))]
             machine_config: None,
         })
@@ -196,10 +208,17 @@ impl Options {
                 println!("{MACHINE_HELP}");
                 #[cfg(windows)]
                 println!("{WINDOWS_HELP}");
+                #[cfg(target_os = "linux")]
+                println!("{LINUX_HELP}");
                 return Ok(None);
             }
             if arg == "identity" {
                 options.identity = true;
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if arg == "--host-admin" {
+                options.host_admin = true;
                 continue;
             }
             let value = args
@@ -676,7 +695,10 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     match first.as_deref() {
         Some("__windows_service") => {
-            ensure!(args.next().is_none(), "unexpected Windows service arguments");
+            ensure!(
+                args.next().is_none(),
+                "unexpected Windows service arguments"
+            );
             return windows_service::dispatch(make_engine);
         }
         Some("install-service" | "uninstall-service") => {
@@ -692,6 +714,11 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(mode @ ("__shell_namespace_init" | "__shell_namespace_guard")) = first.as_deref() {
         return remote_shell::run_containment_helper(mode, args);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(mode @ ("install-service" | "uninstall-service")) = first.as_deref() {
+        ensure!(args.next().is_none(), "usage: switchboard {mode}");
+        return linux_service::setup(mode == "install-service");
     }
     if matches!(first.as_deref(), Some("--version" | "-V")) {
         ensure!(args.next().is_none(), "usage: switchboard --version");
@@ -804,6 +831,11 @@ fn main() -> Result<()> {
 
 #[cfg(not(test))]
 fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngine) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    ensure!(
+        !options.host_admin || rustix::process::geteuid().is_root(),
+        "--host-admin requires root"
+    );
     #[cfg(all(feature = "machine", target_os = "linux"))]
     if options.machine_config.is_some() {
         ensure!(
@@ -820,6 +852,14 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
     let relay = options.relay.take().or(bootstrap.relay_url);
     let operator = bootstrap.operator_public_key;
     let is_operator = secret.public() == operator;
+    #[cfg(target_os = "linux")]
+    if options.host_admin {
+        ensure!(!is_operator, "--host-admin is only for members");
+        ensure!(
+            bootstrap.dashboard.bind.ip().is_loopback(),
+            "--host-admin requires a loopback dashboard address"
+        );
+    }
     #[cfg(all(feature = "machine", target_os = "linux"))]
     ensure!(
         !is_operator || options.machine_config.is_none(),
@@ -874,9 +914,7 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
     let clock = engine.handle();
     #[cfg(all(feature = "machine", target_os = "linux"))]
     let machine = machine_config
-        .map(|config| {
-            machine_member::Running::open(&runtime, &clock, tasks.clone(), config)
-        })
+        .map(|config| machine_member::Running::open(&runtime, &clock, tasks.clone(), config))
         .transpose()
         .context("start configured machine member")?;
     let alpns = vec![
@@ -1016,6 +1054,8 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         runtime: runtime.clone(),
         #[cfg(target_os = "linux")]
         next_lease: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(target_os = "linux")]
+        host_admin: options.host_admin,
         clock: clock.clone(),
         driver: driver.clone(),
         relay: relay.clone(),

@@ -79,7 +79,9 @@ fn start_node() -> Result<()> {
     let name = std::env::var("COMPUTERNAME").context("read Windows computer name")?;
     let mut options = crate::Options::new(home.join("state"), name)?;
     options.dashboard_port = Some(0);
-    let make_engine = *ENGINE_FACTORY.get().context("initialize service dispatcher")?;
+    let make_engine = *ENGINE_FACTORY
+        .get()
+        .context("initialize service dispatcher")?;
     crate::run_node(options, crate::NodeLifetime::Service, make_engine)
 }
 

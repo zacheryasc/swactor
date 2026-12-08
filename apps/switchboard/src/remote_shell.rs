@@ -14,7 +14,6 @@ use iroh::{EndpointAddr, RelayUrl};
 use iroh_driver::IrohDriver;
 use swactor_engine::BlockingWorkSender;
 use swactor_engine::{EngineHandle, TaskSpawner};
-#[cfg(any(test, not(target_os = "linux")))]
 use swactor_process::spawn_terminal_stream;
 use swactor_process::{
     ExitStatus, ProcessOutput, ProcessOutputStream, ProcessSpec, TerminalInput, TerminalSize,
@@ -61,6 +60,8 @@ pub struct Service {
     pub runtime: swactor::runtime::Runtime,
     #[cfg(all(not(test), target_os = "linux"))]
     pub next_lease: std::sync::atomic::AtomicU64,
+    #[cfg(all(not(test), target_os = "linux"))]
+    pub host_admin: bool,
     #[cfg(not(test))]
     pub tasks: TaskSpawner,
     pub clock: EngineHandle,
@@ -228,18 +229,43 @@ impl Service {
         #[cfg(not(test))]
         let mut timings = Timings::enabled(Role::Member, session_id);
         #[cfg(all(not(test), target_os = "linux"))]
-        let result = self
-            .serve_contained(
-                connection,
-                target.parse()?,
-                (recv, send),
-                spec,
-                size,
-                timings.as_mut(),
-            )
-            .await;
-        #[cfg(any(test, not(target_os = "linux")))]
-        let result = {
+        if !self.host_admin {
+            let result = self
+                .serve_contained(
+                    connection,
+                    target.parse()?,
+                    (recv, send),
+                    spec,
+                    size,
+                    timings.as_mut(),
+                )
+                .await;
+            if let Some(timings) = timings.as_mut() {
+                timings.path_at_end = Some(selected_path(connection));
+            }
+            return result;
+        }
+        self.serve_direct(
+            #[cfg(not(test))]
+            connection,
+            (recv, send),
+            spec,
+            size,
+            #[cfg(not(test))]
+            timings.as_mut(),
+        )
+        .await
+    }
+
+    async fn serve_direct(
+        &self,
+        #[cfg(not(test))] connection: &Connection,
+        (recv, send): (&mut (impl AsyncRead + Unpin), &mut impl ShellWire),
+        spec: ProcessSpec,
+        size: Option<TerminalSize>,
+        #[cfg(not(test))] mut timings: Option<&mut Timings>,
+    ) -> Result<()> {
+        let result = async {
             let mut session = {
                 #[cfg(not(test))]
                 let _submit = StartupSpan::start(
@@ -275,16 +301,22 @@ impl Service {
             if let Some(timings) = timings.as_mut() {
                 timings.path_at_ready = Some(selected_path(connection));
             }
+            #[cfg(not(test))]
+            let disconnected = connection.closed();
+            #[cfg(test)]
+            let disconnected = std::future::pending::<()>();
             tokio::select! {
+                _ = disconnected => Ok(()),
                 result = receive_input(recv, &mut session.input) => result,
                 result = session_output(
                     send,
                     &mut session.events,
                     #[cfg(not(test))]
-                    timings.as_mut(),
+                    timings.as_deref_mut(),
                 ) => result,
             }
-        };
+        }
+        .await;
         #[cfg(not(test))]
         if let Some(timings) = timings.as_mut() {
             timings.path_at_end = Some(selected_path(connection));
@@ -785,7 +817,6 @@ fn start_pipe(
     })
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
 pub(crate) fn start_session(
     blocking: BlockingWorkSender,
     spec: ProcessSpec,
@@ -861,7 +892,6 @@ pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
     }
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
 pub(crate) async fn session_output<W: ShellWire>(
     writer: &mut W,
     events: &mut ShellOutput,
@@ -874,7 +904,6 @@ pub(crate) async fn session_output<W: ShellWire>(
     session_output_inner(writer, events, &mut Stages::<()>::default()).await
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
 async fn session_output_inner<W: ShellWire>(
     writer: &mut W,
     events: &mut ShellOutput,
