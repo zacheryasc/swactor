@@ -730,6 +730,7 @@ pub(super) fn corrupt(_case: &Case, observation: &mut Observation) {
 
 #[test]
 fn seeds_traverse_share_states() {
+    super::support::install_mint(|engine| engine.task_spawner());
     let mut listing = [false; 2];
     let mut download = [false; 2];
     let mut upload = [false; 2];

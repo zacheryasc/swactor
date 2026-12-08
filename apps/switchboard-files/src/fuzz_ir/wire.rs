@@ -599,6 +599,7 @@ pub(super) fn corrupt(_case: &Case, observation: &mut Observation) {
 
 #[test]
 fn seeds_traverse_wire_outcomes() {
+    super::support::install_mint(|engine| engine.task_spawner());
     let mut record = [false; 2];
     let mut send = [false; 2];
     let mut receive = [false; 2];

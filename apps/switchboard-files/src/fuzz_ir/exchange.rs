@@ -1072,6 +1072,7 @@ async fn parallel_upload(phone: &Phone, name: &str) -> Result<()> {
 
 #[test]
 fn seeds_traverse_exchange_outcomes() {
+    super::support::install_mint(|engine| engine.task_spawner());
     let mut list = [false; 2];
     let mut download = [false; 2];
     let mut upload = [false; 2];
