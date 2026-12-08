@@ -1,0 +1,12 @@
+Switchboard Remote Access for Windows 11 (x64)
+
+1. Extract All, then open Install Switchboard.cmd.
+2. Approve administrator access and Windows UAC, then share the displayed
+   device ID with the operator who sent you the download.
+
+Switchboard runs in the background after each restart, even before sign-in.
+To turn it off, stop and disable Switchboard Remote Access in Windows Services.
+To remove it and its device identity, run Uninstall Switchboard.cmd.
+
+If Windows blocks the unsigned package, contact the distributor.
+License and corresponding source are included in this ZIP.

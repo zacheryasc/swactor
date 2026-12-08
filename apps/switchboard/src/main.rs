@@ -57,6 +57,8 @@ mod telemetry;
 mod telemetry_access;
 mod trace;
 mod trace_cli;
+#[cfg(all(not(test), windows))]
+mod windows_service;
 
 #[cfg(test)]
 mod fuzz_ir;
@@ -140,6 +142,11 @@ Only the holder of the pinned operator private key is the operator; joining gran
 The same identity directory must not be used by multiple running nodes.\n\
 Interactive connect forwards Ctrl-C to the remote shell; Ctrl-] disconnects.";
 
+#[cfg(all(not(test), windows))]
+const WINDOWS_HELP: &str = "\n\nWindows service (run as Administrator):\n\
+  install-service          Install and start Switchboard Remote Access as LocalSystem\n\
+  uninstall-service        Stop and remove the service and its identity";
+
 #[cfg(all(not(test), feature = "machine", target_os = "linux"))]
 const MACHINE_HELP: &str = "\n\nMachine (opt-in):\n\
   machine-install DIR      Install an empty machine ledger as the unprivileged member\n\
@@ -161,11 +168,11 @@ struct Options {
 
 #[cfg(not(test))]
 impl Options {
-    fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>> {
-        let mut options = Self {
+    fn new(state: PathBuf, name: String) -> Result<Self> {
+        Ok(Self {
             identity: false,
-            state: default_state()?,
-            name: "Switchboard".to_owned(),
+            state,
+            name,
             bootstrap: Bootstrap::default_path()?,
             relay: None,
             peers: Vec::new(),
@@ -177,12 +184,18 @@ impl Options {
             },
             #[cfg(all(feature = "machine", target_os = "linux"))]
             machine_config: None,
-        };
+        })
+    }
+
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>> {
+        let mut options = Self::new(default_state()?, "Switchboard".to_owned())?;
         while let Some(arg) = args.next() {
             if arg == "--help" || arg == "-h" {
                 println!("{HELP}");
                 #[cfg(all(feature = "machine", target_os = "linux"))]
                 println!("{MACHINE_HELP}");
+                #[cfg(windows)]
+                println!("{WINDOWS_HELP}");
                 return Ok(None);
             }
             if arg == "identity" {
@@ -376,6 +389,33 @@ impl Drop for TerminalObservation {
             .take()
             .unwrap_or_else(|| Err("node task stopped unexpectedly".to_owned()));
         let _ = self.runtime.send_to(self.owner, NodeIn::Stopped(result));
+    }
+}
+
+#[cfg(not(test))]
+enum NodeLifetime {
+    Console,
+    #[cfg(windows)]
+    Service,
+}
+
+#[cfg(not(test))]
+impl NodeLifetime {
+    fn ready(&self) -> Result<()> {
+        #[cfg(windows)]
+        if matches!(self, Self::Service) {
+            windows_service::ready()?;
+        }
+        Ok(())
+    }
+
+    async fn stopped(self) -> Result<()> {
+        #[cfg(windows)]
+        if matches!(self, Self::Service) {
+            windows_service::stop_requested().await;
+            return Ok(());
+        }
+        stop_signal().await
     }
 }
 
@@ -622,9 +662,33 @@ fn run_forget_name(engine: Engine, tasks: TaskSpawner, name: String) -> Result<i
 }
 
 #[cfg(not(test))]
+type NodeEngine = fn(swactor::runtime::RuntimeParts, TokioConfig) -> Result<(Engine, TaskSpawner)>;
+
+#[cfg(not(test))]
 fn main() -> Result<()> {
+    let make_engine: NodeEngine = |parts, config| {
+        let engine = Engine::new(parts, TokioBackend::new(config)?)?;
+        let tasks = engine.task_spawner();
+        Ok((engine, tasks))
+    };
     let mut args = std::env::args().skip(1);
     let first = args.next();
+    #[cfg(windows)]
+    match first.as_deref() {
+        Some("__windows_service") => {
+            ensure!(args.next().is_none(), "unexpected Windows service arguments");
+            return windows_service::dispatch(make_engine);
+        }
+        Some("install-service" | "uninstall-service") => {
+            ensure!(args.next().is_none(), "unexpected Windows setup arguments");
+            return windows_service::setup(first.as_deref() == Some("install-service"));
+        }
+        Some("__install_service" | "__uninstall_service") => {
+            ensure!(args.next().is_none(), "unexpected Windows setup arguments");
+            return windows_service::apply(first.as_deref() == Some("__install_service"));
+        }
+        _ => {}
+    }
     #[cfg(target_os = "linux")]
     if let Some(mode @ ("__shell_namespace_init" | "__shell_namespace_guard")) = first.as_deref() {
         return remote_shell::run_containment_helper(mode, args);
@@ -732,9 +796,14 @@ fn main() -> Result<()> {
         };
         std::process::exit(code);
     }
-    let Some(mut options) = Options::parse(first.into_iter().chain(args))? else {
+    let Some(options) = Options::parse(first.into_iter().chain(args))? else {
         return Ok(());
     };
+    run_node(options, NodeLifetime::Console, make_engine)
+}
+
+#[cfg(not(test))]
+fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngine) -> Result<()> {
     #[cfg(all(feature = "machine", target_os = "linux"))]
     if options.machine_config.is_some() {
         ensure!(
@@ -800,13 +869,13 @@ fn main() -> Result<()> {
     let telemetry =
         telemetry::NodeTelemetry::new(&options.state, secret.public(), &options.name, operator)?;
     telemetry.install_stats_hook(&runtime);
-    let engine = Engine::new(parts, TokioBackend::new(tokio_config)?)?;
+    let (engine, tasks) = make_engine(parts, tokio_config)?;
     let metrics = Arc::clone(engine.metrics());
     let clock = engine.handle();
     #[cfg(all(feature = "machine", target_os = "linux"))]
     let machine = machine_config
         .map(|config| {
-            machine_member::Running::open(&runtime, &clock, engine.task_spawner(), config)
+            machine_member::Running::open(&runtime, &clock, tasks.clone(), config)
         })
         .transpose()
         .context("start configured machine member")?;
@@ -825,7 +894,7 @@ fn main() -> Result<()> {
         alpns
     };
     let mut driver = IrohDriver::with_engine(
-        engine.task_spawner().with_label(TaskKind::Transport),
+        tasks.with_label(TaskKind::Transport),
         clock.clone(),
         IrohDriverConfig {
             secret_key: Some(secret),
@@ -863,7 +932,7 @@ fn main() -> Result<()> {
         driver.clone(),
         operator,
         clock.clone(),
-        engine.task_spawner().with_label(TaskKind::Transport),
+        tasks.with_label(TaskKind::Transport),
     );
     #[cfg(all(feature = "machine", target_os = "linux"))]
     let machine_transport = if let Some(member) = &machine {
@@ -896,7 +965,7 @@ fn main() -> Result<()> {
     let observability = observability::Observability::new(
         driver.clone(),
         clock.clone(),
-        engine.task_spawner().with_label(TaskKind::Telemetry),
+        tasks.with_label(TaskKind::Telemetry),
         operator,
         is_operator,
     );
@@ -942,7 +1011,7 @@ fn main() -> Result<()> {
     });
     dashboard.register_view(observability_view);
     let shell_service = Arc::new(remote_shell::Service {
-        tasks: engine.task_spawner().with_label(TaskKind::ShellSession),
+        tasks: tasks.with_label(TaskKind::ShellSession),
         #[cfg(target_os = "linux")]
         runtime: runtime.clone(),
         #[cfg(target_os = "linux")]
@@ -961,7 +1030,7 @@ fn main() -> Result<()> {
         connections: remote_shell::Connections::default(),
         copy_slots: tokio::sync::Semaphore::new(file_copy::SLOTS),
     });
-    let telemetry_tasks = engine.task_spawner().with_label(TaskKind::Telemetry);
+    let telemetry_tasks = tasks.with_label(TaskKind::Telemetry);
     let telemetry_wake = telemetry.spawn(
         &telemetry_tasks,
         &clock,
@@ -992,7 +1061,7 @@ fn main() -> Result<()> {
     };
     #[cfg(all(feature = "machine", target_os = "linux"))]
     let machine_configured = machine.is_some();
-    engine.task_spawner().with_label(TaskKind::Node).spawn(async move {
+    tasks.with_label(TaskKind::Node).spawn(async move {
         let mut terminal = terminal;
         tokio::pin!(server);
         let remote_shells = shell_service.run();
@@ -1026,9 +1095,10 @@ fn main() -> Result<()> {
                 ),
                 Err(error) => println!("Control: unavailable ({error:#})"),
             }
+            lifetime.ready()?;
             let node = async {
                 tokio::select! {
-                    result = stop_signal() => result,
+                    result = lifetime.stopped() => result,
                     result = drive_peers(&driver, &peers, &runtime, owner, effect_requests, telemetry_wake, &observability) => result,
                     result = &mut remote_shells => result.context("shell session service stopped"),
                     _ = &mut server => bail!("dashboard stopped unexpectedly"),
