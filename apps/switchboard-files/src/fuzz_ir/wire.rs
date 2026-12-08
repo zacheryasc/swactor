@@ -272,12 +272,13 @@ async fn record(
         Target::Response => decode::<Response>(clock, &mut reader).await,
         Target::Config => decode::<Config>(clock, &mut reader).await,
     };
-    if matches!(fault, Fault::None | Fault::UnknownField) && decoded.is_ok() {
+    if matches!(fault, Fault::None | Fault::UnknownField) {
         let expected = canonical.clone();
-        if decoded.as_ref().expect("ok") != &expected {
+        if let Ok(parsed) = &decoded
+            && parsed != &expected
+        {
             return Err(format!(
-                "parsed value {:?} differs from canonical {expected:?}",
-                decoded.expect("ok")
+                "parsed value {parsed:?} differs from canonical {expected:?}"
             ));
         }
     }

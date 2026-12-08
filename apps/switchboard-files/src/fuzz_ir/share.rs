@@ -298,12 +298,12 @@ impl Case {
                     ),
                 ));
             }
-            if step.from_phone != model.from_phone_names() {
+            if step.from_phone != model.incoming_names() {
                 return Err(Failure::model(
                     "share.from_phone",
                     format!(
                         "step {index}: expected From phone {:?}, observed {:?}",
-                        model.from_phone_names(),
+                        model.incoming_names(),
                         step.from_phone
                     ),
                 ));
@@ -468,8 +468,8 @@ impl Model {
                 bytes,
                 location,
             } => {
-                let ok = !name.contains('\0')
-                    && !(matches!(location, Location::ToPhone) && self.non_files.contains(name));
+                let ok = !(name.contains('\0')
+                    || matches!(location, Location::ToPhone) && self.non_files.contains(name));
                 if ok {
                     match location {
                         Location::ToPhone => {
@@ -554,7 +554,7 @@ impl Model {
         self.to_phone.keys().cloned().collect()
     }
 
-    fn from_phone_names(&self) -> Vec<String> {
+    fn incoming_names(&self) -> Vec<String> {
         self.from_phone.keys().cloned().collect()
     }
 }
