@@ -236,7 +236,15 @@ The Windows lane on Linux returns `Unsupported/platform` before launching fixtur
 Native execution, Job containment and ConPTY remain unqualified without native
 results. **Do not replace a live member until both Windows lanes pass.** Never
 hide a failing gate by changing standard streams, weakening Job ownership or
-replacing Windows PowerShell. Distribution remains only binary and public bootstrap.
+replacing Windows PowerShell.
+
+For the service ZIP, test from Windows Explorer as a standard user. Decline
+the install prompt, then test cancelling UAC: neither should create a service.
+Approve both and verify that **Switchboard Remote Access** starts as LocalSystem
+and that a regular user cannot write the installed binary, bootstrap, or
+identity. Connect from the pinned operator, run a command, reboot without
+signing in, and reconnect to the same device ID. Run **Uninstall Switchboard.cmd**
+and verify that the service, process, and installation directory are gone.
 
 ## Stop and clean up deliberately
 

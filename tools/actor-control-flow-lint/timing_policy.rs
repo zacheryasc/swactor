@@ -45,6 +45,13 @@ const fn timing(
 const TIMING_ALLOWANCES: &[TimingAllowance] = &[
     // Runtime and external-resource boundaries.
     timing(
+        "switchboard",
+        "windows_service::wait_for",
+        "std::thread::sleep",
+        1,
+        "bounded Windows Service Control Manager status polling by the installer",
+    ),
+    timing(
         "swactor-engine",
         "<tokio::LazySleep as std::future::Future>::poll",
         "tokio::time::sleep",

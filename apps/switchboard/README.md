@@ -81,6 +81,22 @@ The first command prints the member's OS name; the second opens its shell.
 Type `exit` to return to the operator. Expand **Wire vitals** on the member's
 card or open **Topology** to see how the devices are connected.
 
+### Windows 11 ZIP
+
+Extract the ZIP, open **Install Switchboard.cmd**, and approve administrator
+access and Windows UAC. **Switchboard Remote Access** runs as LocalSystem
+without a window and starts on every boot, before anyone signs in. Share the
+device ID shown by setup with the operator.
+
+To stop access until you re-enable it, stop and disable **Switchboard Remote
+Access** in Windows Services. To remove it and its device identity, run
+**Uninstall Switchboard.cmd** from the extracted ZIP.
+
+To build a ZIP for your own operator from a clean checkout, run
+`bash apps/switchboard/windows/package.sh BOOTSTRAP.json OUTPUT.zip` on Linux
+with the Windows GNU target and MinGW linker installed. Give recipients only the
+resulting ZIP, never the operator's private state.
+
 ## Upgrades
 
 Keep the existing operator identity; do not generate a replacement.
