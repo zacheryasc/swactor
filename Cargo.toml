@@ -14,6 +14,7 @@ members = [
     "crates/myelin-control-contract",
     "apps/myelin",
     "apps/switchboard",
+    "apps/switchboard-files",
     "xtask",
     "tools/vastai",
     "tools/actor-control-flow-lint",

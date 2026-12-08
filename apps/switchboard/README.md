@@ -8,6 +8,8 @@ Docker, provisioning service, or VPN.
 Commands below run from the repository root. See the [behavior contract](SWITCHBOARD_SPEC.md)
 and [testing and platform qualification guide](TESTING.md) for acceptance details.
 
+For a standalone phone app with baked settings, see [Swactor Files for Android](../switchboard-files/README.md).
+
 The experimental [Machine Resources feature](../../tools/swactor-machine/README.md)
 is not included in default Switchboard builds.
 

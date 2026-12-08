@@ -4201,6 +4201,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "switchboard-files"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "iroh",
+ "jni 0.21.1",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "swactor",
+ "swactor-engine",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"

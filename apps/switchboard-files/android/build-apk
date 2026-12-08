@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+if (( $# < 3 || $# > 4 )); then
+    echo "usage: $0 CONNECTIONS_JSON SIGNING_KEYSTORE OUTPUT.apk [arm64-v8a|x86_64]" >&2
+    echo 'CONNECTIONS_JSON is one connection object or a {"connections": [...]} document.' >&2
+    exit 2
+fi
+
+app=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(cd -- "$app/../../.." && pwd)
+config=$(realpath -- "$1")
+keystore=$(realpath -- "$2")
+output=$(realpath -m -- "$3")
+abi=${4:-arm64-v8a}
+case "$abi" in
+    arm64-v8a) target=aarch64-linux-android; cc=aarch64-linux-android29-clang ;;
+    x86_64) target=x86_64-linux-android; cc=x86_64-linux-android29-clang ;;
+    *) echo "unsupported Android ABI: $abi" >&2; exit 2 ;;
+esac
+
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}
+ndk=${ANDROID_NDK_HOME:-$sdk/ndk/28.2.13676358}
+llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+tools="$sdk/build-tools/${ANDROID_BUILD_TOOLS_VERSION:-35.0.0}"
+platform="$sdk/platforms/${ANDROID_PLATFORM:-android-36}/android.jar"
+profile=${CARGO_PROFILE:-release}
+build_dir=$profile
+if [[ "$profile" == dev ]]; then build_dir=debug; fi
+CARGO_TARGET_DIR=$(realpath -m -- "${CARGO_TARGET_DIR:-$repo/target}")
+export CARGO_TARGET_DIR
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p -- "$work/classes" "$work/dex" "$work/package/assets" "$work/package/lib/$abi" "$(dirname -- "$output")"
+
+(
+    cd -- "$repo"
+    prefix=${target//-/_}
+    export "CARGO_TARGET_${prefix^^}_LINKER=$llvm/$cc" "CC_$prefix=$llvm/$cc" "AR_$prefix=$llvm/llvm-ar"
+    cargo build --locked -p switchboard-files --lib --target "$target" --profile "$profile"
+)
+"$llvm/llvm-strip" --strip-unneeded -o "$work/package/lib/$abi/libswitchboard_files.so" \
+    "$CARGO_TARGET_DIR/$target/$build_dir/libswitchboard_files.so"
+
+mapfile -d '' -t sources < <(find "$app/src" -name '*.java' -type f -print0)
+javac --release 11 -Xlint:all -Werror -classpath "$platform" -d "$work/classes" "${sources[@]}"
+jar --create --file "$work/classes.jar" -C "$work/classes" .
+"$tools/d8" --lib "$platform" --min-api 29 --output "$work/dex" "$work/classes.jar"
+cp -- "$work/dex/classes.dex" "$work/package/"
+cp -- "$config" "$work/package/assets/connections.json"
+
+resources=()
+if [[ -d "$app/res" ]]; then
+    "$tools/aapt2" compile --dir "$app/res" -o "$work/resources.zip"
+    resources=(-R "$work/resources.zip")
+fi
+"$tools/aapt2" link -I "$platform" --auto-add-overlay --manifest "$app/AndroidManifest.xml" -o "$work/unsigned.apk" "${resources[@]}"
+(
+    cd -- "$work/package"
+    zip -q -0 -r "$work/unsigned.apk" classes.dex assets lib
+)
+"$tools/zipalign" -P 16 -f 4 "$work/unsigned.apk" "$work/aligned.apk"
+password=()
+if [[ -n "${SWACTOR_SIGN_PASSWORD_FILE:-}" ]]; then
+    password=(--ks-pass "file:$SWACTOR_SIGN_PASSWORD_FILE")
+fi
+"$tools/apksigner" sign --ks "$keystore" --ks-key-alias swactor-files "${password[@]}" \
+    --v4-signing-enabled false --out "$work/signed.apk" "$work/aligned.apk"
+"$tools/apksigner" verify "$work/signed.apk"
+mv -- "$work/signed.apk" "$output"
+printf '%s\n' "$output"

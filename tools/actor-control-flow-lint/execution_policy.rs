@@ -86,7 +86,16 @@ impl ExecutionPolicy {
 
     fn is_composition_root(&self, tcx: TyCtxt<'_>, owner: LocalDefId) -> bool {
         let root = lexical_body_root(tcx, owner);
-        self.entrypoint == Some(root.to_def_id()) || self.test_roots.contains(&root)
+        self.entrypoint == Some(root.to_def_id())
+            || self.test_roots.contains(&root)
+            // Android loads the app as a JNI library rather than calling a Rust main.
+            || is_named_item(
+                tcx,
+                root.to_def_id(),
+                "switchboard_files",
+                "android",
+                "Java_dev_swactor_files_NativeFiles_initialize",
+            )
     }
 
     fn is_actor_handler(&self, tcx: TyCtxt<'_>, owner: LocalDefId) -> bool {
