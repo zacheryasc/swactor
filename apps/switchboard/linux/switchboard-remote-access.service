@@ -1,0 +1,19 @@
+[Unit]
+Description=Switchboard Remote Access
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=root
+WorkingDirectory=~
+StateDirectory=switchboard-remote-access
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/switchboard-remote-access/switchboard --host-admin --state /var/lib/switchboard-remote-access --name %H --dashboard-port 0
+Restart=on-failure
+RestartSec=2s
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

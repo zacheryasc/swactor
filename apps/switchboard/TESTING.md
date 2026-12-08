@@ -96,9 +96,18 @@ The one-byte-input finding led to the pinned upstream noq compaction fix rather
 than relaxed payload ranges or buffer caps. Current replay dispositions and
 implementation evidence belong in the
 [evidence ledger](../../docs/specs/drafts/SWITCHBOARD_COMPONENT_FUZZ_LEDGER.md).
-Linux shell containment uses the session's PID namespace. Fault tests use host
-process identities rather than interpreting a remote shell's `$$` as a host PID.
+Unprivileged Linux shell containment uses the session's PID namespace. Fault tests
+use host process identities rather than interpreting a remote shell's `$$` as a host PID.
 Windows uses kill-on-close Jobs. Neither is a filesystem or network sandbox.
+
+## Linux root member service
+
+In a disposable systemd guest, run `sudo ./switchboard install-service` with
+the configured `bootstrap.json` beside the executable. Verify the unit is
+enabled and the pinned operator's `switchboard exec <device> -- id -u` prints
+`0` without `sudo`. Verify the command sees the host PID namespace. Restart
+the unit and reconnect to the same device ID, then uninstall and verify that
+the unit and identity are gone.
 
 ## Linux Docker member
 

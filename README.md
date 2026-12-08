@@ -162,9 +162,11 @@ not yet a repository-wide one-command deployer. For an existing Linux fleet:
    older members do not support. After the operator restart, use the matching CLI
    build and recheck every member. Never distribute the operator's private state.
 
-4. **Restart through the existing supervisor.** For a systemd user member,
-   `systemctl --user restart switchboard.service`; use its init script on SysV
-   or procd. If restarting through Switchboard, submit the restart outside its
+4. **Restart through the existing supervisor.** On a Linux root member installed
+   with `sudo ./switchboard install-service`, restart `switchboard-remote-access.service`
+   with systemctl. For a systemd user member, use `systemctl --user restart
+   switchboard.service`; use the init script on SysV or procd. If restarting
+   through Switchboard, submit the restart outside its
    process group or asynchronously: it will disconnect existing sessions.
    An unprivileged system-service member may be granted only
    `sudo /usr/bin/systemctl --no-block restart switchboard.service`, not general
