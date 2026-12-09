@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::Error;
+use crate::trace::TraceCtx;
 
 // ─── ExitValue ──────────────────────────────────────────────────────────────
 
@@ -602,10 +603,6 @@ pub struct StopSignal;
 /// Intercepted in `tick_all` / `deliver`.
 pub struct StopWithSignal(pub ExitValue);
 
-/// Internal sentinel message for resuming a suspended actor.
-/// Intercepted in [`ActorPool::deliver`] — not delivered to user code.
-pub(crate) struct ResumeSignal;
-
 /// Object-safe inner trait for sending type-erased messages.
 ///
 /// Minimal core interface: send, spawn, stop, and extension access.
@@ -620,8 +617,6 @@ pub trait ContextInner {
     fn request_stop_with(&self, addr: ActorAddress, value: ExitValue);
     /// Request suspension for an actor. Takes effect after the current message.
     fn request_suspend(&self, addr: ActorAddress);
-    /// Request resumption for a suspended actor. Sends a [`ResumeSignal`].
-    fn request_resume(&self, addr: ActorAddress);
     /// Post a request to the per-worker extension (e.g., timer scheduling).
     fn post_worker_request(&self, request: Box<dyn Any + Send>);
     /// Access the runtime extension (if installed).
@@ -641,6 +636,12 @@ pub trait ContextInner {
 /// Wraps a `&dyn ContextInner` to solve the object-safety problem while
 /// providing a typed public API. Registry methods (naming, monitoring, groups)
 /// are provided by extension traits in `swactor-std`.
+pub(crate) struct CtxStats {
+    pub messages_processed: u64,
+    pub mailbox_depth: usize,
+    pub msg_type_counts: Vec<(&'static str, u64)>,
+}
+
 pub struct Ctx<'a> {
     inner: &'a dyn ContextInner,
     self_addr: ActorAddress,
@@ -649,6 +650,7 @@ pub struct Ctx<'a> {
     self_messages_processed: u64,
     self_mailbox_depth: usize,
     self_msg_type_counts: Vec<(&'static str, u64)>,
+    trace: TraceCtx<'a>,
 }
 
 impl<'a> Ctx<'a> {
@@ -657,18 +659,18 @@ impl<'a> Ctx<'a> {
         self_addr: ActorAddress,
         self_parent_addr: Option<ActorAddress>,
         self_env: Environment,
-        self_messages_processed: u64,
-        self_mailbox_depth: usize,
-        self_msg_type_counts: Vec<(&'static str, u64)>,
+        stats: CtxStats,
+        trace: TraceCtx<'a>,
     ) -> Self {
         Self {
             inner,
             self_addr,
             self_parent_addr,
             self_env,
-            self_messages_processed,
-            self_mailbox_depth,
-            self_msg_type_counts,
+            self_messages_processed: stats.messages_processed,
+            self_mailbox_depth: stats.mailbox_depth,
+            self_msg_type_counts: stats.msg_type_counts,
+            trace,
         }
     }
 
@@ -730,7 +732,12 @@ impl<'a> Ctx<'a> {
         {
             caps.check_send::<M>(addr)?;
         }
-        self.inner.send_any(addr, Box::new(msg))
+        let result = self.inner.send_any(addr, Box::new(msg));
+        if result.is_ok() {
+            self.trace
+                .emit_admit(addr, Some(std::any::type_name::<M>()));
+        }
+        result
     }
 
     /// Read a typed value from this actor's environment.

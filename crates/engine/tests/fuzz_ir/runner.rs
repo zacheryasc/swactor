@@ -40,6 +40,14 @@ impl Gate {
     }
 
     fn release(&self) {
+        // Publish the predicate under the mutex the waiter holds while it
+        // checks: `Condvar::wait` atomically unlocks and blocks, so a store and
+        // notification outside the lock can be missed between the waiter's
+        // check and its registration, stranding the blocking thread forever.
+        let _guard = self
+            .mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.open.store(true, Ordering::SeqCst);
         self.condvar.notify_all();
     }

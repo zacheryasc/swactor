@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::actor::{
-    ActorAddress, AnyActor, ContextInner, Ctx, Environment, ExitValue, ResumeSignal, SpawnRequest,
+    ActorAddress, AnyActor, ContextInner, Ctx, CtxStats, Environment, ExitValue, SpawnRequest,
     StopReason, StopSignal, StopWithSignal, SystemInfo,
 };
 use crate::admin::{
@@ -19,6 +19,7 @@ use crate::admin::{
 use crate::channel::Receiver;
 use crate::delivery::{AddrBuildHasher, AddrMap, Envelope, TickContext, WorkerId};
 use crate::stats::{ActorSnapshot, StatsHook, StatsSnapshotKind, TickTiming, WorkerStats};
+use crate::trace::{DropReason, TraceCtx};
 
 use crate::extension::WorkerExtension;
 use crate::runtime::RuntimeShared;
@@ -56,7 +57,7 @@ fn route_runtime_message(
     msg: Box<dyn Any + Send>,
 ) {
     if pool.contains(&dest) {
-        pool.deliver(&dest, msg);
+        pool.deliver(tc.trace, &dest, msg);
     } else {
         match tc.worker_of(&dest) {
             Some(w) => tc.transfer_tx(w).send(Envelope::new(dest, msg)),
@@ -287,6 +288,7 @@ impl Worker {
             extension: shared.extension.get().map(|a| a.as_ref()),
             process_output_observer: shared.process_output_observer.get(),
             worker_stats: &self.stats,
+            trace: TraceCtx::from_shared(shared),
             num_workers: shared.worker_stats.len(),
             worker_id: wid,
             created_at: shared.created_at,
@@ -610,8 +612,8 @@ impl Worker {
         did_work
     }
 
-    fn deliver_transfer(pool: &mut ActorPool, _: &TickContext, envelope: Envelope) {
-        pool.deliver(&envelope.dest(), envelope.into_payload());
+    fn deliver_transfer(pool: &mut ActorPool, tc: &TickContext, envelope: Envelope) {
+        pool.deliver(tc.trace, &envelope.dest(), envelope.into_payload());
     }
 
     fn admin_target(cmd: &AdminCommand) -> Option<ActorAddress> {
@@ -631,7 +633,9 @@ impl Worker {
         reply_to: ActorAddress,
         result: AdminResult<T>,
     ) {
-        let _ = tc.inbox_registry.try_deliver(reply_to, Box::new(result));
+        let _ = tc
+            .inbox_registry
+            .try_deliver(tc.trace, reply_to, Box::new(result));
     }
 
     fn apply_admin_command(pool: &mut ActorPool, tc: &TickContext, cmd: AdminCommand) {
@@ -661,7 +665,9 @@ impl Worker {
                         tc.transfer_tx(worker)
                             .send(Envelope::new(completed.reply_to, message));
                     } else {
-                        let _ = tc.inbox_registry.try_deliver(completed.reply_to, message);
+                        let _ =
+                            tc.inbox_registry
+                                .try_deliver(tc.trace, completed.reply_to, message);
                     }
                 }
             }
@@ -681,7 +687,7 @@ impl Worker {
                     Some(erased) => get(actor, erased, erased.metadata()),
                     None => not_found(actor),
                 };
-                let _ = tc.inbox_registry.try_deliver(reply_to, boxed);
+                let _ = tc.inbox_registry.try_deliver(tc.trace, reply_to, boxed);
             }
             AdminCommand::ReplaceActorState {
                 actor,
@@ -699,14 +705,23 @@ impl Worker {
             }
             AdminCommand::StopActor { actor, reply_to } => {
                 let result = pool.stop_actor_admin(actor, tc.worker_stats);
+                if result.is_ok() {
+                    tc.trace.emit_stop(actor, StopReason::Normal);
+                }
                 Self::send_admin_reply(tc, reply_to, result);
             }
             AdminCommand::SuspendActor { actor, reply_to } => {
                 let result = pool.suspend_actor_admin(actor);
+                if result.is_ok() {
+                    tc.trace.emit_suspend(actor);
+                }
                 Self::send_admin_reply(tc, reply_to, result);
             }
             AdminCommand::ResumeActor { actor, reply_to } => {
                 let result = pool.resume_actor_admin(actor);
+                if result.is_ok() {
+                    tc.trace.emit_resume(actor);
+                }
                 Self::send_admin_reply(tc, reply_to, result);
             }
         }
@@ -735,12 +750,13 @@ impl Worker {
                 worker_requests: &cleanup_requests,
                 stats: tc.worker_stats,
             };
-            pool.cleanup_dead(&cleanup_ctx)
+            pool.cleanup_dead(&cleanup_ctx, tc.trace)
         };
 
         let had_dead = !dead.is_empty();
         if had_dead {
-            for (addr, _, _) in &dead {
+            for (addr, reason, _) in &dead {
+                tc.trace.emit_cleanup(*addr, *reason);
                 tc.address_map.remove(addr);
             }
 
@@ -833,12 +849,6 @@ impl ContextInner for WorkerContext<'_> {
 
     fn request_suspend(&self, addr: ActorAddress) {
         self.suspend_requests.borrow_mut().push(addr);
-    }
-
-    fn request_resume(&self, addr: ActorAddress) {
-        self.pending_local
-            .borrow_mut()
-            .push((addr, Box::new(ResumeSignal)));
     }
 
     fn post_worker_request(&self, request: Box<dyn Any + Send>) {
@@ -935,18 +945,20 @@ impl ActorPool {
 
     /// Deliver a type-erased message to the actor at `addr`.
     /// Returns `true` if the actor exists (message enqueued; type check deferred to tick).
-    pub fn deliver(&mut self, addr: &ActorAddress, msg: Box<dyn Any + Send>) -> bool {
+    pub fn deliver(
+        &mut self,
+        trace: TraceCtx<'_>,
+        addr: &ActorAddress,
+        msg: Box<dyn Any + Send>,
+    ) -> bool {
         if let Some(slot) = self.actors.get_mut(addr) {
             // Intercept control signals for suspended actors: they skip tick_all
             // so we must handle resume/stop at delivery time.
             if slot.suspended {
-                if msg.is::<ResumeSignal>() {
-                    slot.suspended = false;
-                    return true;
-                }
                 if msg.is::<StopSignal>() {
                     slot.stopping = true;
                     slot.mailbox.clear();
+                    trace.emit_stop(*addr, StopReason::Normal);
                     return true;
                 }
                 if msg.is::<StopWithSignal>() {
@@ -955,13 +967,21 @@ impl ActorPool {
                     }
                     slot.stopping = true;
                     slot.mailbox.clear();
+                    trace.emit_stop(*addr, StopReason::Completed);
                     return true;
                 }
             }
+            let message_type = if trace.enabled() {
+                Some(slot.actor.metadata().message_type_name)
+            } else {
+                None
+            };
+            trace.emit_deliver(*addr, message_type);
             slot.mailbox.push_back(msg);
             slot.mailbox_max_depth = slot.mailbox_max_depth.max(slot.mailbox.len());
             true
         } else {
+            trace.emit_drop(*addr, None, DropReason::NoSuchActor);
             false
         }
     }
@@ -1067,6 +1087,7 @@ impl ActorPool {
         let mut count = 0;
         let mut visited = 0;
         let mut active = 0;
+        let trace = wctx.tc.trace;
         for (&addr, slot) in self.actors.iter_mut() {
             visited += 1;
             let snap_depth = slot.mailbox.len();
@@ -1104,13 +1125,17 @@ impl ActorPool {
                 addr,
                 slot.parent_addr,
                 slot.env.clone(),
-                snap_processed,
-                snap_depth,
-                snap_type_counts,
+                CtxStats {
+                    messages_processed: snap_processed,
+                    mailbox_depth: snap_depth,
+                    msg_type_counts: snap_type_counts,
+                },
+                trace,
             );
 
             // Call on_start once, before first message
             if !slot.started {
+                trace.emit_start(addr);
                 let start_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     slot.actor.on_start(&ctx);
                 }));
@@ -1135,10 +1160,14 @@ impl ActorPool {
                         slot.mailbox.clear();
                         // Check for stop_with value
                         let mut sws = wctx.stop_with_values.borrow_mut();
+                        let mut reason = StopReason::Normal;
                         if let Some(pos) = sws.iter().position(|(a, _)| *a == addr) {
                             let (_, val) = sws.swap_remove(pos);
                             slot.exit_value = Some(val);
+                            reason = StopReason::Completed;
                         }
+                        drop(sws);
+                        trace.emit_stop(addr, reason);
                         continue;
                     }
                 }
@@ -1151,6 +1180,7 @@ impl ActorPool {
                         slot.stopping = true;
                         stats.count(&stats.stops, 1);
                         slot.mailbox.clear();
+                        trace.emit_stop(addr, StopReason::Completed);
                         continue;
                     }
                 }
@@ -1160,6 +1190,7 @@ impl ActorPool {
                     if !suspends.is_empty() && suspends.contains(&addr) {
                         drop(suspends);
                         slot.suspended = true;
+                        trace.emit_suspend(addr);
                         continue;
                     }
                 }
@@ -1174,6 +1205,7 @@ impl ActorPool {
                     slot.mailbox.clear();
                     #[cfg(feature = "tracing")]
                     tracing::info!(actor_addr = %addr, "actor.stop_requested");
+                    trace.emit_stop(addr, StopReason::Normal);
                     break;
                 }
 
@@ -1185,15 +1217,23 @@ impl ActorPool {
                     slot.stopping = true;
                     stats.count(&stats.stops, 1);
                     slot.mailbox.clear();
+                    trace.emit_stop(addr, StopReason::Completed);
                     break;
                 }
 
+                let handler_type = if trace.enabled() {
+                    Some(slot.actor.metadata().message_type_name)
+                } else {
+                    None
+                };
+                trace.emit_begin(addr, handler_type);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     slot.actor.handle_any(&ctx, msg)
                 }));
                 match result {
                     Ok(None) => {
                         stats.count(&stats.type_mismatches, 1);
+                        trace.emit_mismatch(addr, handler_type);
                     }
                     Err(_) => {
                         stats.count(&stats.panics, 1);
@@ -1206,6 +1246,7 @@ impl ActorPool {
                         slot.poisoned = true;
                         self.vital_dirty = true;
                         slot.mailbox.clear();
+                        trace.emit_end_panic(addr);
                         break;
                     }
                     Ok(Some(type_name)) => {
@@ -1217,6 +1258,7 @@ impl ActorPool {
                         {
                             *slot.msg_type_counts.entry(type_name).or_insert(0) += 1;
                         }
+                        trace.emit_end_ok(addr, Some(type_name));
                     }
                 }
                 count += 1;
@@ -1232,6 +1274,11 @@ impl ActorPool {
                     let sw_pos = sws.iter().position(|(a, _)| *a == addr);
 
                     if has_stop || sw_pos.is_some() {
+                        let reason = if sw_pos.is_some() {
+                            StopReason::Completed
+                        } else {
+                            StopReason::Normal
+                        };
                         if let Some(pos) = sw_pos {
                             let (_, val) = sws.swap_remove(pos);
                             slot.exit_value = Some(val);
@@ -1240,6 +1287,7 @@ impl ActorPool {
                         slot.stopping = true;
                         stats.count(&stats.stops, 1);
                         slot.mailbox.clear();
+                        trace.emit_stop(addr, reason);
                         break;
                     }
                     drop(sws);
@@ -1251,6 +1299,7 @@ impl ActorPool {
                     if !suspends.is_empty() && suspends.contains(&addr) {
                         drop(suspends);
                         slot.suspended = true;
+                        trace.emit_suspend(addr);
                         break; // stop processing this actor's messages this tick
                     }
                 }
@@ -1288,6 +1337,7 @@ impl ActorPool {
     pub fn cleanup_dead(
         &mut self,
         inner: &dyn ContextInner,
+        trace: TraceCtx<'_>,
     ) -> Vec<(ActorAddress, StopReason, Option<ExitValue>)> {
         let dead_addrs: Vec<ActorAddress> = self
             .actors
@@ -1314,9 +1364,12 @@ impl ActorPool {
                         addr,
                         slot.parent_addr,
                         slot.env.clone(),
-                        slot.messages_processed,
-                        slot.mailbox.len(),
-                        type_counts,
+                        CtxStats {
+                            messages_processed: slot.messages_processed,
+                            mailbox_depth: slot.mailbox.len(),
+                            msg_type_counts: type_counts,
+                        },
+                        trace,
                     );
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         slot.actor.on_stop(&ctx);

@@ -21,6 +21,7 @@ pub(crate) mod delivery;
 pub mod stats;
 
 pub mod runtime;
+pub mod trace;
 
 #[cfg(feature = "std")]
 pub mod std;

@@ -299,9 +299,9 @@ fn native_progress() -> Case {
                 gate: 2,
                 value: 43,
             },
-            Op::DropEngineElapsed,
             Op::ReleaseGate { gate: 2 },
             Op::Join { handle: 1 },
+            Op::DropEngineElapsed,
         ],
     )
 }

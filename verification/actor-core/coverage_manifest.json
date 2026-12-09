@@ -1,0 +1,1260 @@
+{
+  "version": 1,
+  "scope": {
+    "core": {
+      "files": {
+        "src/extension.rs": [
+          "swactor::extension::RuntimeExtension::create_worker_extension",
+          "swactor::extension::RuntimeExtension::on_spawn",
+          "swactor::extension::WorkerExtension::has_pending_work",
+          "swactor::std::extension::StdExtension::create_worker_extension"
+        ],
+        "src/runtime.rs": [
+          "swactor::admin::RuntimeAdmin::admin_tx_for",
+          "swactor::admin::RuntimeAdmin::get_actor_state",
+          "swactor::admin::RuntimeAdmin::inspect_actor",
+          "swactor::admin::RuntimeAdmin::list_actors",
+          "swactor::admin::RuntimeAdmin::list_actors_to",
+          "swactor::admin::RuntimeAdmin::new_admin",
+          "swactor::admin::RuntimeAdmin::ready",
+          "swactor::admin::RuntimeAdmin::replace_actor_state",
+          "swactor::admin::RuntimeAdmin::resume_actor",
+          "swactor::admin::RuntimeAdmin::start_actor_census",
+          "swactor::admin::RuntimeAdmin::stop_actor",
+          "swactor::admin::RuntimeAdmin::suspend_actor",
+          "swactor::runtime::ExternalSender::clone",
+          "swactor::runtime::ExternalSender::send_to",
+          "swactor::runtime::Inbox::addr",
+          "swactor::runtime::Inbox::drop",
+          "swactor::runtime::Inbox::emit_recv",
+          "swactor::runtime::Inbox::try_recv",
+          "swactor::runtime::Runtime::admin",
+          "swactor::runtime::Runtime::create_sender",
+          "swactor::runtime::Runtime::extension",
+          "swactor::runtime::Runtime::inbox_with_capacity",
+          "swactor::runtime::Runtime::is_local_actor",
+          "swactor::runtime::Runtime::metrics",
+          "swactor::runtime::Runtime::metrics_control",
+          "swactor::runtime::Runtime::new_inbox",
+          "swactor::runtime::Runtime::send_to",
+          "swactor::runtime::Runtime::set_core_trace_hook",
+          "swactor::runtime::Runtime::set_stats_hook",
+          "swactor::runtime::Runtime::spawn",
+          "swactor::runtime::Runtime::spawn_with_env",
+          "swactor::runtime::Runtime::stats",
+          "swactor::runtime::Runtime::stop_actor",
+          "swactor::runtime::RuntimeAddress::fmt",
+          "swactor::runtime::RuntimeAddress::new_random",
+          "swactor::runtime::RuntimeParts::into_workers",
+          "swactor::runtime::RuntimeParts::new",
+          "swactor::runtime::RuntimeParts::runtime",
+          "swactor::runtime::RuntimeParts::with_extension",
+          "swactor::runtime::RuntimeParts::with_stats_hook",
+          "swactor::runtime::RuntimeShared::next_worker",
+          "swactor::runtime::RuntimeShared::route_nonlocal",
+          "swactor::runtime::RuntimeShared::worker_count",
+          "swactor::runtime::SingleThreadRuntime::has_work",
+          "swactor::runtime::SingleThreadRuntime::new",
+          "swactor::runtime::SingleThreadRuntime::runtime",
+          "swactor::runtime::SingleThreadRuntime::tick",
+          "swactor::runtime::SingleThreadRuntime::try_tick"
+        ],
+        "src/admin.rs": [
+          "swactor::admin::ActorStateSnapshot::new",
+          "swactor::admin::Admin::new",
+          "swactor::admin::Admin::recv_ticking",
+          "swactor::admin::Admin::reply_addr",
+          "swactor::admin::ListActorsRequest::cancel",
+          "swactor::admin::ListActorsRequest::drop"
+        ],
+        "src/actor.rs": [
+          "swactor::actor::Actor::as_any",
+          "swactor::actor::Actor::as_any_mut",
+          "swactor::actor::Actor::handle_any",
+          "swactor::actor::Actor::inner",
+          "swactor::actor::Actor::metadata",
+          "swactor::actor::Actor::new",
+          "swactor::actor::Actor::on_start",
+          "swactor::actor::Actor::on_stop",
+          "swactor::actor::Actor::replace_inner",
+          "swactor::actor::ActorAddress::fmt",
+          "swactor::actor::ActorAddress::new_random",
+          "swactor::actor::ActorAddress::to_full_hex",
+          "swactor::actor::ActorAddressascore::hash::Hash::hash",
+          "swactor::actor::ActorExited::eq",
+          "swactor::actor::ActorInterface::handle_down",
+          "swactor::actor::ActorInterface::on_actor_exit",
+          "swactor::actor::ActorInterface::on_start",
+          "swactor::actor::ActorInterface::on_stop",
+          "swactor::actor::CapabilitySet::check_monitor",
+          "swactor::actor::CapabilitySet::check_send",
+          "swactor::actor::CapabilitySet::check_send_addr",
+          "swactor::actor::CapabilitySet::check_service",
+          "swactor::actor::CapabilitySet::check_spawn",
+          "swactor::actor::CapabilitySet::fmt",
+          "swactor::actor::CapabilitySet::grant_send",
+          "swactor::actor::CapabilitySet::grant_send_typed",
+          "swactor::actor::CapabilitySet::new",
+          "swactor::actor::CapabilitySet::with_monitor",
+          "swactor::actor::CapabilitySet::with_send",
+          "swactor::actor::CapabilitySet::with_send_typed",
+          "swactor::actor::CapabilitySet::with_service",
+          "swactor::actor::CapabilitySet::with_spawn",
+          "swactor::actor::Ctx::capabilities",
+          "swactor::actor::Ctx::env",
+          "swactor::actor::Ctx::environment",
+          "swactor::actor::Ctx::extension",
+          "swactor::actor::Ctx::mailbox_depth",
+          "swactor::actor::Ctx::message_type_counts",
+          "swactor::actor::Ctx::messages_processed",
+          "swactor::actor::Ctx::new",
+          "swactor::actor::Ctx::parent",
+          "swactor::actor::Ctx::raw_inner",
+          "swactor::actor::Ctx::self_addr",
+          "swactor::actor::Ctx::send",
+          "swactor::actor::Ctx::spawn",
+          "swactor::actor::Ctx::spawn_builder",
+          "swactor::actor::Ctx::stop_actor",
+          "swactor::actor::Ctx::stop_self",
+          "swactor::actor::Ctx::stop_with",
+          "swactor::actor::Ctx::suspend_self",
+          "swactor::actor::Ctx::system_info",
+          "swactor::actor::Down::eq",
+          "swactor::actor::Environment::contains",
+          "swactor::actor::Environment::contains_type_id",
+          "swactor::actor::Environment::get",
+          "swactor::actor::Environment::is_empty",
+          "swactor::actor::Environment::len",
+          "swactor::actor::Environment::new",
+          "swactor::actor::EnvironmentBuilder::build",
+          "swactor::actor::EnvironmentBuilder::default",
+          "swactor::actor::EnvironmentBuilder::from_env",
+          "swactor::actor::EnvironmentBuilder::new",
+          "swactor::actor::EnvironmentBuilder::set",
+          "swactor::actor::EnvironmentBuilder::set_mut",
+          "swactor::actor::EnvironmentBuilder::set_raw",
+          "swactor::actor::ExitValue::downcast_ref",
+          "swactor::actor::ExitValue::eq",
+          "swactor::actor::ExitValue::fmt",
+          "swactor::actor::ExitValue::new",
+          "swactor::actor::LogicalName::as_str",
+          "swactor::actor::MonitorRef::from_raw",
+          "swactor::actor::ServiceBinding::new",
+          "swactor::actor::SpawnBuilder::env",
+          "swactor::actor::SpawnBuilder::finish"
+        ],
+        "src/channel.rs": [
+          "swactor::channel::HybridChannel::is_empty",
+          "swactor::channel::HybridChannel::len",
+          "swactor::channel::HybridChannel::new",
+          "swactor::channel::HybridChannel::overflow_len",
+          "swactor::channel::HybridChannel::pop",
+          "swactor::channel::HybridChannel::push",
+          "swactor::channel::Queue::new",
+          "swactor::channel::Queue::push",
+          "swactor::channel::Queue::try_pop",
+          "swactor::channel::Receiver::is_empty",
+          "swactor::channel::Receiver::len",
+          "swactor::channel::Receiver::new",
+          "swactor::channel::Receiver::new_sender",
+          "swactor::channel::Receiver::overflow_len",
+          "swactor::channel::Receiver::register",
+          "swactor::channel::Receiver::try_recv",
+          "swactor::channel::Sender::send"
+        ],
+        "src/delivery.rs": [
+          "swactor::channel::Sender::try_send_any",
+          "swactor::delivery::AddrBuildHasher::build_hasher",
+          "swactor::delivery::AddrHasher::finish",
+          "swactor::delivery::AddrHasher::write",
+          "swactor::delivery::AddrHasher::write_u64",
+          "swactor::delivery::AddressMap::insert",
+          "swactor::delivery::AddressMap::len",
+          "swactor::delivery::AddressMap::placements",
+          "swactor::delivery::AddressMap::remove",
+          "swactor::delivery::AddressMap::with_capacity",
+          "swactor::delivery::AddressMap::worker_of",
+          "swactor::delivery::Envelope::dest",
+          "swactor::delivery::Envelope::into_payload",
+          "swactor::delivery::Envelope::new",
+          "swactor::delivery::InboxRegistry::new",
+          "swactor::delivery::InboxRegistry::register",
+          "swactor::delivery::InboxRegistry::try_deliver",
+          "swactor::delivery::InboxRegistry::unregister",
+          "swactor::delivery::TickContext::route_nonlocal",
+          "swactor::delivery::TickContext::spawn_tx",
+          "swactor::delivery::TickContext::transfer_tx",
+          "swactor::delivery::TickContext::worker_id",
+          "swactor::delivery::TickContext::worker_of",
+          "swactor::delivery::WorkerId::index"
+        ],
+        "src/config.rs": [
+          "swactor::config::RuntimeConfig::default"
+        ],
+        "src/worker.rs": [
+          "swactor::worker::ActorPool::actor_snapshots_into",
+          "swactor::worker::ActorPool::actor_snapshots_into::{closure#0}",
+          "swactor::worker::ActorPool::actor_summaries_into",
+          "swactor::worker::ActorPool::actor_summary",
+          "swactor::worker::ActorPool::actor_summary_from_slot",
+          "swactor::worker::ActorPool::cleanup_dead",
+          "swactor::worker::ActorPool::contains",
+          "swactor::worker::ActorPool::deliver",
+          "swactor::worker::ActorPool::get_actor_erased",
+          "swactor::worker::ActorPool::get_actor_erased_mut",
+          "swactor::worker::ActorPool::has_vital_dirty",
+          "swactor::worker::ActorPool::insert",
+          "swactor::worker::ActorPool::len",
+          "swactor::worker::ActorPool::new",
+          "swactor::worker::ActorPool::resume_actor_admin",
+          "swactor::worker::ActorPool::stop_actor_admin",
+          "swactor::worker::ActorPool::suspend_actor_admin",
+          "swactor::worker::ActorPool::take_vital_dirty",
+          "swactor::worker::ActorPool::tick_all",
+          "swactor::worker::ActorPool::total_mailbox_depth",
+          "swactor::worker::DeferredIngress::dispatch_or_park",
+          "swactor::worker::DeferredIngress::drain",
+          "swactor::worker::DeferredIngress::new",
+          "swactor::worker::DeferredIngress::on_spawn",
+          "swactor::worker::Worker::admin_target",
+          "swactor::worker::Worker::apply_admin_command",
+          "swactor::worker::Worker::cleanup_dead_actors",
+          "swactor::worker::Worker::deliver_transfer",
+          "swactor::worker::Worker::drain_spawns",
+          "swactor::worker::Worker::has_work",
+          "swactor::worker::Worker::new",
+          "swactor::worker::Worker::prepare_park",
+          "swactor::worker::Worker::publish_actor_stats",
+          "swactor::worker::Worker::send_admin_reply",
+          "swactor::worker::Worker::try_tick",
+          "swactor::worker::WorkerContext::extension",
+          "swactor::worker::WorkerContext::post_worker_request",
+          "swactor::worker::WorkerContext::process_output_observer",
+          "swactor::worker::WorkerContext::request_stop",
+          "swactor::worker::WorkerContext::request_stop_with",
+          "swactor::worker::WorkerContext::request_suspend",
+          "swactor::worker::WorkerContext::send_any",
+          "swactor::worker::WorkerContext::spawn_any",
+          "swactor::worker::WorkerContext::system_info",
+          "swactor::worker::determine_stop_reason",
+          "swactor::worker::is_on_stop_eligible",
+          "swactor::worker::route_runtime_message",
+          "swactor::worker::should_skip_actor"
+        ],
+        "src/stats.rs": [
+          "swactor::stats::DurationHistogram::default",
+          "swactor::stats::DurationHistogram::record",
+          "swactor::stats::DurationHistogram::snapshot",
+          "swactor::stats::HistogramSnapshot::default",
+          "swactor::stats::HistogramSnapshot::percentile_bounds",
+          "swactor::stats::HistogramSnapshot::percentile_bucket",
+          "swactor::stats::MetricsControl::capture_ns",
+          "swactor::stats::MetricsControl::decode",
+          "swactor::stats::MetricsControl::default",
+          "swactor::stats::MetricsControl::detailed_generation",
+          "swactor::stats::MetricsControl::enabled",
+          "swactor::stats::MetricsControl::generation",
+          "swactor::stats::MetricsControl::is_detailed_generation",
+          "swactor::stats::MetricsControl::level",
+          "swactor::stats::MetricsControl::set_level",
+          "swactor::stats::MetricsControl::start_timing",
+          "swactor::stats::MetricsControl::state",
+          "swactor::stats::MetricsLevel::label",
+          "swactor::stats::WorkerStats::aggregate",
+          "swactor::stats::WorkerStats::count",
+          "swactor::stats::WorkerStats::default",
+          "swactor::stats::WorkerStats::drain_tick_timings",
+          "swactor::stats::WorkerStats::new",
+          "swactor::stats::WorkerStats::push_tick_timing",
+          "swactor::stats::WorkerStats::record_actors",
+          "swactor::stats::WorkerStats::record_mailbox_depth",
+          "swactor::stats::WorkerStats::record_queue_depths",
+          "swactor::stats::WorkerStats::record_stats_hook",
+          "swactor::stats::WorkerStats::record_tick_duration",
+          "swactor::stats::WorkerStats::snapshot",
+          "swactor::stats::WorkerStats::with_control",
+          "swactor::stats::duration_bucket",
+          "swactor::stats::mean",
+          "swactor::stats::tick_bucket_upper_ns"
+        ]
+      }
+    },
+    "engine": {
+      "files": {
+        "crates/engine/src/tokio.rs": [
+          "swactor_engine::tokio::LazySleep::new",
+          "swactor_engine::tokio::LazySleep::poll",
+          "swactor_engine::tokio::TokioBackend::capabilities",
+          "swactor_engine::tokio::TokioBackend::core_idle_poll",
+          "swactor_engine::tokio::TokioBackend::drop",
+          "swactor_engine::tokio::TokioBackend::from_runtime",
+          "swactor_engine::tokio::TokioBackend::metrics",
+          "swactor_engine::tokio::TokioBackend::new",
+          "swactor_engine::tokio::TokioBackend::now",
+          "swactor_engine::tokio::TokioBackend::spawn",
+          "swactor_engine::tokio::TokioBackend::spawn_blocking",
+          "swactor_engine::tokio::TokioBackend::timer",
+          "swactor_engine::tokio::TokioConfig::default"
+        ],
+        "crates/engine/src/core_driver.rs": [
+          "swactor_engine::core_driver::CoreDriver::poll",
+          "swactor_engine::core_driver::install"
+        ],
+        "crates/engine/src/stepping.rs": [
+          "swactor_engine::stepping::NoopWaker::wake",
+          "swactor_engine::stepping::SteppingBackend::advance_time",
+          "swactor_engine::stepping::SteppingBackend::capabilities",
+          "swactor_engine::stepping::SteppingBackend::default",
+          "swactor_engine::stepping::SteppingBackend::join_blocking",
+          "swactor_engine::stepping::SteppingBackend::new",
+          "swactor_engine::stepping::SteppingBackend::now",
+          "swactor_engine::stepping::SteppingBackend::pending_task_count",
+          "swactor_engine::stepping::SteppingBackend::spawn",
+          "swactor_engine::stepping::SteppingBackend::spawn_blocking",
+          "swactor_engine::stepping::SteppingBackend::step",
+          "swactor_engine::stepping::SteppingBackend::timer",
+          "swactor_engine::stepping::SteppingBackend::virtual_now",
+          "swactor_engine::stepping::SteppingBackend::with_clock",
+          "swactor_engine::stepping::SteppingInner::drop",
+          "swactor_engine::stepping::SteppingTimer::poll",
+          "swactor_engine::stepping::noop_waker"
+        ]
+      }
+    }
+  },
+  "excluded_files": {
+    "src/error.rs": "error type/codec plumbing; no model action",
+    "src/lib.rs": "module wiring; no model action",
+    "src/process_observer.rs": "process output observer; outside actor core",
+    "src/std/*": "std extension registries; outside core contract (CONTRACT.md \u00a72)",
+    "crates/engine/src/backend.rs": "backend trait definitions; no driver transition",
+    "crates/engine/src/engine.rs": "task spawning/timer support; the driver transition is core_driver.rs",
+    "crates/engine/src/metrics.rs": "engine telemetry; no driver transition",
+    "crates/engine/src/time.rs": "timer support; no driver transition",
+    "crates/engine/src/lib.rs": "module wiring; no driver transition",
+    "src/trace.rs": "test-only core trace hook; exercised by tests/actor_core_trace, not a model action or scoped runtime transition"
+  },
+  "thresholds": {
+    "surfaces": {
+      "admission": {
+        "tc_min": 100.0,
+        "ac_min": 100.0
+      },
+      "delivery": {
+        "tc_min": 100.0,
+        "ac_min": 100.0
+      },
+      "engine": {
+        "tc_min": 100.0,
+        "ac_min": 100.0
+      },
+      "inbox": {
+        "tc_min": 100.0,
+        "ac_min": 100.0
+      },
+      "lifecycle": {
+        "tc_min": 100.0,
+        "ac_min": 100.0
+      },
+      "selection": {
+        "tc_min": 100.0,
+        "ac_min": 100.0
+      }
+    },
+    "core_files": {
+      "src/extension.rs": {
+        "lines": 100.0,
+        "reachable_regions": 100.0
+      },
+      "src/runtime.rs": {
+        "lines": 93.04,
+        "reachable_regions": 100.0
+      },
+      "src/admin.rs": {
+        "lines": 100.0,
+        "reachable_regions": 100.0
+      },
+      "src/actor.rs": {
+        "lines": 99.12,
+        "reachable_regions": 100.0
+      },
+      "src/channel.rs": {
+        "lines": 100.0,
+        "reachable_regions": 100.0
+      },
+      "src/delivery.rs": {
+        "lines": 100.0,
+        "reachable_regions": 100.0
+      },
+      "src/config.rs": {
+        "lines": 100.0,
+        "reachable_regions": 100.0
+      },
+      "src/worker.rs": {
+        "lines": 99.17,
+        "reachable_regions": 100.0
+      },
+      "src/stats.rs": {
+        "lines": 99.03,
+        "reachable_regions": 100.0
+      }
+    },
+    "engine_files": {
+      "crates/engine/src/tokio.rs": {
+        "lines": 99.12,
+        "reachable_regions": 100.0
+      },
+      "crates/engine/src/core_driver.rs": {
+        "lines": 95.83,
+        "reachable_regions": 100.0
+      },
+      "crates/engine/src/stepping.rs": {
+        "lines": 100.0,
+        "reachable_regions": 100.0
+      }
+    },
+    "core_branches": 86.0,
+    "engine_branches": 90.9,
+    "core_reachable_regions": 100.0,
+    "engine_reachable_regions": 100.0
+  },
+  "transitions": [
+    {
+      "action": "spawn",
+      "surface": "lifecycle",
+      "symbols": [
+        "Runtime::spawn",
+        "ActorPool::insert",
+        "DeferredIngress::on_spawn"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "newInbox",
+      "surface": "inbox",
+      "symbols": [
+        "Runtime::new_inbox",
+        "Runtime::inbox_with_capacity",
+        "Inbox::addr"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "admit",
+      "surface": "admission",
+      "symbols": [
+        "Runtime::send_to",
+        "RuntimeShared::route_nonlocal",
+        "InboxRegistry::try_deliver"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "drop",
+      "surface": "delivery",
+      "symbols": [
+        "ActorPool::cleanup_dead",
+        "Worker::cleanup_dead_actors"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "deliver",
+      "surface": "delivery",
+      "symbols": [
+        "InboxRegistry::try_deliver",
+        "ActorPool::deliver",
+        "Worker::deliver_transfer"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "start",
+      "surface": "selection",
+      "symbols": [
+        "Actor::on_start",
+        "ActorPool::tick_all"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "begin",
+      "surface": "selection",
+      "symbols": [
+        "Actor::handle_any",
+        "ActorPool::tick_all"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "endOk",
+      "surface": "selection",
+      "symbols": [
+        "Actor::handle_any",
+        "ActorPool::tick_all"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "endPanic",
+      "surface": "selection",
+      "symbols": [
+        "Actor::handle_any",
+        "ActorPool::tick_all",
+        "ActorPool::cleanup_dead",
+        "Worker::cleanup_dead_actors"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "mismatch",
+      "surface": "selection",
+      "symbols": [
+        "Inbox::try_recv",
+        "Actor::handle_any"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "recv",
+      "surface": "inbox",
+      "symbols": [
+        "Inbox::try_recv",
+        "Receiver::try_recv"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "closeInbox",
+      "surface": "inbox",
+      "symbols": [
+        "Inbox::drop",
+        "InboxRegistry::unregister",
+        "RuntimeShared::route_nonlocal"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "stop",
+      "surface": "lifecycle",
+      "symbols": [
+        "Ctx::stop_self",
+        "WorkerContext::request_stop",
+        "determine_stop_reason",
+        "is_on_stop_eligible"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "cleanup",
+      "surface": "lifecycle",
+      "symbols": [
+        "Worker::cleanup_dead_actors",
+        "ActorPool::cleanup_dead"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "suspend",
+      "surface": "lifecycle",
+      "symbols": [
+        "RuntimeAdmin::suspend_actor",
+        "ActorPool::suspend_actor_admin"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "resume",
+      "surface": "lifecycle",
+      "symbols": [
+        "RuntimeAdmin::resume_actor",
+        "ActorPool::resume_actor_admin"
+      ],
+      "harness": "core"
+    },
+    {
+      "action": "ENGINE-NR",
+      "surface": "engine",
+      "symbols": [
+        "CoreDriver::poll",
+        "Worker::try_tick"
+      ],
+      "harness": "engine"
+    },
+    {
+      "action": "ENGINE-WAKE",
+      "surface": "engine",
+      "symbols": [
+        "CoreDriver::poll",
+        "core_driver::install",
+        "Worker::prepare_park"
+      ],
+      "harness": "engine"
+    },
+    {
+      "action": "IMPL-PROGRESS",
+      "surface": "engine",
+      "symbols": [
+        "CoreDriver::poll",
+        "Worker::try_tick"
+      ],
+      "harness": "engine"
+    }
+  ],
+  "classifications": [
+    {
+      "match": "swactor_engine::core_driver::CoreDriver::poll",
+      "kind": "unreachable",
+      "reason": "idle deadline-zero branch requires an ingress send to land between try_tick and prepare_park; the deterministic stepping driver exposes no such interleaving"
+    },
+    {
+      "match": "swactor_engine::tokio::TokioBackend::new",
+      "kind": "unreachable",
+      "reason": "runtime build failure arm requires OS resource exhaustion; no backend input deterministically fails Builder::build"
+    },
+    {
+      "match": "swactor_engine::tokio::TokioBackend::drop",
+      "kind": "unreachable",
+      "reason": "the runtime Option is Some for every constructor; the None arm is unrepresentable"
+    },
+    {
+      "match": "swactor::actor::ActorAddress::fmt",
+      "kind": "unreachable",
+      "reason": "Formatter writes to String/infallible sinks; the write-error arm is unrepresentable in a test formatter"
+    },
+    {
+      "match": "swactor::admin::RuntimeAdmin::get_actor_state",
+      "kind": "unreachable",
+      "reason": "downcast fallback is unreachable after TypeId equality; the not_found closure requires a routed address without a slot, which the single-threaded host cannot produce"
+    },
+    {
+      "match": "swactor::admin::RuntimeAdmin::replace_actor_state",
+      "kind": "unreachable",
+      "reason": "downcast fallback is unreachable after TypeId equality"
+    },
+    {
+      "match": "swactor::runtime::RuntimeAddress::fmt",
+      "kind": "unreachable",
+      "reason": "Formatter writes to String/infallible sinks; the write-error arm is unrepresentable in a test formatter"
+    },
+    {
+      "match": "swactor::stats::MetricsControl::set_level",
+      "kind": "unreachable",
+      "reason": "CAS retry arm requires a concurrent level change; the deterministic host drives one thread"
+    },
+    {
+      "match": "swactor::stats::WorkerStats::record_tick_duration",
+      "kind": "unreachable",
+      "reason": "the internal generation guard can only fail if a level changes between the outer guard and this call, which requires a concurrent writer"
+    },
+    {
+      "match": "swactor::stats::tick_bucket_upper_ns",
+      "kind": "unreachable",
+      "reason": "bucket 63 requires a tick of at least 2^62 ns (about 146 years)"
+    },
+    {
+      "match": "swactor::worker::ActorPool::cleanup_dead",
+      "kind": "unreachable",
+      "reason": "dead_addrs is collected from the same map immediately before removal; the remove-None arm is unrepresentable"
+    },
+    {
+      "match": "swactor::worker::ActorPool::deliver",
+      "kind": "unreachable",
+      "reason": "the downcast arm is unreachable after is::<StopWithSignal>; the missing-slot arm requires a pool/address-map split the single-threaded host cannot schedule"
+    },
+    {
+      "match": "swactor::worker::ActorPool::resume_actor_admin",
+      "kind": "unreachable",
+      "reason": "the None arm requires a routed address whose slot vanished before the admin command is applied; this needs a concurrent engine race"
+    },
+    {
+      "match": "swactor::worker::ActorPool::stop_actor_admin",
+      "kind": "unreachable",
+      "reason": "the None arm requires a routed address whose slot vanished before the admin command is applied; this needs a concurrent engine race"
+    },
+    {
+      "match": "swactor::worker::ActorPool::suspend_actor_admin",
+      "kind": "unreachable",
+      "reason": "the None arm requires a routed address whose slot vanished before the admin command is applied; this needs a concurrent engine race"
+    },
+    {
+      "match": "swactor::worker::ActorPool::tick_all",
+      "kind": "unreachable",
+      "reason": "the StopWithSignal downcast arm is unreachable after is::<StopWithSignal>; the 32-distinct-type guard is unreachable because a slot observes at most three type names (Incoming, Down, ActorExited)"
+    },
+    {
+      "match": "swactor::worker::Worker::apply_admin_command",
+      "kind": "unreachable",
+      "reason": "the not_found arms require a routed address whose slot vanished before the admin command is applied; this needs a concurrent engine race"
+    },
+    {
+      "match": "swactor::worker::Worker::prepare_park",
+      "kind": "unreachable",
+      "reason": "a non-empty ingress queue at prepare_park requires a send between try_tick and prepare_park; race-only under a single-threaded driver"
+    },
+    {
+      "match": "swactor::admin::RuntimeAdmin::replace_actor_state",
+      "kind": "adapter",
+      "reason": "admin snapshot/replace path"
+    },
+    {
+      "match": "swactor::admin::ActorStateSnapshot::new",
+      "kind": "adapter",
+      "reason": "admin snapshot/replace path"
+    },
+    {
+      "match": "swactor::actor::Actor::replace_inner",
+      "kind": "adapter",
+      "reason": "admin snapshot/replace path"
+    },
+    {
+      "match": "swactor::runtime::ExternalSender::send_to",
+      "kind": "adapter",
+      "reason": "external sender admission path"
+    },
+    {
+      "match": "swactor::runtime::Runtime::spawn_with_env",
+      "kind": "adapter",
+      "reason": "spawn-with-environment adapter path"
+    },
+    {
+      "match": "swactor::actor::Ctx::stop_with",
+      "kind": "adapter",
+      "reason": "stop-with-exit-value adapter path"
+    },
+    {
+      "match": "swactor::actor::ActorInterface::on_start",
+      "kind": "outside",
+      "reason": "default callback body is a no-op; lifecycle is observed through Actor::on_start"
+    },
+    {
+      "match": "swactor::actor::ActorInterface::on_stop",
+      "kind": "outside",
+      "reason": "default callback body is a no-op; lifecycle is observed through Actor::on_stop"
+    },
+    {
+      "match": "swactor::actor::ActorInterface::handle_down",
+      "kind": "outside",
+      "reason": "watch/down callback is an extension seam; not modeled in Spec.lean"
+    },
+    {
+      "match": "swactor::actor::ActorInterface::on_actor_exit",
+      "kind": "outside",
+      "reason": "death callback is an extension seam; CORE-DEATH is adapter-only"
+    },
+    {
+      "match": "swactor_engine::core_driver::CoreDriver::poll",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor_engine::stepping::SteppingBackend::step",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor_engine::tokio::TokioBackend::new",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor_engine::tokio::TokioBackend::drop",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::actor::Ctx::send",
+      "kind": "unreachable",
+      "reason": "trace-emission arm is only reached when a core trace hook is installed; tests/actor_core_trace covers it outside the scoped model scenario matrix"
+    },
+    {
+      "match": "swactor::actor::Ctx::spawn",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::actor::Actor::on_stop",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::WorkerContext::send_any",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::route_runtime_message",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::Worker::has_work",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::DeferredIngress::dispatch_or_park",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::DeferredIngress::drain",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::Worker::deliver_transfer",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::Worker::prepare_park",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::ActorPool::deliver",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::ActorPool::tick_all",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::Worker::try_tick",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::ActorPool::cleanup_dead",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::Worker::cleanup_dead_actors",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::runtime::Inbox::drop",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::runtime::Runtime::send_to",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::runtime::Runtime::inbox_with_capacity",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::runtime::Inbox::addr",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::actor::Actor::handle_any",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::determine_stop_reason",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::is_on_stop_eligible",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::admin::RuntimeAdmin::suspend_actor",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::admin::RuntimeAdmin::resume_actor",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::ActorPool::suspend_actor_admin",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "swactor::worker::ActorPool::resume_actor_admin",
+      "kind": "adapter",
+      "reason": "uncovered branches in an adapter-mapped function"
+    },
+    {
+      "match": "core::",
+      "kind": "outside",
+      "reason": "standard-library trait glue; no actor-core action"
+    },
+    {
+      "match": "swactor::actor::CapabilitySet",
+      "kind": "outside",
+      "reason": "data/helper type; outside the modeled actor contract"
+    },
+    {
+      "match": "swactor::actor::Environment",
+      "kind": "outside",
+      "reason": "data/helper type; outside the modeled actor contract"
+    },
+    {
+      "match": "swactor::actor::LogicalName",
+      "kind": "outside",
+      "reason": "data/helper type; outside the modeled actor contract"
+    },
+    {
+      "match": "swactor::actor::MonitorRef",
+      "kind": "outside",
+      "reason": "data/helper type; outside the modeled actor contract"
+    },
+    {
+      "match": "swactor::actor::ExitValue",
+      "kind": "outside",
+      "reason": "data/helper type; outside the modeled actor contract"
+    },
+    {
+      "match": "swactor::actor::Down",
+      "kind": "outside",
+      "reason": "data/helper type; outside the modeled actor contract"
+    },
+    {
+      "match": "swactor::actor::ActorExited",
+      "kind": "outside",
+      "reason": "data/helper type; outside the modeled actor contract"
+    },
+    {
+      "match": "swactor::actor::Actor::as_any",
+      "kind": "outside",
+      "reason": "admin downcast plumbing; outside the actor contract"
+    },
+    {
+      "match": "swactor::actor::Actor::as_any_mut",
+      "kind": "outside",
+      "reason": "admin downcast plumbing; outside the actor contract"
+    },
+    {
+      "match": "swactor::actor::Actor::metadata",
+      "kind": "outside",
+      "reason": "admin metadata; outside the actor contract"
+    },
+    {
+      "match": "swactor::actor::ActorAddress::fmt",
+      "kind": "outside",
+      "reason": "address formatting; no model action"
+    },
+    {
+      "match": "swactor::actor::ActorAddress::to_full_hex",
+      "kind": "outside",
+      "reason": "address formatting; no model action"
+    },
+    {
+      "match": "swactor::actor::Ctx::environment",
+      "kind": "outside",
+      "reason": "context accessor; no model action"
+    },
+    {
+      "match": "swactor::actor::Ctx::mailbox_depth",
+      "kind": "outside",
+      "reason": "context accessor; no model action"
+    },
+    {
+      "match": "swactor::actor::Ctx::message_type_counts",
+      "kind": "outside",
+      "reason": "context accessor; no model action"
+    },
+    {
+      "match": "swactor::actor::Ctx::messages_processed",
+      "kind": "outside",
+      "reason": "context accessor; no model action"
+    },
+    {
+      "match": "swactor::actor::Ctx::parent",
+      "kind": "outside",
+      "reason": "context accessor; no model action"
+    },
+    {
+      "match": "swactor::actor::Ctx::raw_inner",
+      "kind": "outside",
+      "reason": "context accessor; no model action"
+    },
+    {
+      "match": "swactor::actor::Ctx::system_info",
+      "kind": "outside",
+      "reason": "context accessor; no model action"
+    },
+    {
+      "match": "swactor::actor::Ctx::stop_actor",
+      "kind": "outside",
+      "reason": "privileged self-stop helper; outside the modeled stop transition"
+    },
+    {
+      "match": "swactor::admin::",
+      "kind": "outside",
+      "reason": "admin API; privileged and outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::RuntimeAdmin::",
+      "kind": "outside",
+      "reason": "admin API; privileged and outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::Runtime::metrics",
+      "kind": "outside",
+      "reason": "runtime/admin/telemetry plumbing; outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::Runtime::stats",
+      "kind": "outside",
+      "reason": "runtime/admin/telemetry plumbing; outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::Runtime::set_stats_hook",
+      "kind": "outside",
+      "reason": "runtime/admin/telemetry plumbing; outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::Runtime::create_sender",
+      "kind": "outside",
+      "reason": "runtime/admin/telemetry plumbing; outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::Runtime::is_local_actor",
+      "kind": "outside",
+      "reason": "runtime/admin/telemetry plumbing; outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::Runtime::extension",
+      "kind": "outside",
+      "reason": "runtime/admin/telemetry plumbing; outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::Runtime::stop_actor",
+      "kind": "outside",
+      "reason": "runtime/admin/telemetry plumbing; outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::RuntimeParts::with_extension",
+      "kind": "outside",
+      "reason": "runtime assembly; outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::RuntimeParts::with_stats_hook",
+      "kind": "outside",
+      "reason": "runtime assembly; outside the core contract"
+    },
+    {
+      "match": "swactor::runtime::RuntimeAddress::fmt",
+      "kind": "outside",
+      "reason": "address formatting/identity helper; no model action"
+    },
+    {
+      "match": "swactor::runtime::RuntimeAddress::new_random",
+      "kind": "outside",
+      "reason": "address formatting/identity helper; no model action"
+    },
+    {
+      "match": "swactor::runtime::SingleThreadRuntime::has_work",
+      "kind": "outside",
+      "reason": "test-host convenience; outside the actor contract"
+    },
+    {
+      "match": "swactor::runtime::SingleThreadRuntime::runtime",
+      "kind": "outside",
+      "reason": "test-host convenience; outside the actor contract"
+    },
+    {
+      "match": "swactor::runtime::SingleThreadRuntime::tick",
+      "kind": "outside",
+      "reason": "test-host convenience; outside the actor contract"
+    },
+    {
+      "match": "swactor::runtime::ExternalSender::clone",
+      "kind": "outside",
+      "reason": "sender handle cloning; no model action"
+    },
+    {
+      "match": "swactor::worker::ActorPool::actor_snapshots_into",
+      "kind": "outside",
+      "reason": "admin/statistics snapshot path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::ActorPool::actor_summaries_into",
+      "kind": "outside",
+      "reason": "admin/statistics snapshot path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::ActorPool::actor_summary",
+      "kind": "outside",
+      "reason": "admin/statistics snapshot path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::ActorPool::actor_summary_from_slot",
+      "kind": "outside",
+      "reason": "admin/statistics snapshot path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::ActorPool::get_actor_erased_mut",
+      "kind": "outside",
+      "reason": "admin/statistics snapshot path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::ActorPool::stop_actor_admin",
+      "kind": "outside",
+      "reason": "admin/statistics snapshot path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::ActorPool::take_vital_dirty",
+      "kind": "outside",
+      "reason": "admin/statistics snapshot path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::Worker::publish_actor_stats",
+      "kind": "outside",
+      "reason": "admin/statistics path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::Worker::send_admin_reply",
+      "kind": "outside",
+      "reason": "admin/statistics path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::Worker::apply_admin_command",
+      "kind": "outside",
+      "reason": "admin/statistics path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::Worker::admin_target",
+      "kind": "outside",
+      "reason": "admin/statistics path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::WorkerContext::post_worker_request",
+      "kind": "outside",
+      "reason": "extension/process-observer path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::WorkerContext::process_output_observer",
+      "kind": "outside",
+      "reason": "extension/process-observer path; outside the core contract"
+    },
+    {
+      "match": "swactor::worker::WorkerContext::system_info",
+      "kind": "outside",
+      "reason": "extension/process-observer path; outside the core contract"
+    },
+    {
+      "match": "swactor::extension::RuntimeExtension::create_worker_extension",
+      "kind": "outside",
+      "reason": "extension construction; outside the core contract"
+    },
+    {
+      "match": "swactor::delivery::AddressMap::len",
+      "kind": "outside",
+      "reason": "address-map introspection; no model action"
+    },
+    {
+      "match": "swactor::delivery::AddressMap::placements",
+      "kind": "outside",
+      "reason": "address-map introspection; no model action"
+    },
+    {
+      "match": "swactor::delivery::AddrHasher::write",
+      "kind": "outside",
+      "reason": "hasher helper; no model action"
+    },
+    {
+      "match": "swactor::delivery::TickContext::transfer_tx",
+      "kind": "outside",
+      "reason": "ingress queue accessor used by routing; no separate model action"
+    },
+    {
+      "match": "swactor::actor::Ctx::suspend_self",
+      "kind": "gap",
+      "reason": "self-suspend has no adapter; admin suspend is the only exercised path",
+      "missing": "self_suspend"
+    },
+    {
+      "match": "swactor::worker::WorkerContext::request_suspend",
+      "kind": "gap",
+      "reason": "self-suspend has no adapter; admin suspend is the only exercised path",
+      "missing": "self_suspend"
+    },
+    {
+      "match": "swactor::worker::WorkerContext::request_stop_with",
+      "kind": "gap",
+      "reason": "stop-with-exit-value is not modeled",
+      "missing": "stop_with_exit_value"
+    },
+    {
+      "match": "swactor::channel::",
+      "kind": "gap",
+      "reason": "channel overflow and waker paths have no adapter",
+      "missing": "channel_overflow_waker"
+    },
+    {
+      "match": "swactor::delivery::Sender::try_send_any",
+      "kind": "gap",
+      "reason": "channel overflow and waker paths have no adapter",
+      "missing": "channel_overflow_waker"
+    },
+    {
+      "match": "swactor_engine::stepping::",
+      "kind": "outside",
+      "reason": "backend/test-support method; outside the driver transition"
+    },
+    {
+      "match": "swactor_engine::tokio::LazySleep",
+      "kind": "outside",
+      "reason": "backend/test-support method; outside the driver transition"
+    },
+    {
+      "match": "swactor_engine::tokio::TokioBackend::from_runtime",
+      "kind": "outside",
+      "reason": "backend/test-support method; outside the driver transition"
+    },
+    {
+      "match": "swactor_engine::tokio::TokioBackend::metrics",
+      "kind": "outside",
+      "reason": "backend/test-support method; outside the driver transition"
+    },
+    {
+      "match": "swactor_engine::tokio::TokioBackend::now",
+      "kind": "outside",
+      "reason": "backend/test-support method; outside the driver transition"
+    },
+    {
+      "match": "swactor_engine::tokio::TokioBackend::spawn_blocking",
+      "kind": "outside",
+      "reason": "backend/test-support method; outside the driver transition"
+    },
+    {
+      "match": "swactor_engine::tokio::TokioBackend::timer",
+      "kind": "outside",
+      "reason": "backend/test-support method; outside the driver transition"
+    },
+    {
+      "match": "swactor::runtime::Inbox::emit_recv",
+      "kind": "unreachable",
+      "reason": "test-only core trace hook; exercised by tests/actor_core_trace, not by the scoped model scenario matrix"
+    },
+    {
+      "match": "swactor::runtime::Runtime::set_core_trace_hook",
+      "kind": "unreachable",
+      "reason": "test-only core trace hook installation; exercised by tests/actor_core_trace, not by the scoped model scenario matrix"
+    }
+  ],
+  "unreachable_file_level": {
+    "src/runtime.rs": "file-level regions are RuntimeAddress::fmt write-error arms and the monomorphized admin get/replace closure bodies whose remaining arms are documented unreachable on RuntimeAdmin::get_actor_state / replace_actor_state",
+    "src/actor.rs": "file-level regions are the infallible Formatter write-error arms of ActorAddress::fmt"
+  }
+}

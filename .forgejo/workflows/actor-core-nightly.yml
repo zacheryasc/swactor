@@ -1,0 +1,33 @@
+name: actor-core nightly fuzz
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: actor-core-nightly
+  cancel-in-progress: false
+
+jobs:
+  long-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      ACTOR_FUZZ_LONG: "1"
+      ACTOR_FUZZ_MAX_SECONDS: "5400"
+      ACTOR_FUZZ_WORKERS: "4"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust and Lean toolchains
+        run: |
+          rustup show active-toolchain
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+
+      - name: Run bounded long fuzz campaign
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          verification/actor-core/check.sh
+          verification/actor-core/fuzz.sh
