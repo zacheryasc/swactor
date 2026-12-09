@@ -1,7 +1,7 @@
 use crate::Instant;
 use std::any::{Any, TypeId};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 
@@ -24,6 +24,7 @@ use crate::stats::{
 };
 // Re-export stats types so existing code using `runtime::*` still works
 use crate::Error;
+use crate::trace::{CoreTraceHook, TraceCtx};
 use crate::worker::Worker;
 
 /// Generic message inbox for receiving messages outside of the runtime.
@@ -39,7 +40,17 @@ impl<M: Message> Inbox<M> {
     }
 
     pub fn try_recv(&self) -> Option<M> {
-        self.inner.try_recv()
+        let msg = self.inner.try_recv();
+        if msg.is_some() {
+            self.emit_recv();
+        }
+        msg
+    }
+
+    fn emit_recv(&self) {
+        if let Some(shared) = self.runtime.upgrade() {
+            TraceCtx::from_shared(&shared).emit_recv(self.addr, Some(std::any::type_name::<M>()));
+        }
     }
 
     /// Wait asynchronously for the next message delivered to this external
@@ -49,7 +60,11 @@ impl<M: Message> Inbox<M> {
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<M> {
-        self.inner.poll_recv(cx)
+        let poll = self.inner.poll_recv(cx);
+        if poll.is_ready() {
+            self.emit_recv();
+        }
+        poll
     }
 
     /// Poll up to `max_ticks` times, driving `host` once per attempt, returning
@@ -57,7 +72,7 @@ impl<M: Message> Inbox<M> {
     pub fn recv_ticking(&self, host: &mut SingleThreadRuntime, max_ticks: usize) -> Option<M> {
         for _ in 0..max_ticks {
             host.try_tick();
-            if let Some(msg) = self.inner.try_recv() {
+            if let Some(msg) = self.try_recv() {
                 return Some(msg);
             }
         }
@@ -69,6 +84,7 @@ impl<M: Message> Drop for Inbox<M> {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.upgrade() {
             runtime.inbox_registry.unregister(&self.addr);
+            TraceCtx::from_shared(&runtime).emit_close_inbox(self.addr);
         }
     }
 }
@@ -123,6 +139,10 @@ pub(crate) struct RuntimeShared {
     /// Round-robin cursor for runtime-handle spawns.
     pub(crate) rr_worker: AtomicUsize,
     pub(crate) stats_hook: OnceLock<Arc<dyn StatsHook>>,
+    /// Optional diagnostic core-transition observer (see [`crate::trace`]).
+    pub(crate) core_trace_hook: OnceLock<Arc<dyn CoreTraceHook>>,
+    /// Trace-local occurrence sequence; only advanced when a hook is installed.
+    pub(crate) trace_seq: AtomicU64,
     pub(crate) process_output_observer:
         OnceLock<Arc<dyn crate::process_observer::ProcessOutputObserver>>,
     pub(crate) created_at: Instant,
@@ -152,16 +172,17 @@ impl RuntimeShared {
         addr: ActorAddress,
         msg: Box<dyn Any + Send>,
     ) -> Result<(), Error> {
+        let trace = TraceCtx::from_shared(self);
         #[cfg(feature = "transport")]
         {
             if self.inbox_registry.contains(&addr) {
-                return self.inbox_registry.try_deliver(addr, msg);
+                return self.inbox_registry.try_deliver(trace, addr, msg);
             }
             if let Some(sink) = self.remote_sink.get() {
                 return sink.send(addr, msg);
             }
         }
-        self.inbox_registry.try_deliver(addr, msg)
+        self.inbox_registry.try_deliver(trace, addr, msg)
     }
 }
 
@@ -316,6 +337,8 @@ impl RuntimeParts {
             metrics_control,
             rr_worker: AtomicUsize::new(0),
             stats_hook: OnceLock::new(),
+            core_trace_hook: OnceLock::new(),
+            trace_seq: AtomicU64::new(0),
             process_output_observer: OnceLock::new(),
             created_at: Instant::now(),
             #[cfg(feature = "transport")]
@@ -475,6 +498,10 @@ impl Runtime {
             None => self.shared.route_nonlocal(addr, boxed),
         };
 
+        if result.is_ok() {
+            TraceCtx::from_shared(&self.shared).emit_admit(addr, Some(std::any::type_name::<M>()));
+        }
+
         #[cfg(feature = "tracing")]
         tracing::trace!(dest = %addr, "message.sent");
 
@@ -597,6 +624,17 @@ impl Runtime {
         let _ = self.shared.stats_hook.set(hook);
     }
 
+    /// Install the diagnostic core-transition observer.
+    ///
+    /// The hook can be set at most once per runtime; a second call returns an
+    /// error and leaves the first hook installed. See [`crate::trace`].
+    pub fn set_core_trace_hook(&self, hook: Arc<dyn CoreTraceHook>) -> Result<(), Error> {
+        self.shared
+            .core_trace_hook
+            .set(hook)
+            .map_err(|_| Error::from("core trace hook already set"))
+    }
+
     /// Set the sink for non-local (remote) message delivery.
     ///
     /// The sink owns all codec/transport concerns; core only knows how to hand
@@ -616,7 +654,8 @@ impl Runtime {
             self.shared.transfer_txs[w.index()].send(Envelope::new(addr, msg));
             Ok(())
         } else {
-            self.shared.inbox_registry.try_deliver(addr, msg)
+            let trace = TraceCtx::from_shared(&self.shared);
+            self.shared.inbox_registry.try_deliver(trace, addr, msg)
         }
     }
 }
@@ -630,11 +669,12 @@ impl RuntimeAdmin<'_> {
 
     fn ready<T: Message>(&self, result: AdminResult<T>) -> Result<Admin<T>, Error> {
         let (admin, reply_to) = self.new_admin::<T>();
+        let trace = TraceCtx::from_shared(&self.runtime.shared);
         let _ = self
             .runtime
             .shared
             .inbox_registry
-            .try_deliver(reply_to, Box::new(result));
+            .try_deliver(trace, reply_to, Box::new(result));
         Ok(admin)
     }
 

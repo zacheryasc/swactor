@@ -1,0 +1,148 @@
+# Core contract v0 cases. One case per behavioral rule.
+
+case inbox_typed local
+inbox i 7
+send i m1 7 10
+deliver m1
+recv i
+expect
+inbox_created i
+accepted i m1 7 10
+delivered m1 i
+received i m1
+
+case inbox_type_mismatch local
+inbox i 7
+send i m1 9 10
+recv i
+recv i
+expect
+inbox_created i
+accepted i m1 9 10
+mismatch m1 i
+empty i
+empty i
+
+case actor_handle local
+actor a 1
+start a
+send a m1 1 42
+deliver m1
+begin a
+end a
+expect
+spawned a
+started a
+accepted a m1 1 42
+delivered m1 a
+began a m1
+handled a m1
+
+case actor_type_mismatch local
+actor a 1
+start a
+send a m1 2 42
+expect
+spawned a
+started a
+accepted a m1 2 42
+mismatch m1 a
+
+case actor_panic local
+actor a 1
+start a
+send a m1 1 1
+deliver m1
+begin a
+panic a
+cleanup a
+expect
+spawned a
+started a
+accepted a m1 1 1
+delivered m1 a
+began a m1
+panicked a m1
+cleaned a
+
+case stop_discards_pending local
+actor a 1
+start a
+send a m1 1 1
+deliver m1
+send a m2 1 2
+deliver m2
+stop a
+cleanup a
+expect
+spawned a
+started a
+accepted a m1 1 1
+delivered m1 a
+accepted a m2 1 2
+delivered m2 a
+stop_requested a
+dropped m1
+dropped m2
+cleaned a
+
+case close_inbox local
+inbox i 7
+send i m1 7 1
+deliver m1
+close i
+send i m2 7 2
+expect
+inbox_created i
+accepted i m1 7 1
+delivered m1 i
+closed i
+dropped m1
+rejected i
+
+case distinct_occurrences local
+actor a 1
+start a
+send a m1 1 7
+send a m2 1 7
+deliver m1
+deliver m2
+begin a
+end a
+begin a
+end a
+expect
+spawned a
+started a
+accepted a m1 1 7
+accepted a m2 1 7
+delivered m1 a
+delivered m2 a
+began a m1
+handled a m1
+began a m2
+handled a m2
+
+case suspend_resume local
+actor a 1
+start a
+suspend a
+resume a
+send a m1 1 1
+deliver m1
+begin a
+end a
+expect
+spawned a
+started a
+suspended a
+resumed a
+accepted a m1 1 1
+delivered m1 a
+began a m1
+handled a m1
+
+case unknown_target local
+send missing m1 1 1
+expect
+rejected missing

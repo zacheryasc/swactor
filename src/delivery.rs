@@ -3,6 +3,7 @@ use crate::actor::{ActorAddress, Message, SpawnRequest};
 use crate::channel::Sender;
 use crate::config::RuntimeConfig;
 use crate::stats::WorkerStats;
+use crate::trace::{DropReason, TraceCtx};
 use parking_lot::RwLock;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -139,13 +140,19 @@ impl Envelope {
 
 /// Type-erased sender for external inboxes.
 pub(crate) trait SenderT: Send + Sync {
-    fn try_send_any(&self, msg: Box<dyn Any + Send>);
+    /// Send a message, returning the inbox's message type on success and the
+    /// expected type on a downcast mismatch.
+    fn try_send_any(&self, msg: Box<dyn Any + Send>) -> Result<&'static str, &'static str>;
 }
 
 impl<M: Message> SenderT for Sender<M> {
-    fn try_send_any(&self, msg: Box<dyn Any + Send>) {
-        if let Ok(typed) = msg.downcast::<M>() {
-            Sender::send(self, *typed);
+    fn try_send_any(&self, msg: Box<dyn Any + Send>) -> Result<&'static str, &'static str> {
+        match msg.downcast::<M>() {
+            Ok(typed) => {
+                Sender::send(self, *typed);
+                Ok(std::any::type_name::<M>())
+            }
+            Err(_) => Err(std::any::type_name::<M>()),
         }
     }
 }
@@ -175,10 +182,23 @@ impl InboxRegistry {
         self.senders.read().contains_key(addr)
     }
 
-    pub fn try_deliver(&self, addr: ActorAddress, msg: Box<dyn Any + Send>) -> Result<(), Error> {
+    pub fn try_deliver(
+        &self,
+        trace: TraceCtx<'_>,
+        addr: ActorAddress,
+        msg: Box<dyn Any + Send>,
+    ) -> Result<(), Error> {
         let senders = self.senders.read();
         if let Some(sender) = senders.get(&addr) {
-            sender.try_send_any(msg);
+            let result = sender.try_send_any(msg);
+            // Drop the registry lock before invoking the user hook.
+            drop(senders);
+            match result {
+                Ok(message_type) => trace.emit_deliver(addr, Some(message_type)),
+                Err(expected) => {
+                    trace.emit_drop(addr, Some(expected), DropReason::TypeMismatch);
+                }
+            }
             Ok(())
         } else {
             Err(Error::from("Address not found"))
@@ -202,6 +222,7 @@ pub(crate) struct TickContext<'a> {
     pub(crate) process_output_observer:
         Option<&'a Arc<dyn crate::process_observer::ProcessOutputObserver>>,
     pub(crate) worker_stats: &'a WorkerStats,
+    pub(crate) trace: TraceCtx<'a>,
     pub(crate) num_workers: usize,
     pub(crate) worker_id: WorkerId,
     pub(crate) created_at: crate::Instant,
@@ -240,12 +261,12 @@ impl<'a> TickContext<'a> {
         #[cfg(feature = "transport")]
         {
             if self.inbox_registry.contains(&addr) {
-                return self.inbox_registry.try_deliver(addr, msg);
+                return self.inbox_registry.try_deliver(self.trace, addr, msg);
             }
             if let Some(sink) = self.remote_sink {
                 return sink.send(addr, msg);
             }
         }
-        self.inbox_registry.try_deliver(addr, msg)
+        self.inbox_registry.try_deliver(self.trace, addr, msg)
     }
 }
