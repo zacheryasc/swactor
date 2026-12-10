@@ -10,6 +10,7 @@ use ::telemetry::{
 };
 use anyhow::Result;
 use dashboard::{DashboardHandle, RemoteTelemetry, SamplingDemand};
+use distribution::peer_record_actor::PeerMap;
 use distribution::types::MemberState;
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use iroh_driver::{IrohDriver, TELEMETRY_ALPN};
@@ -31,6 +32,7 @@ pub struct TelemetryPeers {
     pub dashboard: DashboardHandle,
     pub membership: Membership,
     pub access: Access,
+    pub peer_map: PeerMap,
     pub relay: Option<RelayUrl>,
     pub observability: crate::observability::Observability,
     pub metrics: Arc<EngineMetrics>,
@@ -105,6 +107,7 @@ impl NodeTelemetry {
             dashboard,
             membership,
             access,
+            peer_map,
             relay,
             observability,
             metrics,
@@ -243,7 +246,13 @@ impl NodeTelemetry {
                         for collector in subscriptions.values() { collector.retry(); }
                         let statuses = driver.join_statuses();
                         let members = membership.borrow();
-                        let mut visible: BTreeSet<_> = statuses.keys().chain(members.keys()).copied().collect();
+                        let records = peer_map.records();
+                        let mut visible: BTreeSet<_> = statuses
+                            .keys()
+                            .chain(members.keys())
+                            .chain(records.keys())
+                            .copied()
+                            .collect();
                         visible.remove(&driver.node_id());
                         let snapshot = json!({
                             "name": self.name,
@@ -257,9 +266,14 @@ impl NodeTelemetry {
                             "peers": visible.iter().map(|id| {
                                 let peer = PublicKey::from_bytes(&id.0).expect("authenticated node identity");
                                 let connected = driver.has_active_connection(id);
+                                let record = records.get(id);
                                 json!({
                                     "node_id": peer.to_string(),
                                     "admitted": access.is_admitted(&peer),
+                                    "known": record.is_some(),
+                                    "label": record.and_then(|record| record.label.clone()),
+                                    "revision": record.map(|record| record.revision),
+                                    "relay_url": record.and_then(|record| record.relay_url.clone()),
                                     "connected": connected,
                                     "membership": if members.get(id) == Some(&MemberState::Alive) { "alive" } else { "offline" },
                                     "join_phase": statuses.get(id).map(|status| format!("{:?}", status.phase)).unwrap_or_else(|| if connected { "Accepted" } else { "Waiting" }.to_owned()),
