@@ -1124,6 +1124,7 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
             dashboard: dashboard.clone(),
             membership,
             access: access.clone(),
+            peer_map: peer_map.clone(),
             relay: relay.clone(),
             observability: observability.clone(),
             metrics: Arc::clone(&metrics),
