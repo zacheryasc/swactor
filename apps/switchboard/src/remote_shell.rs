@@ -170,6 +170,15 @@ impl Service {
         if let Frame::SessionId(id) = request {
             #[cfg(not(test))]
             {
+                // Check before echoing anything: an unauthorized peer must not
+                // receive an application response on a denied stream.
+                if !self
+                    .access
+                    .allows(&connection.remote_id(), Capability::Shell)
+                {
+                    connection.close(1u32.into(), b"unauthorized: shell capability required");
+                    return Ok(());
+                }
                 session_id = Some(id);
             }
             write_frame(send, &Frame::SessionId(id)).await?;
@@ -183,11 +192,13 @@ impl Service {
         let (target, size, exec) = match request {
             request @ (Frame::Echo(_) | Frame::Sample { .. }) => {
                 #[cfg(not(test))]
-                ensure!(
-                    self.access
-                        .allows(&connection.remote_id(), Capability::Telemetry),
-                    "telemetry access denied"
-                );
+                if !self
+                    .access
+                    .allows(&connection.remote_id(), Capability::Telemetry)
+                {
+                    connection.close(1u32.into(), b"unauthorized: telemetry capability required");
+                    return Ok(());
+                }
                 return self.observability.respond(request, recv, send).await;
             }
             Frame::Describe => {
@@ -200,11 +211,15 @@ impl Service {
                     .copy_slots
                     .try_acquire()
                     .context("file copy capacity exhausted")?;
-                let authorized = self
+                if !self
                     .access
-                    .allows(&connection.remote_id(), Capability::Copy);
+                    .allows(&connection.remote_id(), Capability::Copy)
+                {
+                    connection.close(1u32.into(), b"unauthorized: copy capability required");
+                    return Ok(());
+                }
                 return crate::file_copy::serve(
-                    authorized,
+                    true,
                     &self.driver.listen_addr(),
                     request,
                     recv,
@@ -227,11 +242,13 @@ impl Service {
             "shell request targets another node"
         );
         #[cfg(not(test))]
-        ensure!(
-            self.access
-                .allows(&connection.remote_id(), Capability::Shell),
-            "shell access denied"
-        );
+        if !self
+            .access
+            .allows(&connection.remote_id(), Capability::Shell)
+        {
+            connection.close(1u32.into(), b"unauthorized: shell capability required");
+            return Ok(());
+        }
         let spec = match exec {
             Some((command, args)) => ProcessSpec {
                 command,
