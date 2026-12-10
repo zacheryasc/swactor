@@ -56,8 +56,13 @@ impl FixtureClock {
 #[ignore = "requires independently supervised isolated systemd VM"]
 fn authenticated_machine_member() {
     require_vm("machine-transport");
-    let (operator, stranger, enrolled, substitute) = (key(), key(), key(), key());
-    install_member(operator.public(), enrolled.public(), substitute.public());
+    let (operator, stranger, enrolled, admitted, substitute) = (key(), key(), key(), key(), key());
+    install_member(
+        operator.public(),
+        enrolled.public(),
+        admitted.public(),
+        substitute.public(),
+    );
     systemctl(&["daemon-reload"]);
     systemctl(&["start", MEMBER]);
     let cgroup = systemctl(&["show", "-p", "ControlGroup", "--value", MEMBER]);
@@ -91,6 +96,7 @@ fn authenticated_machine_member() {
                 operator,
                 stranger,
                 enrolled,
+                admitted,
                 substitute,
             },
             &cgroup,
@@ -173,7 +179,12 @@ fn stage_identity(dir: &Path) -> PublicKey {
     identity.public()
 }
 
-fn install_member(operator: PublicKey, enrolled: PublicKey, substitute: PublicKey) {
+fn install_member(
+    operator: PublicKey,
+    enrolled: PublicKey,
+    admitted: PublicKey,
+    substitute: PublicKey,
+) {
     let dir = Path::new(FIXTURE).join("switchboard-member");
     let identity = stage_identity(&dir);
     fs::write(
@@ -197,6 +208,13 @@ fn install_member(operator: PublicKey, enrolled: PublicKey, substitute: PublicKe
         serde_json::json!({
             "label": "fixture-operator",
             "caps": ["shell", "copy", "telemetry", "machine"],
+        }),
+    );
+    peers.insert(
+        admitted.to_string(),
+        serde_json::json!({
+            "label": "fixture-admitted-no-machine",
+            "caps": ["shell", "copy"],
         }),
     );
     fs::write(
@@ -480,6 +498,7 @@ struct Peers {
     operator: SecretKey,
     stranger: SecretKey,
     enrolled: SecretKey,
+    admitted: SecretKey,
     substitute: SecretKey,
 }
 
@@ -493,6 +512,7 @@ async fn contract(
     let operator = endpoint(peers.operator, &[]).await;
     let stranger = endpoint(peers.stranger, &[]).await;
     let enrolled = endpoint(peers.enrolled, &[]).await;
+    let admitted = endpoint(peers.admitted, &[]).await;
     let substitute = endpoint(peers.substitute, &[]).await;
     let client = Client::new(operator.clone(), clock.0.clone()).unwrap();
     let initial = ready(&client, &member, clock).await;
@@ -596,7 +616,12 @@ async fn contract(
         Operation::Terminate { id },
         Operation::Exec { id, argv: argv() },
     ];
-    for (peer, code) in [(&stranger, 0), (&enrolled, 1), (&substitute, 1)] {
+    for (peer, code) in [
+        (&stranger, 0),
+        (&enrolled, 1),
+        (&admitted, 1),
+        (&substitute, 1),
+    ] {
         for op in denied.clone() {
             clock
                 .fuse(CALL, declined(peer, &member, op, 1, code))
@@ -622,7 +647,7 @@ async fn contract(
         "denied Refresh changed readiness"
     );
     println!(
-        "P01: three fresh nonoperator identities denied all seven operations; ledger, cgroup, journal, loop, mount, backing and guest marker unchanged"
+        "P01: stranger, seeded, admitted shell/copy-only, and substituted identities denied all seven machine operations; ledger, cgroup, journal, loop, mount, backing and guest marker unchanged"
     );
 
     let old = endpoint(key(), &[SHELL]).await;
