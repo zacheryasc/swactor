@@ -98,10 +98,10 @@ pub fn load(state: &Path, node: PublicKey) -> LoadedPeerMap {
     }
 }
 
-pub fn self_record(
+pub fn record_at(
     keypair: &Keypair,
     revision: u64,
-    driver: &iroh_driver::IrohDriver,
+    relay_url: Option<String>,
     name: &str,
 ) -> PeerRecord {
     let issued_at_unix_ms = SystemTime::now()
@@ -110,10 +110,24 @@ pub fn self_record(
     PeerRecord::signed(
         keypair,
         revision.max(1),
-        driver.home_relay_url().map(|url| url.to_string()),
+        relay_url,
         Vec::new(),
         Some(name.to_owned()),
         issued_at_unix_ms,
+    )
+}
+
+pub fn self_record(
+    keypair: &Keypair,
+    revision: u64,
+    driver: &iroh_driver::IrohDriver,
+    name: &str,
+) -> PeerRecord {
+    record_at(
+        keypair,
+        revision,
+        driver.home_relay_url().map(|url| url.to_string()),
+        name,
     )
 }
 

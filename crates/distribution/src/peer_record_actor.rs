@@ -17,6 +17,9 @@ use crate::types::{MemberState, NodeId};
 
 pub type PeerMapView = Arc<RwLock<BTreeMap<NodeId, PeerRecord>>>;
 pub type PeerMapNotify = Arc<dyn Fn() + Send + Sync>;
+/// Re-sign this node's current local fields at the requested revision. Used
+/// when a peer replays a higher-revision self record after local state loss.
+pub type PeerMapResign = Arc<dyn Fn(u64) -> Option<PeerRecord> + Send + Sync>;
 
 const BATCH: usize = 16;
 const MAX_GOSSIP_RECORDS: usize = 64;
@@ -39,6 +42,7 @@ pub struct PeerRecordActor {
     store: PeerRecordStore,
     view: PeerMapView,
     notify: PeerMapNotify,
+    resign: PeerMapResign,
     peers: Arc<dyn PeerDirectory>,
     alive: BTreeSet<NodeId>,
     rate: BTreeMap<NodeId, (Instant, u32)>,
@@ -51,6 +55,7 @@ impl PeerRecordActor {
         records: impl IntoIterator<Item = PeerRecord>,
         view: PeerMapView,
         notify: PeerMapNotify,
+        resign: PeerMapResign,
         peers: Arc<dyn PeerDirectory>,
     ) -> Self {
         let mut store = PeerRecordStore::new(self_id, records);
@@ -60,6 +65,7 @@ impl PeerRecordActor {
             store,
             view,
             notify,
+            resign,
             peers,
             alive: BTreeSet::new(),
             rate: BTreeMap::new(),
@@ -174,6 +180,23 @@ impl ActorInterface for PeerRecordActor {
                     }
                 } else if !self.limited(gossip.from, gossip.records.len()) {
                     return;
+                }
+                let observed_self = gossip
+                    .records
+                    .iter()
+                    .filter(|record| record.node == self.self_id)
+                    .map(|record| record.revision)
+                    .max();
+                if observed_self.is_some_and(|revision| {
+                    self.store
+                        .self_revision()
+                        .is_none_or(|current| revision >= current)
+                }) && let Some(revision) = observed_self
+                    && let Some(refreshed) = (self.resign)(revision.saturating_add(1))
+                    && self.store.insert_local(refreshed.clone())
+                {
+                    self.publish();
+                    self.announce(ctx, vec![refreshed], None);
                 }
                 let records = gossip
                     .records

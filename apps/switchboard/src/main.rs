@@ -988,6 +988,19 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         &driver,
         &options.name,
     );
+    let resign: distribution::peer_record_actor::PeerMapResign = {
+        let signing = signing.clone();
+        let relay = driver.home_relay_url().map(|url| url.to_string());
+        let name = options.name.clone();
+        Arc::new(move |revision| {
+            Some(peer_store::record_at(
+                &signing,
+                revision,
+                relay.clone(),
+                &name,
+            ))
+        })
+    };
     let (membership, peer_map) = cluster::install(
         &mut driver,
         runtime.clone(),
@@ -998,6 +1011,7 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
             self_record,
             records: loaded_map.records,
             notify: map_notify,
+            resign,
             view: peer_view,
         },
     )

@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use distribution::peer_record::PeerRecord;
 use distribution::peer_record_actor::{
-    PeerMap, PeerMapNotify, PeerMapView, PeerRecordActor, PeerRecordIn,
+    PeerMap, PeerMapNotify, PeerMapResign, PeerMapView, PeerRecordActor, PeerRecordIn,
 };
 
 use distribution::directory_actor::{DirectoryActor, DirectoryIn};
@@ -29,6 +29,7 @@ pub struct PeerMapConfig {
     pub self_record: PeerRecord,
     pub records: Vec<PeerRecord>,
     pub notify: PeerMapNotify,
+    pub resign: PeerMapResign,
     pub view: PeerMapView,
 }
 
@@ -98,6 +99,7 @@ pub fn install(
         peer_map.records,
         peer_view.clone(),
         peer_map.notify,
+        peer_map.resign,
         peers.clone(),
     ))?;
     let (membership_tx, membership) = watch::channel(HashMap::new());
