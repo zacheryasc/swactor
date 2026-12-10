@@ -7,6 +7,8 @@ pub mod node;
 pub mod node_metadata;
 pub mod node_metadata_actor;
 pub mod peer_auth;
+pub mod peer_record;
+pub mod peer_record_actor;
 pub mod registry;
 pub mod registry_actor;
 pub mod snapshot;

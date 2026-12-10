@@ -664,13 +664,13 @@ mod tests {
             json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":seq*1_000_000_000u64,
             "coverage":{"complete":true},"capabilities":{"fleet_mix":false},"estimated":true,
             "stdin_bytes":input,"stdout_bytes":20,"stderr_bytes":0,"unassigned_bytes":null,
-            "accounting_scope":"operator session payload"})
+            "accounting_scope":"local session payload"})
         };
         family.update(2, sample(1, 10), now);
         family.update(2, sample(2, 20), now);
         let row = &family.rows["session-payload"];
         assert_eq!(row.rates["stdin_bytes"], 10.0);
-        assert_eq!(row.value["accounting_scope"], "operator session payload");
+        assert_eq!(row.value["accounting_scope"], "local session payload");
         assert!(row.value["unassigned_bytes"].is_null());
     }
     #[test]
@@ -678,7 +678,7 @@ mod tests {
         let (view, _plugin, _script) = registration();
         let session = |bytes| {
             json!({"id":u64::MAX,"target":"member","mode":"exec","state":"running",
-            "perspective":"operator","stdin_bytes":0,"stdout_bytes":bytes,"stderr_bytes":0})
+            "perspective":"local","stdin_bytes":0,"stdout_bytes":bytes,"stderr_bytes":0})
         };
         ingest_json(
             view.as_ref(),

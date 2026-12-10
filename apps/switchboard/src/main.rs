@@ -31,6 +31,8 @@ mod test_support {
     }
 }
 
+#[cfg(not(test))]
+mod admin;
 mod bootstrap;
 mod cli_terminal;
 #[cfg(not(test))]
@@ -49,6 +51,8 @@ mod measurement;
 mod names;
 mod observability;
 mod observability_view;
+#[cfg(not(test))]
+mod peer_store;
 mod perf;
 mod protocol;
 mod remote_shell;
@@ -66,6 +70,8 @@ mod windows_service;
 mod fuzz_ir;
 
 #[cfg(not(test))]
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(test))]
 use std::io::IsTerminal;
 #[cfg(not(test))]
 use std::path::PathBuf;
@@ -79,13 +85,15 @@ use dashboard::{DashboardConfig, DashboardHandle};
 #[cfg(not(test))]
 use distribution::peer_auth::PeerAllowList;
 #[cfg(not(test))]
+use distribution::peer_record_actor::PeerMapView;
+#[cfg(not(test))]
 use distribution::types::NodeId;
 #[cfg(not(test))]
 use iroh::{EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
 #[cfg(not(test))]
 use iroh_driver::{IrohDriver, IrohDriverConfig, JoinPhase};
 #[cfg(not(test))]
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 #[cfg(not(test))]
 use swactor::actor::ActorAddress;
 #[cfg(not(test))]
@@ -97,6 +105,8 @@ use swactor_engine::{ActorCompletion, Engine, TaskKind, TaskSpawner, TokioBacken
 use bootstrap::Bootstrap;
 #[cfg(not(test))]
 use lifecycle::{Effect, Lifecycle, NodeIn, PeerObservation};
+#[cfg(not(test))]
+use switchboard::access::Access;
 #[cfg(not(test))]
 use telemetry::TelemetryPeers;
 
@@ -114,6 +124,11 @@ Usage: switchboard [identity] [OPTIONS]\n\
        switchboard trace workload <computer> [--out PATH] [--mib N] [--direction ...] [--source ...] [--probe]\n\
        switchboard trace sweep <computer> [--mib 16,64,256] [--repeat N] [--out PATH]\n\
        switchboard forget-name <computer>\n\
+       switchboard status\n\
+       switchboard peers\n\
+       switchboard grant NODE [--caps shell,copy,telemetry,machine] [--label NAME]\n\
+       switchboard revoke NODE [--caps shell,copy,telemetry,machine]\n\
+       switchboard drop NODE\n\
   connect COMPUTER         Open an interactive terminal (redirected I/O uses ordinary pipes)\n\
   exec COMPUTER -- PROGRAM [ARG...]  Execute directly with byte-exact pipes (no shell expansion)\n\
   cp SOURCE DEST           Copy one file; exactly one operand is COMPUTER:PATH\n\
@@ -130,17 +145,17 @@ Usage: switchboard [identity] [OPTIONS]\n\
   --metrics off|basic|detailed                 Trace recording level (default: detailed)\n\
   forget-name COMPUTER     Explicitly remove a remembered name-to-key binding\n\
   identity                 Create/load the identity and print its public node ID, then exit\n\
-  --state PATH             Identity and name directory (default: per-user application data).\n\
+  --state PATH             Identity, ACL, peer-map, and name directory (default: per-user application data).\n\
                            The CLI control socket always stays in that default directory.\n\
-  --name NAME              Dashboard node label (default: Switchboard)\n\
+  --name NAME              Advertised node label (default: Switchboard)\n\
   --relay URL              Override the relay (default: bootstrap URL or iroh public relays)\n\
-  --peer NODE_ID           Trust and automatically join an additional peer (repeatable)\n\
+  --peer NODE_ID           Admit an additional seed peer (repeatable)\n\
   --dashboard-port PORT    Override dashboard.bind port (0 chooses a free port)\n\
   --shell PATH             Remote shell executable (default: PowerShell on Windows, $SHELL on Unix)\n\
   -V, --version            Print the Git source revision and exit\n\
   -h, --help               Show this help\n\n\
-Clients pin the operator identity from bootstrap.json. The operator accepts public enrollment.\n\
-Only the holder of the pinned operator private key is the operator; joining grants no operator authority.\n\
+Every node authorizes remote operations only through its local access.json ACL.\n\
+bootstrap.json lists seed peers and the relay; it carries no authority.\n\
 The same identity directory must not be used by multiple running nodes.\n\
 Interactive connect forwards Ctrl-C to the remote shell; Ctrl-] disconnects.";
 
@@ -321,23 +336,37 @@ fn load_identity(state: &std::path::Path) -> anyhow::Result<iroh::SecretKey> {
 }
 
 #[cfg(not(test))]
+struct PeerSource {
+    access: Access,
+    relay: Option<RelayUrl>,
+}
+
+#[cfg(not(test))]
 async fn drive_peers(
     driver: &IrohDriver,
-    peers: &[EndpointAddr],
     runtime: &Runtime,
     owner: ActorAddress,
     mut effects: tokio::sync::mpsc::UnboundedReceiver<Effect>,
     telemetry_wake: tokio::sync::mpsc::Sender<()>,
     observability: &observability::Observability,
+    source: PeerSource,
 ) -> Result<()> {
+    let PeerSource { access, relay } = source;
     let mut changes = driver.connection_changes();
+    let mut access_changes = access.subscribe();
+    let mut admitted: BTreeSet<PublicKey> = access.snapshot().admitted().into_iter().collect();
+    let peers = || access.snapshot().admitted();
+    let address = |peer: PublicKey| match &relay {
+        Some(relay) => EndpointAddr::new(peer).with_relay_url(relay.clone()),
+        None => EndpointAddr::new(peer),
+    };
     loop {
         let message = tokio::select! {
             effect = effects.recv() => match effect.context("node lifecycle closed")? {
                 Effect::Observe => {
                     let statuses = driver.join_statuses();
-                    NodeIn::Peers(peers.iter().map(|peer| {
-                        let id = NodeId(*peer.id.as_bytes());
+                    NodeIn::Peers(peers().into_iter().map(|peer| {
+                        let id = NodeId(*peer.as_bytes());
                         PeerObservation {
                             connected: driver.has_active_connection(&id),
                             joining: statuses.get(&id).is_some_and(|status| matches!(
@@ -347,7 +376,9 @@ async fn drive_peers(
                     }).collect())
                 }
                 Effect::Join(index) => {
-                    driver.join(std::slice::from_ref(&peers[index]));
+                    if let Some(peer) = peers().get(index).copied() {
+                        driver.join(std::slice::from_ref(&address(peer)));
+                    }
                     continue;
                 }
                 Effect::Telemetry => {
@@ -364,6 +395,16 @@ async fn drive_peers(
                     continue;
                 }
             },
+            result = access_changes.changed() => {
+                result.context("ACL observer closed")?;
+                let current: BTreeSet<PublicKey> =
+                    access.snapshot().admitted().into_iter().collect();
+                for removed in admitted.difference(&current) {
+                    driver.close_peer(&NodeId(*removed.as_bytes()));
+                }
+                admitted = current;
+                NodeIn::Changed
+            }
             result = changes.changed() => {
                 result.context("transport observer closed")?;
                 ensure!(*changes.borrow_and_update() != 0, "transport closed");
@@ -732,6 +773,19 @@ fn main() -> Result<()> {
         ensure!(args.next().is_none(), "{USAGE}");
         return machine_member::install(std::path::Path::new(&directory));
     }
+    if matches!(
+        first.as_deref(),
+        Some("status" | "peers" | "grant" | "revoke" | "drop")
+    ) {
+        let command = first.as_deref().expect("matched command");
+        let request = admin::parse_args(command, args)?;
+        let (engine, _) = client_engine()?;
+        let tasks = engine.task_spawner().with_label(TaskKind::Client);
+        let code = wait_for_client(engine, tasks, async move {
+            shell_cli::admin(request).await.map(|()| 0)
+        })?;
+        std::process::exit(code);
+    }
     if first.as_deref() == Some("cp") {
         let copy = file_copy::Command::parse(args)?;
         let (engine, _) = client_engine()?;
@@ -850,21 +904,15 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
     }
     let bootstrap = Bootstrap::load(&options.bootstrap)?;
     let relay = options.relay.take().or(bootstrap.relay_url);
-    let operator = bootstrap.operator_public_key;
-    let is_operator = secret.public() == operator;
+    let node = secret.public();
+    let signing = distribution::crypto::Keypair::from_bytes(&secret.to_bytes());
     #[cfg(target_os = "linux")]
     if options.host_admin {
-        ensure!(!is_operator, "--host-admin is only for members");
         ensure!(
             bootstrap.dashboard.bind.ip().is_loopback(),
             "--host-admin requires a loopback dashboard address"
         );
     }
-    #[cfg(all(feature = "machine", target_os = "linux"))]
-    ensure!(
-        !is_operator || options.machine_config.is_none(),
-        "--machine-config is available only to members, not the operator"
-    );
     #[cfg(all(feature = "machine", target_os = "linux"))]
     let machine_config = options
         .machine_config
@@ -872,29 +920,14 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         .map(machine_member::load)
         .transpose()
         .context("load machine member configuration")?;
-    let names = if is_operator {
-        Some(Arc::new(names::NameBindings::load(
-            &options.state,
-            operator,
-        )?))
-    } else {
-        None
-    };
-    if !is_operator && !options.peers.contains(&operator) {
-        options.peers.push(operator);
-    }
-    ensure!(
-        !options.peers.contains(&secret.public()),
-        "a node cannot be its own peer"
-    );
-    // Enrollment is public at the operator. Clients admit only the pinned
-    // operator and explicitly configured peers, never arbitrary roster entries.
-    let mut allow = PeerAllowList::open();
-    if !is_operator {
-        for peer in &options.peers {
-            allow.add_peer(NodeId(*peer.as_bytes()), peer.to_string());
-        }
-    }
+    let names = Arc::new(names::NameBindings::load(&options.state, node)?);
+    let mut seeds: BTreeSet<PublicKey> = bootstrap.peers.iter().copied().collect();
+    seeds.extend(options.peers.iter().copied());
+    // A shared bootstrap may list every node, including this one.
+    seeds.remove(&node);
+    let access = Access::load(&options.state, node, seeds)?;
+    let admission = Arc::new(Mutex::new(PeerAllowList::closed()));
+    access.bind_admission(admission.clone());
     let perf = perf::load()?;
     let runtime_config = perf
         .as_ref()
@@ -906,8 +939,7 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         .unwrap_or_default();
     let (parts, codec, router) = cluster::runtime_parts_with(runtime_config);
     let runtime = parts.runtime().clone();
-    let telemetry =
-        telemetry::NodeTelemetry::new(&options.state, secret.public(), &options.name, operator)?;
+    let telemetry = telemetry::NodeTelemetry::new(&options.state, node, &options.name)?;
     telemetry.install_stats_hook(&runtime);
     let (engine, tasks) = make_engine(parts, tokio_config)?;
     let metrics = Arc::clone(engine.metrics());
@@ -924,9 +956,7 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         remote_shell::ALPN.to_vec(),
     ];
     #[cfg(feature = "machine")]
-    let alpns = if is_operator {
-        alpns
-    } else {
+    let alpns = {
         let mut alpns = alpns;
         alpns.push(switchboard::machine::wire::ALPN.to_vec());
         alpns
@@ -941,34 +971,47 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
                 .map_or(RelayMode::Default, |url| RelayMode::Custom(url.into())),
             bind_port: None,
             node: Default::default(),
-            peer_auth: Some(Arc::new(Mutex::new(allow))),
+            peer_auth: Some(admission),
             additional_alpns: alpns,
         },
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     driver.retain_telemetry_connections();
-    let membership = cluster::install(
+    let loaded_map = peer_store::load(&options.state, node);
+    let peer_view: PeerMapView = Arc::new(RwLock::new(BTreeMap::new()));
+    let map_tasks = tasks.with_label(TaskKind::Node);
+    let map_notify =
+        peer_store::spawn_persistence(&map_tasks, options.state.clone(), node, peer_view.clone());
+    let self_record = peer_store::self_record(
+        &signing,
+        loaded_map.self_revision.wrapping_add(1),
+        &driver,
+        &options.name,
+    );
+    let (membership, peer_map) = cluster::install(
         &mut driver,
         runtime.clone(),
         codec,
         router,
         options.name.clone(),
+        cluster::PeerMapConfig {
+            self_record,
+            records: loaded_map.records,
+            notify: map_notify,
+            view: peer_view,
+        },
     )
     .map_err(|error| anyhow::anyhow!("start distribution actors: {error:?}"))?;
     let driver = Arc::new(driver);
     #[cfg(feature = "machine")]
-    let machine_client = if is_operator {
-        Some(
-            switchboard::machine::Client::new(driver.endpoint(), operator, clock.clone())
-                .map_err(|error| anyhow::anyhow!(error.detail))?,
-        )
-    } else {
-        None
-    };
+    let machine_client = Some(
+        switchboard::machine::Client::new(driver.endpoint(), clock.clone())
+            .map_err(|error| anyhow::anyhow!(error.detail))?,
+    );
     #[cfg(feature = "machine")]
     let machine_transport = switchboard::machine::Server::new(
         driver.clone(),
-        operator,
+        access.clone(),
         clock.clone(),
         tasks.with_label(TaskKind::Transport),
     );
@@ -978,17 +1021,6 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
     } else {
         machine_transport
     };
-    let peers: Vec<_> = options
-        .peers
-        .iter()
-        .map(|peer| {
-            let address = EndpointAddr::new(*peer);
-            match &relay {
-                Some(url) => address.with_relay_url(url.clone()),
-                None => address,
-            }
-        })
-        .collect();
     let completion = ActorCompletion::new();
     let (effects, effect_requests) = tokio::sync::mpsc::unbounded_channel();
     let owner = runtime
@@ -997,15 +1029,13 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
             runtime.create_sender(),
             effects,
             completion.clone(),
-            is_operator,
         ))
         .map_err(|error| anyhow::anyhow!("start node lifecycle: {error:?}"))?;
     let observability = observability::Observability::new(
         driver.clone(),
         clock.clone(),
         tasks.with_label(TaskKind::Telemetry),
-        operator,
-        is_operator,
+        access.clone(),
     );
     let (observability_view, observability_pages, script_url) = observability_view::registration();
     #[cfg(feature = "machine")]
@@ -1018,17 +1048,17 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         relay.clone(),
     ));
     #[cfg(feature = "machine")]
-    let resources_page = names.as_ref().map(|names| {
-        let names = Arc::clone(names);
-        let configured_peers = options.peers.clone();
+    let resources_page = Some({
+        let names = Arc::clone(&names);
+        let admitted = access.snapshot().admitted();
         switchboard::machine_control::resources_plugin(browser_auth.clone(), move || {
             let mut members: Vec<_> = names
                 .pinned()
                 .into_iter()
                 .map(|(name, node)| (Some(name), node))
                 .collect();
-            members.extend(configured_peers.iter().copied().map(|node| (None, node)));
-            // Prefer the persisted alias for each ID over its unnamed configured entry.
+            members.extend(admitted.iter().copied().map(|node| (None, node)));
+            // Prefer the persisted alias for each ID over its unnamed entry.
             members.sort_by(|a, b| a.1.cmp(&b.1).then(b.0.is_some().cmp(&a.0.is_some())));
             members.dedup_by_key(|member| member.1);
             members.sort_unstable();
@@ -1060,7 +1090,8 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         driver: driver.clone(),
         relay: relay.clone(),
         membership: membership.clone(),
-        operator,
+        access: access.clone(),
+        peer_map: peer_map.clone(),
         name: options.name.clone(),
         shell: options.shell,
         names,
@@ -1078,8 +1109,8 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
             driver: driver.clone(),
             dashboard: dashboard.clone(),
             membership,
-            operator,
-            relay,
+            access: access.clone(),
+            relay: relay.clone(),
             observability: observability.clone(),
             metrics: Arc::clone(&metrics),
         },
@@ -1117,9 +1148,15 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
             };
             observability.set_dashboard_address(address);
             println!("Version: {}", build_info::VERSION);
-            println!("Node: {}\nRole: {}\nOperator: {operator}\nDashboard: http://{address}/", driver.listen_addr(), if is_operator { "operator (public enrollment)" } else { "member" });
+            println!(
+                "Node: {}\nName: {}\nPeers: {} admitted, {} known\nDashboard: http://{address}/",
+                driver.listen_addr(),
+                options.name,
+                access.snapshot().admitted().len(),
+                peer_map.len(),
+            );
             #[cfg(all(feature = "machine", target_os = "linux"))]
-            if !is_operator {
+            {
                 let machine_status = if machine_configured {
                     "enabled"
                 } else {
@@ -1128,18 +1165,15 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
                 println!("Machine backend: {machine_status}");
             }
             #[cfg(unix)]
-            match local_control::socket_path(operator) {
-                Ok(path) if is_operator => println!("Control: {}", path.display()),
-                Ok(_) => println!(
-                    "Control: none (member node; only the pinned operator serves local CLI sessions)"
-                ),
+            match local_control::socket_path() {
+                Ok(path) => println!("Control: {}", path.display()),
                 Err(error) => println!("Control: unavailable ({error:#})"),
             }
             lifetime.ready()?;
             let node = async {
                 tokio::select! {
                     result = lifetime.stopped() => result,
-                    result = drive_peers(&driver, &peers, &runtime, owner, effect_requests, telemetry_wake, &observability) => result,
+                    result = drive_peers(&driver, &runtime, owner, effect_requests, telemetry_wake, &observability, PeerSource { access: access.clone(), relay: relay.clone() }) => result,
                     result = &mut remote_shells => result.context("shell session service stopped"),
                     _ = &mut server => bail!("dashboard stopped unexpectedly"),
                 }

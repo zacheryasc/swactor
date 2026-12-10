@@ -1,4 +1,4 @@
-//! Operator-local aliases. Discovery supplies a first-use candidate, never a replacement.
+//! Node-local aliases. Discovery supplies a first-use candidate, never a replacement.
 
 use std::collections::BTreeMap;
 #[cfg(unix)]
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u32,
-    operator: PublicKey,
+    node: PublicKey,
     names: BTreeMap<String, PublicKey>,
 }
 
@@ -27,24 +27,24 @@ pub struct NameBindings {
 }
 
 impl NameBindings {
-    pub fn load(state: &Path, operator: PublicKey) -> Result<Self> {
+    pub fn load(state: &Path, node: PublicKey) -> Result<Self> {
         let path = state.join("names.json");
         let document: Document = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("read operator name bindings")?,
+            Ok(bytes) => serde_json::from_slice(&bytes).context("read node name bindings")?,
             Err(error) if error.kind() == ErrorKind::NotFound => Document {
                 version: 1,
-                operator,
+                node,
                 names: BTreeMap::new(),
             },
-            Err(error) => return Err(error).context("read operator name bindings"),
+            Err(error) => return Err(error).context("read node name bindings"),
         };
         ensure!(
             document.version == 1,
-            "unsupported operator name bindings version"
+            "unsupported node name bindings version"
         );
         ensure!(
-            document.operator == operator,
-            "name bindings belong to a different operator"
+            document.node == node,
+            "name bindings belong to a different node"
         );
         for name in document.names.keys() {
             validate_name(name)?;
@@ -123,15 +123,14 @@ impl NameBindings {
             match options.open(&path) {
                 Ok(file) => break (Pending(path), file),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error).context("stage operator name bindings"),
+                Err(error) => return Err(error).context("stage node name bindings"),
             }
         };
-        serde_json::to_writer(&mut file, document).context("encode operator name bindings")?;
-        file.write_all(b"\n")
-            .context("write operator name bindings")?;
-        file.sync_all().context("persist operator name bindings")?;
+        serde_json::to_writer(&mut file, document).context("encode node name bindings")?;
+        file.write_all(b"\n").context("write node name bindings")?;
+        file.sync_all().context("persist node name bindings")?;
         drop(file);
-        fs::rename(&pending.0, &self.path).context("commit operator name bindings")?;
+        fs::rename(&pending.0, &self.path).context("commit node name bindings")?;
         Ok(())
     }
 
@@ -139,7 +138,7 @@ impl NameBindings {
         #[cfg(unix)]
         File::open(self.path.parent().expect("name binding file has a parent"))?
             .sync_all()
-            .context("sync operator state directory")?;
+            .context("sync node state directory")?;
         Ok(())
     }
 }
@@ -181,34 +180,34 @@ mod tests {
     #[test]
     fn aliases_survive_restart_and_never_accept_substitute_keys() {
         let state = Fixture::new();
-        let operator = SecretKey::generate().public();
+        let node = SecretKey::generate().public();
         let original = SecretKey::generate().public();
         let substitute = SecretKey::generate().public();
-        let names = NameBindings::load(&state.0, operator).unwrap();
+        let names = NameBindings::load(&state.0, node).unwrap();
         assert_eq!(
             names.remember("desktop".to_owned(), original).unwrap(),
             original
         );
         drop(names);
-        let names = NameBindings::load(&state.0, operator).unwrap();
+        let names = NameBindings::load(&state.0, node).unwrap();
         assert_eq!(names.lookup("desktop"), Some(original));
         assert!(names.remember("desktop".to_owned(), substitute).is_err());
         assert_eq!(
-            NameBindings::load(&state.0, operator)
+            NameBindings::load(&state.0, node)
                 .unwrap()
                 .lookup("desktop"),
             Some(original)
         );
         names.forget("desktop").unwrap();
         assert_eq!(
-            NameBindings::load(&state.0, operator)
+            NameBindings::load(&state.0, node)
                 .unwrap()
                 .lookup("desktop"),
             None
         );
         names.remember("desktop".to_owned(), substitute).unwrap();
         assert_eq!(
-            NameBindings::load(&state.0, operator)
+            NameBindings::load(&state.0, node)
                 .unwrap()
                 .lookup("desktop"),
             Some(substitute)
@@ -218,22 +217,22 @@ mod tests {
     #[test]
     fn invalid_or_foreign_state_is_not_reset() {
         let state = Fixture::new();
-        let operator = SecretKey::generate().public();
-        let names = NameBindings::load(&state.0, operator).unwrap();
+        let node = SecretKey::generate().public();
+        let names = NameBindings::load(&state.0, node).unwrap();
         names
             .remember("desktop".to_owned(), SecretKey::generate().public())
             .unwrap();
         assert!(NameBindings::load(&state.0, SecretKey::generate().public()).is_err());
         fs::write(state.0.join("names.json"), b"{broken").unwrap();
-        assert!(NameBindings::load(&state.0, operator).is_err());
+        assert!(NameBindings::load(&state.0, node).is_err());
         assert_eq!(fs::read(state.0.join("names.json")).unwrap(), b"{broken");
     }
 
     #[test]
     fn failed_commit_does_not_admit_an_unpersisted_alias() {
         let state = Fixture::new();
-        let operator = SecretKey::generate().public();
-        let names = NameBindings::load(&state.0, operator).unwrap();
+        let node = SecretKey::generate().public();
+        let names = NameBindings::load(&state.0, node).unwrap();
         fs::create_dir(state.0.join("names.json")).unwrap();
         assert!(
             names

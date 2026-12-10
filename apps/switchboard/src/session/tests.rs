@@ -16,11 +16,10 @@ fn key(seed: u8) -> PublicKey {
 
 #[test]
 fn session_admission_rejects_wrong_peer_and_target() {
-    let operator = key(1);
     let member = key(2);
     let foreign = key(3);
-    assert!(Admission::authorize(LEASE, foreign, operator, member, member).is_none());
-    assert!(Admission::authorize(LEASE, operator, operator, foreign, member).is_none());
+    assert!(Admission::authorize(LEASE, foreign, member, member).is_some());
+    assert!(Admission::authorize(LEASE, foreign, foreign, member).is_none());
 }
 
 fn parse_event(text: &str) -> Event {
@@ -79,7 +78,7 @@ fn session_actors_isolate_cancel_during_startup() {
     let (effects, mut receive) = mpsc::unbounded_channel();
     let operator = key(1);
     let member = key(2);
-    let admit = |lease| Admission::authorize(lease, operator, operator, member, member).unwrap();
+    let admit = |lease| Admission::authorize(lease, operator, member, member).unwrap();
     let first = runtime
         .spawn(SessionActor::new(admit(LEASE), effects.clone()))
         .unwrap();

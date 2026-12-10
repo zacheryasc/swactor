@@ -49,7 +49,7 @@ pub(super) async fn contract(
         .address_lookup()
         .unwrap()
         .add(MemoryLookup::from_endpoint_info([member.clone()]));
-    let auth = BrowserAuth::new(true);
+    let auth = BrowserAuth::new();
     let before = observed(cgroup);
     let session = {
         let browser = dashboard(Ipv4Addr::LOCALHOST, &auth, client, clock, tasks).await;
@@ -82,7 +82,7 @@ pub(super) async fn contract(
         })
         .await;
     }
-    let wrong_operator = Client::new(enrolled.clone(), enrolled.id(), clock.0.clone()).unwrap();
+    let wrong_operator = Client::new(enrolled.clone(), clock.0.clone()).unwrap();
     {
         let browser = dashboard(Ipv4Addr::LOCALHOST, &auth, &wrong_operator, clock, tasks).await;
         let session = browser.authorize().await;

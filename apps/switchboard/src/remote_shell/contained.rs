@@ -28,11 +28,10 @@ impl Service {
         let admission = Admission::authorize(
             lease,
             connection.remote_id(),
-            self.operator,
             target,
             self.driver.endpoint().id(),
         )
-        .context("shell admission requires the pinned operator and the local member")?;
+        .context("shell admission requires the local member")?;
         let mut owner = SessionControl::new(&self.runtime, lease, admission)?;
         let stopped = send.stopped();
         let stopped = async move {

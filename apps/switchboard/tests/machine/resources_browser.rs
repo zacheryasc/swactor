@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
@@ -55,9 +55,28 @@ fn json_file(path: impl AsRef<Path>, value: Value) {
     fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
-fn stage_member(name: &str, unit: &str, suffix: &str, pool_uuid: &str, rootfs: &str) -> PublicKey {
+fn stage_member(
+    name: &str,
+    unit: &str,
+    suffix: &str,
+    pool_uuid: &str,
+    rootfs: &str,
+    operator: PublicKey,
+) -> PublicKey {
     let dir = Path::new(FIXTURE).join(name);
     let node = stage_identity(&dir);
+    let access = dir.join("access.json");
+    let mut peers = serde_json::Map::new();
+    peers.insert(
+        operator.to_string(),
+        json!({"label": "fixture-operator", "caps": ["shell", "copy", "telemetry", "machine"]}),
+    );
+    json_file(
+        &access,
+        json!({"version": 1, "node": node, "peers": peers, "blocked": []}),
+    );
+    fs::set_permissions(&access, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::chown(&access, Some(1000), Some(1000)).unwrap();
     let config = format!("/etc/switchboard/{name}.json");
     let pool = format!("/pool{suffix}");
     json_file(
@@ -190,7 +209,7 @@ fn two_member_browser_fixture() {
     let operator = stage_identity(&op_dir);
     json_file(
         "/bin/bootstrap.json",
-        json!({ "operator_public_key": operator, "relay_url": relay_url }),
+        json!({ "version": 2, "relay_url": relay_url, "peers": [] }),
     );
     let rootfs_copy = command_output(Command::new("/bin/busybox").args([
         "cp",
@@ -208,6 +227,7 @@ fn two_member_browser_fixture() {
         "",
         "12345678-1234-4abc-8def-1234567890ab",
         "/state/rootfs",
+        operator,
     );
     let second = stage_member(
         SECOND,
@@ -215,6 +235,7 @@ fn two_member_browser_fixture() {
         "-second",
         "22345678-1234-4abc-8def-1234567890ab",
         "/state/rootfs-second",
+        operator,
     );
     let seed = command_output(Command::new("/bin/setpriv").args([
         "--reuid=1000",
@@ -228,10 +249,25 @@ fn two_member_browser_fixture() {
     ]))
     .unwrap();
     assert!(seed.status.success(), "{seed:?}");
+    let mut operator_peers = serde_json::Map::new();
+    for node in [first, second] {
+        operator_peers.insert(
+            node.to_string(),
+            json!({"caps": ["shell", "copy", "telemetry", "machine"]}),
+        );
+    }
+    json_file(
+        op_dir.join("access.json"),
+        json!({"version": 1, "node": operator, "peers": operator_peers, "blocked": []}),
+    );
     json_file(
         op_dir.join("names.json"),
-        json!({ "version": 1, "operator": operator, "names": { (FIRST): first, (SECOND): second } }),
+        json!({ "version": 1, "node": operator, "names": { (FIRST): first, (SECOND): second } }),
     );
+    for path in [op_dir.join("access.json"), op_dir.join("names.json")] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::chown(&path, Some(1000), Some(1000)).unwrap();
+    }
     fs::write(format!("/run/systemd/system/{OPERATOR_UNIT}"), format!(
         "[Service]\nType=exec\nUser=switchboard\nExecStart=/bin/switchboard --state {} --name fixture-operator --dashboard-port {port}\n",
         op_dir.display(),

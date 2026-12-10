@@ -1432,6 +1432,24 @@ impl IrohDriver {
             .is_some_and(|cached| cached.conn.close_reason().is_none())
     }
 
+    /// Close the cached direct connection to `node_id`, if any. Used when a
+    /// local ACL change removes admission.
+    pub fn close_peer(&self, node_id: &NodeId) -> bool {
+        let connection = self
+            .conns
+            .lock()
+            .connections
+            .get(node_id)
+            .map(|cached| cached.conn.clone());
+        match connection {
+            Some(connection) => {
+                connection.close(iroh::endpoint::VarInt::from_u32(0), b"admission removed");
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Subscribe before checking connection state. Values identify cache
     /// revisions, not peer identity; zero means the owner is shutting down.
     pub fn connection_changes(&self) -> tokio::sync::watch::Receiver<u64> {

@@ -282,7 +282,7 @@ fn capabilities(snapshot: &Snapshot, limitation: Option<String>) -> Capabilities
     let mut limitations = vec![
         "Process cost includes diagnostic writer/profiler threads; engine aggregates exclude them.".into(),
         "Process runqueue delta unavailable: exited threads prevent complete cumulative sampling.".into(),
-        "Operator aggregates include concurrent activity; probe traffic is included, probe child resources are not captured.".into(),
+        "Local-daemon aggregates include concurrent activity; probe traffic is included, probe child resources are not captured.".into(),
         "Peak and queue/mailbox maxima are lifetime maxima, not trace-window maxima.".into(),
     ];
     if !cfg!(target_os = "linux") {
@@ -342,7 +342,7 @@ impl LeaseSlot {
             self.busy
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok(),
-            "operator measurement busy"
+            "local measurement busy"
         );
         Ok(Lease {
             slot: self,
@@ -419,7 +419,7 @@ async fn receive_snapshot(
     loop {
         match read_frame(stream)
             .await?
-            .context("operator disconnected during measurement")?
+            .context("local daemon disconnected during measurement")?
         {
             Frame::MeasureSnapshotChunk {
                 phase: actual,
@@ -442,7 +442,7 @@ async fn receive_snapshot(
                 }
                 expected += 1;
             }
-            Frame::Error(error) => bail!("operator measurement: {error}"),
+            Frame::Error(error) => bail!("local measurement: {error}"),
             _ => bail!("unexpected measurement response"),
         }
     }
@@ -487,9 +487,7 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) async fn begin(id: &str, level: MetricsLevel) -> Result<Self> {
         let run_id = wire_id(id)?;
-        let bootstrap =
-            crate::bootstrap::Bootstrap::load(&crate::bootstrap::Bootstrap::default_path()?)?;
-        let mut stream = crate::local_control::connect(bootstrap.operator_public_key).await?;
+        let mut stream = crate::local_control::connect().await?;
         // Any failure drops the owned socket immediately, releasing the server lease.
         crate::shell_cli::handshake(&mut stream).await?;
         write_frame(
@@ -528,8 +526,8 @@ impl Session {
         let after = receive_snapshot(&mut stream, 1).await?;
         match read_frame(&mut stream).await? {
             Some(Frame::MeasureReleased { run_id }) if run_id == self.run_id => {}
-            Some(Frame::Error(error)) => bail!("operator measurement release: {error}"),
-            _ => bail!("operator did not acknowledge measurement release"),
+            Some(Frame::Error(error)) => bail!("local measurement release: {error}"),
+            _ => bail!("local daemon did not acknowledge measurement release"),
         }
         drop(stream);
         combine(self.before, after, "operator", request_origin)
@@ -543,7 +541,7 @@ fn validate_packet(packet: &WireSnapshot, id: &str, level: MetricsLevel) -> Resu
     );
     ensure!(
         packet.effective == level_name(level),
-        "operator applied incorrect metrics level"
+        "local daemon applied incorrect metrics level"
     );
     ensure!(
         packet.snapshot.capture_start_ns <= packet.snapshot.capture_end_ns,

@@ -22,6 +22,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swactor_engine::{EngineHandle, TaskSpawner};
+use switchboard::access::{Access, Capability};
 use switchboard::browser_auth::BrowserAuth;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, watch};
@@ -39,8 +40,8 @@ struct Inner {
     driver: Arc<IrohDriver>,
     clock: EngineHandle,
     tasks: TaskSpawner,
-    operator: bool,
-    pinned_operator: iroh::PublicKey,
+    local: bool,
+    access: Access,
     epoch: Instant,
     next_id: AtomicU64,
     sessions: Mutex<VecDeque<Arc<Session>>>,
@@ -148,21 +149,20 @@ impl Observability {
         driver: Arc<IrohDriver>,
         clock: EngineHandle,
         tasks: TaskSpawner,
-        pinned_operator: iroh::PublicKey,
-        is_operator: bool,
+        access: Access,
     ) -> Self {
         Self(Arc::new(Inner {
             driver,
             clock,
             tasks,
-            pinned_operator,
-            operator: is_operator,
+            local: true,
+            access,
             epoch: Instant::now(),
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(VecDeque::new()),
             totals: std::array::from_fn(|_| AtomicU64::new(0)),
             active: AtomicU64::new(0),
-            auth: BrowserAuth::new(is_operator),
+            auth: BrowserAuth::new(),
             samples: Mutex::new(VecDeque::new()),
             responder_slots: Semaphore::new(1),
             echoes: Mutex::new(HashMap::new()),
@@ -229,13 +229,13 @@ impl Observability {
         }).map(|s| {
             let elapsed = ns(s.started.elapsed());
             let ready = s.ready_ns.load(Ordering::Relaxed);
-            json!({"id":s.id,"target":s.target,"mode":s.mode,"state":match s.state.load(Ordering::Relaxed) {0=>"starting",1=>"running",2=>"exited",3=>"failed",_=>"cancelled"},"stdin_bytes":s.bytes[0].load(Ordering::Relaxed),"stdout_bytes":s.bytes[1].load(Ordering::Relaxed),"stderr_bytes":s.bytes[2].load(Ordering::Relaxed),"age_ns":elapsed,"idle_ns":elapsed.saturating_sub(s.last_ns.load(Ordering::Relaxed)),"startup_ready_ns":if ready == 0 {None} else {Some(ready)},"last_response_latency_ns":null,"perspective":"operator"})
+            json!({"id":s.id,"target":s.target,"mode":s.mode,"state":match s.state.load(Ordering::Relaxed) {0=>"starting",1=>"running",2=>"exited",3=>"failed",_=>"cancelled"},"stdin_bytes":s.bytes[0].load(Ordering::Relaxed),"stdout_bytes":s.bytes[1].load(Ordering::Relaxed),"stderr_bytes":s.bytes[2].load(Ordering::Relaxed),"age_ns":elapsed,"idle_ns":elapsed.saturating_sub(s.last_ns.load(Ordering::Relaxed)),"startup_ready_ns":if ready == 0 {None} else {Some(ready)},"last_response_latency_ns":null,"perspective":"local"})
         }).collect();
         let active = self.0.active.load(Ordering::Relaxed);
         drop(sessions);
         let omitted = active.saturating_sub(active_rows.min(MAX_ACTIVE_ROWS) as u64);
-        let sessions = json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":mono_ns,"capabilities":{"session_io":self.0.operator,"correlated_response_latency":false},"coverage":{"complete":omitted==0,"total":rows.len() as u64+omitted,"omitted":omitted},"active":active,"rows":rows});
-        let traffic = json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":mono_ns,"capabilities":{"fleet_mix":false},"coverage":{"complete":true},"accounting_scope":"operator session payload successfully forwarded; not QUIC bytes","estimated":true,"stdin_bytes":self.0.totals[0].load(Ordering::Relaxed),"stdout_bytes":self.0.totals[1].load(Ordering::Relaxed),"stderr_bytes":self.0.totals[2].load(Ordering::Relaxed),"unassigned_bytes":null});
+        let sessions = json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":mono_ns,"capabilities":{"session_io":self.0.local,"correlated_response_latency":false},"coverage":{"complete":omitted==0,"total":rows.len() as u64+omitted,"omitted":omitted},"active":active,"rows":rows});
+        let traffic = json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":mono_ns,"capabilities":{"fleet_mix":false},"coverage":{"complete":true},"accounting_scope":"local session payload successfully forwarded; not QUIC bytes","estimated":true,"stdin_bytes":self.0.totals[0].load(Ordering::Relaxed),"stdout_bytes":self.0.totals[1].load(Ordering::Relaxed),"stderr_bytes":self.0.totals[2].load(Ordering::Relaxed),"unassigned_bytes":null});
         let observations = self.0.driver.transport_observer().snapshot();
         self.observe_connections(&observations);
         [
@@ -434,7 +434,8 @@ async fn transfer_sample(
 }
 
 impl Observability {
-    /// Called only after the enclosing service authenticates the pinned operator.
+    /// Called only after the enclosing service authenticates the peer and checks
+    /// its `telemetry` capability.
     pub async fn respond(
         &self,
         request: Frame,
@@ -477,7 +478,11 @@ impl Observability {
             .map_err(|_| anyhow::anyhow!("sample deadline"))?
     }
     pub fn serve_auxiliary(&self, connection: Connection) {
-        if connection.remote_id() != self.0.pinned_operator {
+        if !self
+            .0
+            .access
+            .allows(&connection.remote_id(), Capability::Telemetry)
+        {
             return;
         }
         let obs = self.clone();
@@ -627,15 +632,15 @@ impl Observability {
                 json!({"id":p.id.to_string(),"selected":p.selected,"remote_addr":p.remote_addr.to_string(),"local_addr":local,"rtt_ns":ns(p.rtt),"mtu":p.mtu,"congestion_window_bytes":p.congestion_window_bytes})
             }).collect();
             let echo = echoes.get(&s.generation);
-            json!({"peer":iroh::PublicKey::from_bytes(&s.peer.0).map(|id|id.to_string()).unwrap_or_default(),"service_alpn":String::from_utf8_lossy(&s.service_alpn),"generation":s.generation,"connected":s.connected,"path_kind":match s.path_kind {iroh_driver::TransportPathKind::Direct=>"direct",iroh_driver::TransportPathKind::Relay=>"relay",_=>"unknown"},"path_epoch":s.path_epoch,"active_relay_url":relay,"path_rtt_ns":s.path_rtt.map(ns),"rx_bytes":s.counters.rx_bytes,"tx_bytes":s.counters.tx_bytes,"sent_packets":s.counters.sent_packets,"lost_packets":s.counters.lost_packets,"accounting_scope":"QUIC UDP payload excludes IP/UDP/relay headers; sent/lost ack-tracked packets include MTUD probes","mtu":s.mtu,"congestion_window_bytes":s.congestion_window_bytes,"paths":paths,"capabilities":{"path_rtt":s.path_rtt.is_some(),"mtu":s.mtu.is_some(),"congestion_window":s.congestion_window_bytes.is_some(),"echo":self.0.operator},"echo":{"rtt_ns":echo.and_then(|e|e.rtt_ns),"status":echo.map_or("unavailable",|e|e.status),"age_ns":echo.map(|e|ns(e.measured.elapsed())),"generation":s.generation,"path_epoch":echo.map(|e|e.path_epoch)}})
+            json!({"peer":iroh::PublicKey::from_bytes(&s.peer.0).map(|id|id.to_string()).unwrap_or_default(),"service_alpn":String::from_utf8_lossy(&s.service_alpn),"generation":s.generation,"connected":s.connected,"path_kind":match s.path_kind {iroh_driver::TransportPathKind::Direct=>"direct",iroh_driver::TransportPathKind::Relay=>"relay",_=>"unknown"},"path_epoch":s.path_epoch,"active_relay_url":relay,"path_rtt_ns":s.path_rtt.map(ns),"rx_bytes":s.counters.rx_bytes,"tx_bytes":s.counters.tx_bytes,"sent_packets":s.counters.sent_packets,"lost_packets":s.counters.lost_packets,"accounting_scope":"QUIC UDP payload excludes IP/UDP/relay headers; sent/lost ack-tracked packets include MTUD probes","mtu":s.mtu,"congestion_window_bytes":s.congestion_window_bytes,"paths":paths,"capabilities":{"path_rtt":s.path_rtt.is_some(),"mtu":s.mtu.is_some(),"congestion_window":s.congestion_window_bytes.is_some(),"echo":self.0.local},"echo":{"rtt_ns":echo.and_then(|e|e.rtt_ns),"status":echo.map_or("unavailable",|e|e.status),"age_ns":echo.map(|e|ns(e.measured.elapsed())),"generation":s.generation,"path_epoch":echo.map(|e|e.path_epoch)}})
         }).collect();
-        json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":mono_ns,"capabilities":{"transport":true,"echo":self.0.operator},"coverage":{"total":total,"omitted":total.saturating_sub(1024),"complete":total<=1024},"rows":rows})
+        json!({"schema_version":1,"sample_seq":seq,"sample_mono_ns":mono_ns,"capabilities":{"transport":true,"echo":self.0.local},"coverage":{"total":total,"omitted":total.saturating_sub(1024),"complete":total<=1024},"rows":rows})
     }
     // Share the published roster rather than polling every QUIC connection a
     // second time just to choose an echo peer or install a member responder.
     fn observe_connections(&self, observations: &[iroh_driver::TransportSnapshot]) {
         let mut passive = self.0.passive.lock();
-        if self.0.operator {
+        if self.0.local {
             passive.candidates.clear();
             passive.candidates.extend(
                 observations
@@ -655,7 +660,8 @@ impl Observability {
         drop(passive);
         for row in &observations[observations.partition_point(|row| row.generation <= seen)..] {
             if row.connected
-                && row.peer.0 == *self.0.pinned_operator.as_bytes()
+                && iroh::PublicKey::from_bytes(&row.peer.0)
+                    .is_ok_and(|peer| self.0.access.is_admitted(&peer))
                 && row.service_alpn != SHELL_ALPN
                 && row.service_alpn != crate::remote_shell::REUSABLE_ALPN
                 && row.service_alpn != iroh_driver::TELEMETRY_ALPN
@@ -748,6 +754,25 @@ impl Observability {
         tasks: TaskSpawner,
         operator: iroh::PublicKey,
     ) -> Self {
+        let state = tempfile::tempdir().expect("temporary observability state");
+        let node = iroh::SecretKey::generate().public();
+        let access = switchboard::access::Access::load(
+            state.path(),
+            node,
+            std::collections::BTreeSet::new(),
+        )
+        .expect("open test ACL");
+        access
+            .grant(
+                operator,
+                Some(std::collections::BTreeSet::from([
+                    switchboard::access::Capability::Telemetry,
+                    switchboard::access::Capability::Shell,
+                ])),
+                None,
+            )
+            .expect("grant test operator");
+        std::mem::forget(state);
         let driver = Arc::new(
             IrohDriver::with_engine(
                 tasks.clone(),
@@ -763,7 +788,7 @@ impl Observability {
             )
             .unwrap(),
         );
-        Self::new(driver, clock, tasks, operator, true)
+        Self::new(driver, clock, tasks, access)
     }
 }
 

@@ -184,12 +184,34 @@ fn install_member(operator: PublicKey, enrolled: PublicKey, substitute: PublicKe
     fs::write(
         "/bin/bootstrap.json",
         serde_json::to_vec(&serde_json::json!({
-            "operator_public_key": operator,
+            "version": 2,
             "relay_url": "https://127.0.0.1:1/",
         }))
         .unwrap(),
     )
     .unwrap();
+    let access = dir.join("access.json");
+    let mut peers = serde_json::Map::new();
+    peers.insert(
+        operator.to_string(),
+        serde_json::json!({
+            "label": "fixture-operator",
+            "caps": ["shell", "copy", "telemetry", "machine"],
+        }),
+    );
+    fs::write(
+        &access,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "node": identity,
+            "peers": peers,
+            "blocked": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&access, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::chown(&access, Some(1000), Some(1000)).unwrap();
     let config = serde_json::json!({
         "ledger_directory": "/state/fixture/ledger",
         "store_id": fs::read_to_string(Path::new(FIXTURE).join("store-id")).unwrap(),
@@ -472,10 +494,7 @@ async fn contract(
     let stranger = endpoint(peers.stranger, &[]).await;
     let enrolled = endpoint(peers.enrolled, &[]).await;
     let substitute = endpoint(peers.substitute, &[]).await;
-    let client = Client::new(operator.clone(), operator.id(), clock.0.clone()).unwrap();
-    assert!(
-        matches!(Client::new(enrolled.clone(), operator.id(), clock.0.clone()), Err(error) if error.code == Code::Unauthorized)
-    );
+    let client = Client::new(operator.clone(), clock.0.clone()).unwrap();
     let initial = ready(&client, &member, clock).await;
     let Page::Summary(summary_row) = initial.page else {
         panic!("missing summary");
@@ -760,8 +779,7 @@ async fn correlation(
         EndpointAddr::new(original).with_ip_addr(*decoy_address.ip_addrs().next().unwrap());
     // Use a fresh caller, so no previously authenticated direct path is cached.
     let isolated = endpoint(key(), &[]).await;
-    let identity = isolated.id();
-    let isolated = Client::new(isolated, identity, clock.0.clone()).unwrap();
+    let isolated = Client::new(isolated, clock.0.clone()).unwrap();
     refuses_handshake(
         clock,
         &decoy,

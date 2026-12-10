@@ -525,11 +525,62 @@ impl<'a> Fleet<'a> {
             fleet.nodes.get_mut(&spec.id).unwrap().public = public;
         }
         fleet.bootstrap()?;
+        fleet.access()?;
         fleet.evidence.record("fixture", serde_json::json!({"serial":serial,"relay":fleet.relay_url,"nodes":fleet.nodes.iter().map(|(id,n)|serde_json::json!({"node":id,"public":n.public})).collect::<Vec<_>>()}))?;
         Ok(fleet)
     }
     fn bootstrap(&self) -> Result<()> {
-        fs::write(self.root.join("bootstrap.json"), serde_json::to_vec(&serde_json::json!({"relay_url": self.relay_url, "operator_public_key": self.nodes[&0].public})).map_err(|e| io_fail("bootstrap", e))?).map_err(|e| io_fail("bootstrap", e))
+        let peers: Vec<_> = self
+            .nodes
+            .values()
+            .map(|node| node.public.clone())
+            .collect();
+        fs::write(
+            self.root.join("bootstrap.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2,
+                "relay_url": self.relay_url,
+                "peers": peers,
+            }))
+            .map_err(|e| io_fail("bootstrap", e))?,
+        )
+        .map_err(|e| io_fail("bootstrap", e))
+    }
+    /// Keep the fixture's original one-admin shape while using per-node ACLs:
+    /// node 0 may command every other node; other nodes only exchange the map
+    /// and telemetry. Strangers remain unauthorized.
+    fn access(&self) -> Result<()> {
+        for (id, node) in &self.nodes {
+            let mut peers = serde_json::Map::new();
+            for (other_id, other) in &self.nodes {
+                if other_id == id {
+                    continue;
+                }
+                let caps = if *id == 0 {
+                    serde_json::json!(["telemetry"])
+                } else if *other_id == 0 {
+                    serde_json::json!(["shell", "copy", "telemetry", "machine"])
+                } else {
+                    serde_json::json!(["telemetry"])
+                };
+                peers.insert(other.public.clone(), serde_json::json!({"caps": caps}));
+            }
+            let path = node.state.join("access.json");
+            fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1,
+                    "node": node.public,
+                    "peers": peers,
+                    "blocked": [],
+                }))
+                .map_err(|e| io_fail("access", e))?,
+            )
+            .map_err(|e| io_fail("access", e))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| io_fail("access", e))?;
+        }
+        Ok(())
     }
     pub fn command(&self, node: u32) -> Command {
         self.command_with(node, Command::new(&self.binary))
@@ -1297,6 +1348,8 @@ impl<'a> Fleet<'a> {
         fs::remove_dir_all(&self.nodes[&node].state).map_err(|e| io_fail("identity", e))?;
         let public = self.identity(node)?;
         self.nodes.get_mut(&node).unwrap().public = public;
+        self.bootstrap()?;
+        self.access()?;
         Ok(())
     }
     pub fn boundary(&mut self, retained: &BTreeSet<u32>, baseline: &BTreeSet<u32>) -> Result<()> {
@@ -1764,7 +1817,9 @@ async fn network_exchange(
             }
             let reason = connection.closed().await.to_string();
             check(
-                reason.contains("unauthorized") || reason.contains("operator identity required"),
+                reason.contains("unauthorized")
+                    || reason.contains("admission denied")
+                    || reason.contains("authorization revoked"),
                 "operator-authority",
                 "network-peer",
                 reason.clone(),

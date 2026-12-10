@@ -199,16 +199,12 @@ fn install_service(home: &Path) -> Result<String> {
         // Refuse a bootstrap swapped while setup was running.
         let copied = crate::bootstrap::Bootstrap::load(&home.join("bootstrap.json"))?;
         ensure!(
-            copied.operator_public_key == config.operator_public_key
-                && copied.relay_url == config.relay_url
-                && copied.dashboard.bind == config.dashboard.bind,
+            copied.relay_url == config.relay_url
+                && copied.dashboard.bind == config.dashboard.bind
+                && copied.peers == config.peers,
             "bootstrap changed during installation"
         );
         let node = crate::load_identity(&home.join("state"))?.public();
-        ensure!(
-            node != config.operator_public_key,
-            "service must be a member"
-        );
         let command = service_command(home);
         let service = ScHandle::new(unsafe {
             CreateServiceW(

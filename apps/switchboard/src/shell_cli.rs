@@ -11,8 +11,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(not(test))]
 use crate::build_info;
 
-#[cfg(not(test))]
-use crate::bootstrap::Bootstrap;
 use crate::cli_terminal::Event;
 #[cfg(not(test))]
 use crate::cli_terminal::Terminal;
@@ -93,8 +91,7 @@ pub(crate) async fn probe(
     let recording = trace::Session::start(blocking, config.trace_path, Some(info), false, false)?;
     let sink = Some(recording.sink());
     let result = async {
-    let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
-    let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
+    let mut stream = local_control::connect().await?;
     handshake(&mut stream).await?;
     trace::record(sink, Kind::Handshake, Stream::Control, 0, None);
     write_frame(
@@ -206,18 +203,18 @@ where
         Some(Frame::Version(daemon)) => {
             if daemon != CLIENT_BUILD {
                 bail!(
-                    "operator daemon is build {daemon}, this client is build {CLIENT_BUILD}; \
+                    "local daemon is build {daemon}, this client is build {CLIENT_BUILD}; \
                      restart the daemon from the installed binary"
                 );
             }
             Ok(())
         }
         Some(Frame::Error(error)) => bail!(
-            "operator daemon predates the build handshake ({error}); \
+            "local daemon predates the build handshake ({error}); \
              restart the daemon from the installed binary"
         ),
-        Some(_) => bail!("operator daemon sent an unexpected build handshake response"),
-        None => bail!("operator daemon disconnected during the build handshake"),
+        Some(_) => bail!("local daemon sent an unexpected build handshake response"),
+        None => bail!("local daemon disconnected during the build handshake"),
     }
 }
 
@@ -380,8 +377,7 @@ pub async fn run(
         )?);
     }
     let sink = recording.as_ref().map(trace::Session::sink);
-    let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
-    let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
+    let mut stream = local_control::connect().await?;
     handshake(&mut stream).await?;
     trace::record(sink, Kind::Handshake, Stream::Control, 0, None);
     let mut terminal = if interactive {
@@ -468,15 +464,31 @@ pub async fn run(
 }
 
 #[cfg(not(test))]
+pub(crate) async fn admin(request: crate::admin::Request) -> Result<()> {
+    let mut stream = local_control::connect().await?;
+    handshake(&mut stream).await?;
+    write_frame(&mut stream, &Frame::Admin(serde_json::to_vec(&request)?)).await?;
+    match read_frame(&mut stream).await? {
+        Some(Frame::AdminResult(bytes)) => {
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }
+        Some(Frame::Error(error)) => bail!(error),
+        Some(_) => bail!("unexpected admin response from local daemon"),
+        None => bail!("local daemon disconnected before admin response"),
+    }
+}
+
+#[cfg(not(test))]
 pub async fn forget_name(name: String) -> Result<()> {
-    let bootstrap = Bootstrap::load(&Bootstrap::default_path()?)?;
-    let mut stream = local_control::connect(bootstrap.operator_public_key).await?;
+    let mut stream = local_control::connect().await?;
     handshake(&mut stream).await?;
     write_frame(&mut stream, &Frame::ForgetName { name }).await?;
     match read_frame(&mut stream).await? {
         Some(Frame::Ready) => Ok(()),
         Some(Frame::Error(error)) => bail!("{error}"),
-        _ => bail!("invalid forget-name response from operator daemon"),
+        _ => bail!("invalid forget-name response from local daemon"),
     }
 }
 
@@ -492,8 +504,8 @@ pub(crate) async fn await_ready(
             }
             Some(Frame::Ping) => {}
             Some(Frame::Error(error)) => bail!("{error}"),
-            None => bail!("operator daemon disconnected before opening the shell"),
-            _ => bail!("operator daemon sent an unexpected shell opening response"),
+            None => bail!("local daemon disconnected before opening the shell"),
+            _ => bail!("local daemon sent an unexpected shell opening response"),
         }
     }
 }
@@ -614,7 +626,7 @@ pub(crate) async fn forward_output<
         let packet = reader
             .next()
             .await?
-            .context("operator daemon disconnected before the shell exited")?;
+            .context("local daemon disconnected before the shell exited")?;
         let bytes = packet.payload();
         match &packet.kind {
             SessionKind::Control(Frame::Ping) => {}
@@ -652,7 +664,7 @@ pub(crate) async fn forward_output<
                 trace::record(sink, Kind::Error, Stream::Control, error.len(), None);
                 bail!("{error}")
             }
-            _ => bail!("operator daemon sent an unexpected shell frame"),
+            _ => bail!("local daemon sent an unexpected shell frame"),
         }
     }
 }

@@ -1,9 +1,9 @@
 use std::time::{Duration, Instant};
 
+use iroh::EndpointAddr;
 use iroh::endpoint::{
     ConnectError, ConnectingError, Connection, ConnectionError, Endpoint, RecvStream, SendStream,
 };
-use iroh::{EndpointAddr, PublicKey};
 use swactor_engine::EngineHandle;
 
 use super::wire::{
@@ -11,8 +11,8 @@ use super::wire::{
 };
 use super::{BUSY, CLOSE_TIMEOUT, DENIED, MAX_BUDGET, UNSUPPORTED, expect_fin, failure};
 
-/// The endpoint must possess the operator identity. The caller supplies the
-/// selected full node ID (and optional address hints), not a display name.
+/// The client uses this node's endpoint. The caller supplies the selected full
+/// target node ID (and optional address hints), not a display name.
 #[derive(Clone)]
 pub struct Client {
     endpoint: Endpoint,
@@ -25,17 +25,7 @@ pub enum Call {
 }
 
 impl Client {
-    pub fn new(
-        endpoint: Endpoint,
-        operator: PublicKey,
-        clock: EngineHandle,
-    ) -> Result<Self, Failure> {
-        if endpoint.id() != operator {
-            return Err(failure(
-                Code::Unauthorized,
-                "pinned operator endpoint required",
-            ));
-        }
+    pub fn new(endpoint: Endpoint, clock: EngineHandle) -> Result<Self, Failure> {
         Ok(Self { endpoint, clock })
     }
 
@@ -353,18 +343,15 @@ fn explicit_close(error: &ConnectionError) -> Option<Failure> {
         ConnectionError::ApplicationClosed(close)
             if u64::from(close.error_code) == u64::from(DENIED) =>
         {
-            Some(failure(
-                Code::Unauthorized,
-                "pinned operator endpoint required",
-            ))
+            Some(failure(Code::Unauthorized, "machine capability required"))
         }
-        // The shared driver rejects an unknown operator before machine dispatch.
+        // The shared driver rejects an unadmitted peer before machine dispatch.
         ConnectionError::ApplicationClosed(close)
             if u64::from(close.error_code) == 0 && close.reason.as_ref() == b"unauthorized" =>
         {
             Some(failure(
                 Code::Unauthorized,
-                "member transport denied the operator identity",
+                "member transport denied the requester",
             ))
         }
         ConnectionError::ApplicationClosed(close)

@@ -18,17 +18,16 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
 
-/// Authorization for an operator's loopback dashboard. This trusts access to the
+/// Authorization for a node's loopback dashboard. This trusts access to the
 /// local machine, not OS user identity. Clones share listener and session state.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct BrowserAuth {
-    is_operator: bool,
     state: Arc<Mutex<AuthState>>,
 }
 
 #[derive(Default)]
 struct AuthState {
-    // Present only on a local operator dashboard.
+    // Present only when the bound listener is loopback.
     authorities: Option<[String; 2]>,
     sessions: HashMap<String, BrowserSession>,
 }
@@ -42,17 +41,14 @@ type HttpError = (StatusCode, &'static str);
 type HttpResult = Result<Response, HttpError>;
 
 impl BrowserAuth {
-    pub fn new(is_operator: bool) -> Self {
-        Self {
-            is_operator,
-            state: Arc::default(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Set the actual bound listener address; wildcard and unbound addresses
     /// do not grant browser authorization.
     pub fn set_dashboard_address(&self, bind: SocketAddr) {
-        let local = self.is_operator && bind.ip().is_loopback() && bind.port() != 0;
+        let local = bind.ip().is_loopback() && bind.port() != 0;
         self.state.lock().authorities =
             local.then(|| [bind.to_string(), format!("localhost:{}", bind.port())]);
     }
@@ -78,7 +74,7 @@ impl BrowserAuth {
         let auth = self.state.lock();
         let host = auth
             .allowed_host(headers)
-            .ok_or((StatusCode::FORBIDDEN, "local operator dashboard required"))?;
+            .ok_or((StatusCode::FORBIDDEN, "local dashboard required"))?;
         if action && !same_origin(headers, host) {
             return Err((StatusCode::FORBIDDEN, "same-origin request required"));
         }
@@ -176,10 +172,7 @@ async fn authorize(
         .allowed_host(&headers)
         .is_some_and(|host| same_origin(&headers, host))
     {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "local same-origin operator request required",
-        ));
+        return Err((StatusCode::FORBIDDEN, "local same-origin request required"));
     }
     if single_header(&headers, "x-switchboard-authorize") != Some("1") {
         return Err((
@@ -216,20 +209,29 @@ async fn authorize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "machine")]
     use std::net::Ipv4Addr;
+    #[cfg(feature = "machine")]
     use std::panic::{AssertUnwindSafe, resume_unwind};
     use std::pin::pin;
     use std::task::{Context, Waker};
 
     use axum::{body::Body, http::Request};
+    #[cfg(feature = "machine")]
     use dashboard::{DashboardConfig, DashboardHandle, DashboardPlugin};
+    #[cfg(feature = "machine")]
     use futures_util::FutureExt;
+    #[cfg(feature = "machine")]
     use swactor::runtime::RuntimeParts;
+    #[cfg(feature = "machine")]
     use swactor_engine::{ActorCompletion, Engine, TokioBackend, TokioConfig};
+    #[cfg(feature = "machine")]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(feature = "machine")]
     use tokio::net::TcpStream;
     use tower::ServiceExt;
 
+    #[cfg(feature = "machine")]
     use crate::machine_control;
 
     #[test]
@@ -244,7 +246,7 @@ mod tests {
     }
 
     async fn exercise_expiry() {
-        let auth = BrowserAuth::new(true);
+        let auth = BrowserAuth::new();
         auth.set_dashboard_address("127.0.0.1:9091".parse().unwrap());
         let routes = auth.routes();
         let post = || {
@@ -296,6 +298,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "machine")]
     fn expired_session_rejects_machine_requests_over_loopback_http() {
         let parts = RuntimeParts::new(Default::default());
         let engine =
@@ -309,7 +312,7 @@ mod tests {
                 port: 0,
                 ..Default::default()
             });
-            let auth = BrowserAuth::new(true);
+            let auth = BrowserAuth::new();
             let routes =
                 auth.routes()
                     .merge(machine_control::routes(auth.clone(), None, clock, None));
@@ -333,6 +336,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "machine")]
     async fn exercise_machine_expiry(dashboard: &DashboardHandle, auth: &BrowserAuth) {
         let address = dashboard.wait_until_ready().await.unwrap();
         auth.set_dashboard_address(address);
@@ -370,7 +374,7 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {reply}");
             assert_eq!(
                 reply,
-                json!({"code":"forbidden","detail":"operator dashboard required"})
+                json!({"code":"forbidden","detail":"local dashboard required"})
             );
         }
 
@@ -387,6 +391,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "machine")]
     async fn http_json(
         address: SocketAddr,
         method: &str,

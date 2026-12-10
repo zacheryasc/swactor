@@ -61,10 +61,6 @@ fn install_member() -> Result<()> {
             .context("create new Switchboard identity directory")?;
         state_created = true;
         let id = crate::load_identity(Path::new(STATE))?.public();
-        ensure!(
-            id != bootstrap.operator_public_key,
-            "installed Switchboard must be a member"
-        );
         let mut unit = new_file(UNIT, 0o644).context("create new Switchboard service unit")?;
         unit_created = true;
         unit.write_all(DEFINITION)

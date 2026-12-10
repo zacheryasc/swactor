@@ -1,4 +1,9 @@
 use super::*;
+use std::collections::BTreeSet;
+
+use iroh::PublicKey;
+use switchboard::access::{Access, Capability};
+
 use crate::observability::Observability;
 use dashboard::DashboardConfig;
 use dashboard::view::DashboardView;
@@ -58,6 +63,10 @@ fn address(endpoint: &Endpoint) -> EndpointAddr {
     address
 }
 
+fn telemetry_acl(server: PublicKey, peer: PublicKey) -> Access {
+    Access::in_memory(server, [(peer, BTreeSet::from([Capability::Telemetry]))])
+}
+
 fn source(key: PublicKey) -> Arc<TelemetryEndpoint> {
     Arc::new(
         TelemetryEndpoint::with_descriptor(
@@ -96,7 +105,7 @@ impl DashboardView for Observed {
 }
 
 #[test]
-fn only_operator_can_pull_members_and_operator_never_serves() {
+fn only_granted_peers_can_pull_telemetry() {
     run!(|tasks: TaskSpawner,
           clock: EngineHandle,
           operator_key: iroh::SecretKey,
@@ -105,13 +114,10 @@ fn only_operator_can_pull_members_and_operator_never_serves() {
         let operator = endpoint(Some(operator_key)).await;
         let stranger = endpoint(None).await;
         let telemetry = source(member.id());
+        let access = telemetry_acl(member.id(), operator.id());
         let pulls = MemberPulls::new(MAX_PULL_SESSIONS, SamplingDemand::new());
         let watching = pulls.sampling.subscribe();
-        for (caller, is_operator, allowed) in [
-            (&stranger, false, false),
-            (&operator, true, false),
-            (&operator, false, true),
-        ] {
+        for (caller, allowed) in [(&stranger, false), (&operator, true)] {
             let (client, incoming) =
                 tokio::join!(caller.connect(address(&member), TELEMETRY_ALPN), async {
                     member.accept().await.unwrap().await.unwrap()
@@ -122,7 +128,7 @@ fn only_operator_can_pull_members_and_operator_never_serves() {
                 &clock,
                 incoming,
                 telemetry.clone(),
-                (!is_operator).then_some(operator.id()),
+                access.clone(),
                 &pulls,
                 observability.clone(),
             );
@@ -268,7 +274,7 @@ fn verified_collection_preserves_frames_and_cancellation() {
             &clock,
             incoming.clone(),
             telemetry.clone(),
-            Some(operator.id()),
+            telemetry_acl(member.id(), operator.id()),
             &pulls,
             observability.clone(),
         );
@@ -301,7 +307,7 @@ fn verified_collection_preserves_frames_and_cancellation() {
             &clock,
             incoming.clone(),
             telemetry.clone(),
-            Some(operator.id()),
+            telemetry_acl(member.id(), operator.id()),
             &pulls,
             observability.clone(),
         );

@@ -415,13 +415,12 @@ fn test_service(
     );
     let operator =
         iroh::PublicKey::from_bytes(&driver.node_id().0).expect("fixture driver identity");
-    let observability = crate::observability::Observability::new(
-        driver.clone(),
-        engine.handle(),
-        tasks,
+    let access = switchboard::access::Access::in_memory(
         operator,
-        true,
+        [(operator, std::collections::BTreeSet::new())],
     );
+    let observability =
+        crate::observability::Observability::new(driver.clone(), engine.handle(), tasks, access);
     Ok(Arc::new(Service {
         clock: engine.handle(),
         driver,

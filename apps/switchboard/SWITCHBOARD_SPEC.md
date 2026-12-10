@@ -1,66 +1,73 @@
 # Switchboard behavior and acceptance contract
 
-This contract covers the existing single-operator Switchboard application and its
-process/transport adapters. It does not change the Swactor core delivery contract.
-`MUST` and `MUST NOT` describe observable requirements, not a particular queue,
-thread count, or wire implementation.
+This contract covers Switchboard's process/transport adapters. It does not change
+the Swactor core delivery contract. `MUST` and `MUST NOT` describe observable
+requirements, not a particular queue, thread count, or wire implementation.
+Authority and peering are normative in
+[`DISTRIBUTED_PEERING_SPEC.md`](DISTRIBUTED_PEERING_SPEC.md); where this file says
+"operator" it means the requesting node or CLI, not a protocol role.
 
 ## 1. Topology and authority
 
-- One persistent operator identity belongs to the laptop. Each member has its own
-  persistent private identity and pins the operator public key in `bootstrap.json`.
+- Every node has its own persistent private identity and a local `access.json`
+  ACL. `bootstrap.json` version 2 lists the relay, dashboard bind, and seed peers;
+  it carries no authority and no operator key.
 - Omitting `relay_url` selects iroh's public relays and signed public address
   discovery. An explicit `relay_url` (or `--relay URL` override) retains the
-  custom-relay fleet path without public discovery. Neither mode changes the
-  pinned operator's authority or the shell protocol.
-- Installing and starting a member makes it discoverable to the operator. The
-  member retries while the configured operator is absent; starting the operator
-  first is not required.
-- Only the pinned operator may open a member's OS shell. Discovery, enrollment,
-  advertised names, and membership observations never grant operator authority.
-- Enrollment remains public in this contract. It is not an authenticated invitation
-  system, and knowing the public bootstrap is not proof of installation approval.
-  Existing transport allow lists and shell authorization remain separate checks.
-- Telemetry authority is separate from enrollment. The operator MUST NOT serve
-  network telemetry pulls; members MUST serve them only to the authenticated
-  pinned operator. Their local read-only dashboards remain available.
+  custom-relay fleet path without public discovery. Neither mode changes
+  authorization or the shell protocol.
+- Installing and starting a node makes it discoverable to its admitted peers.
+  It retries while an admitted seed is absent; start order is irrelevant.
+- A remote operation is authorized only by the target node's ACL entry for the
+  authenticated QUIC key: `shell`, `copy`, `telemetry`, or `machine`.
+  Discovery, peer records, advertised names, labels, membership, status, and
+  bootstrap seeds NEVER grant any capability.
+- Transport admission is the same local admitted key set; there is no open
+  admission mode. Missing, corrupt, or foreign authority state fails closed.
+- There is no global orchestrator, leader, quorum, or replicated ACL. Fleet
+  actions are independent per-peer requests with per-peer outcomes.
+- Telemetry authority is a local `telemetry` capability. Any node may serve live
+  telemetry to a granted key; no node owns fleet-wide telemetry authority.
+  Network telemetry MUST NOT include the ACL, blocked keys, or names bindings.
 - Before publishing collected telemetry, Switchboard MUST match the stream's
-  node ID to the authenticated member key and constrain every initial or late
+  node ID to the authenticated peer key and constrain every initial or late
   channel declaration to that stream and lifetime. A mismatch MUST NOT modify
   another source's catalog, frames, or replay position.
-- Automatic collectors, concurrent member pulls, and per-stream catalogs MUST
-  be bounded. Pull-request and answer-header reads MUST have finite deadlines.
+- Automatic collectors, concurrent pulls, peer-record maps, and per-stream
+  catalogs MUST be bounded. Pull-request and answer-header reads MUST have finite
+  deadlines.
 - Cross-member application access, a VPN interface, DNS integration, replicated
-  controllers, and automatic operator election are outside this contract.
+  controllers, and automatic leader election are outside this contract.
 
 ## 2. The device namespace
 
-A namespace is the operator's existing friendly device names mapped to public node
+A namespace is the local node's friendly device names mapped to public node
 identities. It is not a filesystem namespace, distributed registry service, or new
 crate. The full public node ID is always an unambiguous selector.
 
 - `--name` supplies a discovery/display label; it is not a credential.
-- On first successful resolution of an unbound friendly name, the operator MUST
-  find exactly one reachable matching identity and durably bind that name before
-  opening a shell. Multiple matches are an ambiguity error.
+- On first successful resolution of an unbound friendly name, the node MUST find
+  exactly one reachable admitted matching identity and durably bind that name
+  before opening a shell. Multiple matches are an ambiguity error.
 - First use is explicitly trust-on-first-use (TOFU), not proof of physical device
-  identity. An operator requiring a verified first connection uses the independently
+  identity. A user requiring a verified first connection uses the independently
   obtained full public node ID. Pinning prevents later substitution; it does not
   authenticate an unknown device's initial label.
 - Once bound, a name MUST select only its stored public key. Offline status, a new
-  node claiming the same label, a label change, or an operator restart MUST NOT
+  node claiming the same label, a label change, or a node restart MUST NOT
   silently change the binding. Discovery is not consulted to replace that identity.
 - `switchboard forget-name NAME` explicitly removes an alias through the private
-  same-user operator IPC endpoint. It is idempotent, does not revoke a device, and
+  same-user local IPC endpoint. It is idempotent, does not revoke a device, and
   does not change existing sessions. The next named connection uses first-use rules.
 - A device that loses its private key is a different identity. Reusing its name
   requires the explicit forget operation; ordinary restarts never require this.
-- The operator stores bindings in `names.json` under its existing state directory,
-  scoped to its public identity. Changes MUST use a synced, atomic replacement;
-  a failed pre-commit write MUST NOT create a memory-only binding. Invalid/foreign
-  persisted state is an error, never permission to silently reset trust.
-- Members do not need a copy of this inventory. Existing identity keys, bootstrap,
-  and telemetry generations are retained; there is no state migration or key reset.
+- Each node stores bindings in `names.json` under its state directory, scoped to
+  its public identity. Changes MUST use a synced, atomic replacement; a failed
+  pre-commit write MUST NOT create a memory-only binding. Invalid/foreign persisted
+  state is an error, never permission to silently reset trust.
+- Peers do not receive this inventory. Peer-record labels are untrusted hints.
+  Existing identity keys and telemetry generations are retained; there is no state
+  migration or key reset.
 
 ## 3. Actor delivery and source truth
 
@@ -87,16 +94,19 @@ Revisions are assigned where connection changes are observed, before actor deliv
   stale-observation rejection. Generating revisions only after unordered arrival is
   insufficient. Classic failure-detector SWIM keeps its separate incarnation rules.
 - Disconnect is availability state, not deletion of identity or name bindings.
-- After the operator/member restarts or connectivity returns, configured peers
-  rejoin autonomously. Operators must not have to send a shell command to trigger
-  recovery. No retry may replay a user's previous shell command.
+- After a node restarts or connectivity returns, admitted peers rejoin
+  autonomously. Users must not have to send a shell command to trigger recovery.
+  No retry may replay a user's previous shell command.
+- The signed peer-record map MAY be exchanged with admitted peers. It is a hint:
+  it never changes transport admission or operation authority, and a partial map
+  is normal.
 
 ## 5. Process streams and shell sessions
 
 Each shell or exec QUIC stream owns one process session. `swactor/shell/2`
-negotiates independent stream cancellation and permits an operator to reuse the
-authenticated connection for new sessions to the same pinned member. The
-operator retains at most 16 such connections for reuse; eviction does not stop
+negotiates independent stream cancellation and permits a client to reuse the
+authenticated connection for new sessions to the same target node. The client
+retains at most 16 such connections for reuse; eviction does not stop
 active sessions. `swactor/shell/1` still uses a dedicated connection per session.
 Reconnection starts a fresh session; there is no reattachment or retained output.
 Before a request is sent, a closed cached connection may be replaced. After any
@@ -128,7 +138,7 @@ request write is attempted, transport failure MUST NOT trigger an automatic retr
   Retained input handles or a stopped output consumer cannot indefinitely prevent
   process termination and release of owned readers/writers.
 - Session cleanup targets only the session's owned process tree. It does not kill
-  the operator, member, another session, or unrelated host processes. This ownership
+  the requesting node, target node, another session, or unrelated host processes. This ownership
   model is not a sandbox against descendants deliberately escaping OS containment.
 - Terminal Ctrl-C is native input, not local session cancellation. Ctrl-] is local
   disconnect and cannot wait behind a backpressured input write. If bounded local
@@ -143,10 +153,11 @@ request write is attempted, transport failure MUST NOT trigger an automatic retr
 - `switchboard exec DEVICE -- PROGRAM [ARG...]` MUST execute that program with
   the supplied argument boundaries, including empty arguments, without implicit
   shell interpretation. A shell command requires an explicitly selected shell.
-- Exec MUST reuse the same operator authorization, name pins, stream ownership,
-  stdout/stderr separation, exit status, cancellation and no-replay semantics.
-  It MUST use pipes regardless of whether the client's descriptors are terminals.
-- Exec inherits the member process's environment, working directory and OS
+- Exec MUST reuse the same `shell` capability authorization, name pins, stream
+  ownership, stdout/stderr separation, exit status, cancellation and no-replay
+  semantics. It MUST use pipes regardless of whether the client's descriptors are
+  terminals.
+- Exec inherits the target process's environment, working directory and OS
   permissions. No environment/cwd override or PTY option is introduced.
 - The opening request MUST be bounded to 16 KiB, preserve UTF-8 arguments, reject
   an empty program or NUL in program/arguments, and reject malformed field lengths,
@@ -161,10 +172,10 @@ an explicit stream rather than assume the actor API provides it.
 
 ### Single-file copies
 
-`switchboard cp SOURCE DEST` uses the operator socket, the same authenticated
-connection and name resolution as `exec`, and a new stream per file. The member
-checks the pinned operator and requested target before any file operation.
-There is no process admission or shell expansion on this path.
+`switchboard cp SOURCE DEST` uses the local control socket, the same authenticated
+connection and name resolution as `exec`, and a new stream per file. The target
+checks the requester's `copy` capability and the requested target before any file
+operation. There is no process admission or shell expansion on this path.
 
 An upload request carries the literal path, source basename and byte length.
 The member accepts the request before the client sends raw bytes. The member
@@ -197,10 +208,11 @@ The [Lean session model](verification/SessionAuthority.lean) applies to both
 and runs the shared lifecycle histories with the pinned Lean toolchain. The
 same check runs in `cargo xtask ci`; the Rust tests use the same history file.
 
-- Start and remote control require the pinned authenticated operator, the
-  intended member, and the logical session the request belongs to. A reconnect
-  cannot start the same logical request again. A compromised operator account
-  or key is outside this guarantee; the key does not authenticate a human.
+- Start and remote control require an authenticated peer holding the local
+  `shell` capability, the intended target node, and the logical session the
+  request belongs to. A reconnect cannot start the same logical request again.
+  A compromised authorized key is outside this guarantee; the key does not
+  authenticate a human.
 - Start requires a session-owned OS boundary already enforcing the requested
   containment policy, including configured limits. User code must not run
   before attachment. If enforcement cannot be established, reject the start.
@@ -280,7 +292,7 @@ has drained or its status reaches the client.
 **Safety**, for every finite execution prefix:
 
 - **Admission and ownership.** A child starts at most once for a session, only
-  after admission from the pinned operator to the requested member. A failed
+  after admission from a peer holding the target's `shell` capability. A failed
   spawn has no successful start. Transport recovery cannot issue a second start
   for the old request. Release affects only resources owned by that session;
   actions on one session cannot deliver bytes or a terminal result to another.
@@ -322,18 +334,20 @@ model. Retain native process, PTY, QUIC, and fleet fault tests for them.
 
 ## 6. Failure boundaries
 
-- Member failure affects its sessions; healthy members must remain usable.
+- Target node failure affects its sessions; healthy nodes must remain usable.
 - The transport closes connections after thirty seconds without observed
   authenticated receive progress, checked every five seconds. Local path retries
   cannot keep a dead peer alive. QUIC keepalive replies preserve quiet commands;
   this is not a shell-output timeout and never causes command replay.
-- Operator failure ends its sessions; members retain identity and retry after it
-  returns. Transport failure is not evidence that a command never executed.
+- A requesting node's failure ends its sessions; peers retain identity and retry
+  after it returns. Transport failure is not evidence that a command never executed.
+- Revoking a capability closes the inbound connection that carried it, cancelling
+  all of its streams; unaffected peers and later requests are independent.
 - Graceful shutdown cancels/releases owned work before reporting completion.
   Hard process death bypasses userspace cleanup; tests must distinguish OS-enforced
   containment from graceful owner-drop guarantees rather than assume Drop ran.
   Linux begins user code only after an independent guard has armed a lease
-  on the PID namespace init; member death closes that lease. Windows retains
+  on the PID namespace init; target death closes that lease. Windows retains
   kill-on-close Job ownership.
 - Backpressure must not turn into silently truncated successful output. Resource
   exhaustion/admission failure must have an explicit observable error.
@@ -345,14 +359,14 @@ model. Retain native process, PTY, QUIC, and fleet fault tests for them.
 
 Use real production binaries, real children, the native engine, and a disposable
 local relay. The harness owns all identities, state directories, IPC namespaces,
-processes, and relay endpoints. It must not use the user's operator key, live
+processes, and relay endpoints. It must not use the user's node key, live
 network configuration, external relay, or unrelated containers.
 
 | Scenario | Required observation |
 | --- | --- |
-| Operator first / members first | Same members autonomously converge and accept operator shells. |
-| Member departure and rejoin | Offline then online; identity and remembered name unchanged. |
-| Operator restart | Existing member identities rejoin; name pins survive. |
+| Nodes first / peers first | Same admitted peers autonomously converge and accept granted shells. |
+| Peer departure and rejoin | Offline then online; identity and remembered name unchanged. |
+| Node restart | Existing admitted identities rejoin; name pins survive. |
 | Old close after new connection | Replacement remains alive and usable. |
 | Old alive after same-generation close | Offline state is not resurrected. |
 | Unknown duplicate name | Named connection fails as ambiguous; public-ID selection works. |
@@ -385,6 +399,8 @@ alone is not a runtime proof.
 
 ## 8. Live dashboard observability
 
+- Each node's dashboard is a local projection. It MUST NOT claim global fleet
+  truth, and browser authorization grants actions only for that local node.
 - Passive observation MUST use bounded live telemetry, not trace runs, recorder
   files, trace archives, alerts, or per-packet event storage.
 - Runtime metrics default to Basic counters. Off and unavailable timings MUST
@@ -407,9 +423,9 @@ alone is not a runtime proof.
   authority or `localhost` at the actual listener port. No CORS is enabled.
   This trusts local browser/machine access, NOT OS-user identity or private IPC.
   A 15-minute HttpOnly SameSite=Strict session and session CSRF protect actions;
-  responders independently require pinned-operator peer authorization.
+  responders independently require the peer's local `telemetry` capability.
   GET returns `available`, `authorized`, and session-only `csrf_token`.
-  Unauthenticated observers remain read-only; member/non-loopback actions fail.
+  Unauthenticated observers remain read-only; non-loopback actions fail.
   Retired wire bootstrap tags 20 and 21 MUST reject and MUST NOT be reused.
 - Samples MUST enforce duration, aggregate payload and concurrency limits on
   both endpoints, release resources on cancel/deadline/disconnect, and retain

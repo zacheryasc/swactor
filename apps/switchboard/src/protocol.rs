@@ -76,6 +76,8 @@ pub enum Frame {
         bytes: u64,
     },
     CopyDone,
+    Admin(Vec<u8>),
+    AdminResult(Vec<u8>),
 }
 
 /// Read ahead only after shell admission, never across the switch from
@@ -320,6 +322,7 @@ fn validate_header(tag: u8, len: usize) -> Result<()> {
         23 => len == 17,
         24 => (7..=MAX_MEASUREMENT_CHUNK + 6).contains(&len),
         25 | 26 => len == 16,
+        31 | 32 => len != 0,
         20 | 21 => bail!("reserved shell frame tag {tag}"),
         _ => bail!("unknown shell frame {tag}"),
     };
@@ -488,6 +491,14 @@ fn decode_control(tag: u8, mut body: &[u8]) -> Result<Frame> {
             frame
         }
         30 => Frame::CopyDone,
+        31 | 32 => {
+            ensure!(!body.is_empty(), "empty admin frame");
+            if tag == 31 {
+                Frame::Admin(body.to_vec())
+            } else {
+                Frame::AdminResult(body.to_vec())
+            }
+        }
         _ => unreachable!("control tag validated before reading the payload"),
     })
 }
@@ -637,6 +648,20 @@ fn frame_header(frame: &Frame) -> Result<[u8; 5]> {
         }
         Frame::CopyData { name, .. } => (29, copy_text_len(name, 4096)? + 8),
         Frame::CopyDone => (30, 0),
+        Frame::Admin(bytes) => {
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= MAX_DATA,
+                "invalid admin frame"
+            );
+            (31, bytes.len())
+        }
+        Frame::AdminResult(bytes) => {
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= MAX_DATA,
+                "invalid admin result"
+            );
+            (32, bytes.len())
+        }
     };
     make_header(tag, len)
 }
@@ -787,6 +812,7 @@ fn encode_control(body: &mut Vec<u8>, frame: &Frame) {
             write_exec_text(body, name);
             body.extend_from_slice(&bytes.to_be_bytes());
         }
+        Frame::Admin(bytes) | Frame::AdminResult(bytes) => body.extend_from_slice(bytes),
         Frame::Describe | Frame::Ready | Frame::StdinClosed | Frame::Ping | Frame::CopyDone => {}
     }
 }
@@ -857,6 +883,8 @@ mod tests {
                     bytes: 0,
                 },
                 Frame::CopyDone,
+                Frame::Admin(br#"{"version":1,"op":"status"}"#.to_vec()),
+                Frame::AdminResult(br#"{"node":"x"}"#.to_vec()),
             ];
             let send = async {
                 for frame in &frames {
@@ -1096,7 +1124,7 @@ mod fuzz_tests {
 
         #[test]
         fn unknown_frame_tags_are_never_interpreted_as_commands(
-            tag in prop_oneof![20u8..=21, 31u8..=255],
+            tag in prop_oneof![20u8..=21, 33u8..=255],
             payload in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
             engine_test!({
