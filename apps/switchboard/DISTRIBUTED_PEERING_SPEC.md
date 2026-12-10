@@ -1,7 +1,8 @@
 # Switchboard Distributed Peering & Local Authority — Spec
 
-**Status:** APPROVED  
+**Status:** APPROVED; first implementation on `distributed-peering`  
 **Target:** `apps/switchboard`  
+**Path:** `apps/switchboard/DISTRIBUTED_PEERING_SPEC.md`  
 **Supersedes:** operator-authority rules in `SWITCHBOARD_SPEC.md` §1, §2, §4, §6, §8  
 **Verification:** `apps/switchboard/verification/SessionAuthority.lean`
 
