@@ -1,5 +1,5 @@
-//! Operator dashboard control. The local session and the member's authenticated
-//! operator check are independent authorities.
+//! Local dashboard control. The browser session and the target's authenticated
+//! `machine` capability are independent authorities.
 
 use std::error::Error as _;
 use std::io::{self, Write};
@@ -184,7 +184,7 @@ impl Api {
         let client = self.client.as_ref().ok_or(HttpError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "operator dashboard required",
+            "local dashboard required",
         ))?;
         let slots = match lane {
             Lane::Inspect => &self.inspect,
@@ -514,7 +514,7 @@ impl HttpError {
             Code::Unauthorized => (
                 S::FORBIDDEN,
                 "member_unauthorized",
-                "member denied the operator identity",
+                "member denied the requester",
             ),
             Code::Invalid => (
                 S::BAD_REQUEST,

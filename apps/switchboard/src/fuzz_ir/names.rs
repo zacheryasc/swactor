@@ -36,7 +36,7 @@ impl NameSpec {
 pub enum CorruptKind {
     Malformed,
     ForeignVersion,
-    ForeignOperator,
+    ForeignNode,
     UnknownField,
     InvalidName,
 }
@@ -49,6 +49,7 @@ pub enum BootstrapKind {
     MissingRelay,
     BadOperator,
     BadRelay,
+    LegacyOperator,
     MissingFile,
     DefaultLocation,
 }
@@ -398,18 +399,17 @@ fn corrupt_bytes(
     match kind {
         CorruptKind::Malformed => b"{broken".to_vec(),
         CorruptKind::ForeignVersion => {
-            format!(r#"{{"version":2,"operator":"{operator}","names":{{}}}}"#,).into_bytes()
+            format!(r#"{{"version":2,"node":"{operator}","names":{{}}}}"#,).into_bytes()
         }
-        CorruptKind::ForeignOperator => {
-            format!(r#"{{"version":1,"operator":"{other}","names":{{}}}}"#,).into_bytes()
+        CorruptKind::ForeignNode => {
+            format!(r#"{{"version":1,"node":"{other}","names":{{}}}}"#,).into_bytes()
         }
         CorruptKind::UnknownField => {
-            format!(r#"{{"version":1,"operator":"{operator}","names":{{}},"extra":true}}"#,)
+            format!(r#"{{"version":1,"node":"{operator}","names":{{}},"extra":true}}"#,)
                 .into_bytes()
         }
         CorruptKind::InvalidName => {
-            format!(r#"{{"version":1,"operator":"{operator}","names":{{"":"{peer}"}}}}"#,)
-                .into_bytes()
+            format!(r#"{{"version":1,"node":"{operator}","names":{{"":"{peer}"}}}}"#,).into_bytes()
         }
     }
 }
@@ -437,21 +437,27 @@ fn observe_bootstrap(
     }
     let body = match kind {
         BootstrapKind::Valid => format!(
-            r#"{{"relay_url":"https://relay.example.com/","operator_public_key":"{operator}","dashboard":{{"bind":"127.0.0.1:19091"}}}}"#,
+            r#"{{"version":2,"relay_url":"https://relay.example.com/","peers":["{operator}"],"dashboard":{{"bind":"127.0.0.1:19091"}}}}"#,
         ),
-        BootstrapKind::ValidDefaultDashboard => format!(
-            r#"{{"relay_url":"https://relay.example.com/","operator_public_key":"{operator}"}}"#,
-        ),
-        BootstrapKind::UnknownField => format!(
-            r#"{{"relay_url":"https://relay.example.com/","operator_public_key":"{operator}","unknown":1}}"#,
-        ),
-        BootstrapKind::MissingRelay => format!(r#"{{"operator_public_key":"{operator}"}}"#,),
+        BootstrapKind::ValidDefaultDashboard => {
+            r#"{"version":2,"relay_url":"https://relay.example.com/","peers":[]}"#.to_owned()
+        }
+        BootstrapKind::UnknownField => {
+            r#"{"version":2,"relay_url":"https://relay.example.com/","peers":[],"unknown":1}"#
+                .to_owned()
+        }
+        BootstrapKind::MissingRelay => r#"{"version":2,"peers":[]}"#.to_owned(),
         BootstrapKind::BadOperator => {
-            r#"{"relay_url":"https://relay.example.com/","operator_public_key":"not-a-key"}"#
+            r#"{"version":2,"relay_url":"https://relay.example.com/","peers":["not-a-key"]}"#
                 .to_owned()
         }
         BootstrapKind::BadRelay => {
-            format!(r#"{{"relay_url":"not a relay","operator_public_key":"{operator}"}}"#,)
+            r#"{"version":2,"relay_url":"not a relay","peers":[]}"#.to_owned()
+        }
+        BootstrapKind::LegacyOperator => {
+            format!(
+                r#"{{"relay_url":"https://relay.example.com/","operator_public_key":"{operator}"}}"#,
+            )
         }
         BootstrapKind::MissingFile => {
             let _ = fs::remove_file(&path);
@@ -468,7 +474,7 @@ fn observe_bootstrap(
         Ok(config) => {
             // Read every accepted field so the test build exercises the real
             // deserializer surface rather than a partial fixture.
-            let _ = (config.relay_url, config.operator_public_key);
+            let _ = (config.version, config.relay_url, config.peers);
             Ok(StepObs::Bootstrap {
                 ok: true,
                 bind: Some(config.dashboard.bind.to_string()),
@@ -1039,7 +1045,7 @@ pub fn seeds() -> Vec<Case> {
             ops: vec![
                 Op::Corrupt(CorruptKind::Malformed),
                 Op::Load { operator: 0 },
-                Op::Corrupt(CorruptKind::ForeignOperator),
+                Op::Corrupt(CorruptKind::ForeignNode),
                 Op::Load { operator: 0 },
                 Op::ClearState,
                 Op::Load { operator: 0 },
@@ -1057,6 +1063,7 @@ pub fn seeds() -> Vec<Case> {
                 Op::Bootstrap(BootstrapKind::MissingRelay),
                 Op::Bootstrap(BootstrapKind::BadOperator),
                 Op::Bootstrap(BootstrapKind::BadRelay),
+                Op::Bootstrap(BootstrapKind::LegacyOperator),
                 Op::Bootstrap(BootstrapKind::MissingFile),
                 Op::Bootstrap(BootstrapKind::DefaultLocation),
             ],

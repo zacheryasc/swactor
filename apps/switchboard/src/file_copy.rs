@@ -116,9 +116,7 @@ impl Command {
 
     #[cfg(not(test))]
     pub(crate) async fn run(self, clock: &EngineHandle) -> Result<()> {
-        let bootstrap =
-            crate::bootstrap::Bootstrap::load(&crate::bootstrap::Bootstrap::default_path()?)?;
-        let mut stream = crate::local_control::connect(bootstrap.operator_public_key).await?;
+        let mut stream = crate::local_control::connect().await?;
         crate::shell_cli::handshake(&mut stream).await?;
         let blocking = clock.blocking_work_sender();
         let mut idle = Idle::copy(clock);
@@ -271,7 +269,7 @@ fn admit(bytes: u64, end: End, authorized: bool, target_matches: bool) -> Result
             authorized,
             target_matches
         }),
-        "copy requires the pinned operator and intended member"
+        "copy capability and intended member required"
     );
     Ok(state)
 }
@@ -389,7 +387,7 @@ pub(crate) async fn serve(
             name,
             bytes,
         } => {
-            ensure!(authorized, "copy requires the pinned operator");
+            ensure!(authorized, "copy capability required");
             ensure!(target == local_id, "copy request targets another node");
             let state = admit(bytes, End::Quic, true, true)?;
             let destination =
@@ -420,7 +418,7 @@ pub(crate) async fn serve(
             Ok(())
         }
         Frame::CopyGet { target, path } => {
-            ensure!(authorized, "copy requires the pinned operator");
+            ensure!(authorized, "copy capability required");
             ensure!(target == local_id, "copy request targets another node");
             let path = files::remote_path(&path)?;
             let name = files::basename(&path)?.to_owned();

@@ -19,6 +19,7 @@ use swactor_engine::{EngineHandle, EngineMetrics, TaskSpawner};
 
 use crate::cluster::Membership;
 use crate::telemetry_access;
+use switchboard::access::Access;
 
 pub struct NodeTelemetry {
     endpoint: Arc<TelemetryEndpoint>,
@@ -29,14 +30,14 @@ pub struct TelemetryPeers {
     pub driver: Arc<IrohDriver>,
     pub dashboard: DashboardHandle,
     pub membership: Membership,
-    pub operator: PublicKey,
+    pub access: Access,
     pub relay: Option<RelayUrl>,
     pub observability: crate::observability::Observability,
     pub metrics: Arc<EngineMetrics>,
 }
 
 impl NodeTelemetry {
-    pub fn new(state: &Path, node: PublicKey, name: &str, operator: PublicKey) -> Result<Self> {
+    pub fn new(state: &Path, node: PublicKey, name: &str) -> Result<Self> {
         // A restarted producer must not reuse positions from its previous stream.
         // Like the identity key, this state belongs to exactly one running node.
         let generation = crate::generation::advance(state)?;
@@ -50,13 +51,10 @@ impl NodeTelemetry {
             4096,
             4096,
         );
-        // The local dashboard subscribes before the first drain. Only members
-        // serve reconnecting collectors; the operator needs no second history.
-        let endpoint = if node == operator {
-            endpoint
-        } else {
-            endpoint.with_retention(4096, 4 * 1024 * 1024)
-        };
+        // Every node may serve reconnecting collectors, so every producer
+        // retains a bounded history. Admission and the `telemetry` capability
+        // decide who may pull it.
+        let endpoint = endpoint.with_retention(4096, 4 * 1024 * 1024);
         Ok(Self {
             endpoint: Arc::new(endpoint),
             name: name.to_owned(),
@@ -106,7 +104,7 @@ impl NodeTelemetry {
             driver,
             dashboard,
             membership,
-            operator,
+            access,
             relay,
             observability,
             metrics,
@@ -185,7 +183,6 @@ impl NodeTelemetry {
         );
         let mut ingress = driver.ingress_changed();
         let started = Instant::now();
-        let is_operator = driver.node_id().0 == *operator.as_bytes();
         let pulls = telemetry_access::MemberPulls::new(telemetry_access::MAX_PULL_SESSIONS, demand);
         let collection_engine = engine.clone();
         membership.mark_changed();
@@ -196,19 +193,22 @@ impl NodeTelemetry {
                 for (_, connection) in driver.drain_accepted_for_alpn(TELEMETRY_ALPN) {
                     telemetry_access::serve(
                         &connection_tasks, &collection_engine, connection, self.endpoint.clone(),
-                        (!is_operator).then_some(operator), &pulls, observability.clone(),
+                        access.clone(), &pulls, observability.clone(),
                     );
                 }
                 tokio::select! {
                     result = ingress.changed() => {
                         if result.is_err() { return; }
                     }
-                    result = membership.changed(), if is_operator => {
+                    result = membership.changed() => {
                         if result.is_err() { return; }
                         let members = membership.borrow_and_update();
                         subscriptions.retain(|peer, _| members.get(peer) == Some(&MemberState::Alive));
                         for (peer, state) in members.iter() {
                             if *state != MemberState::Alive || *peer == driver.node_id() {
+                                continue;
+                            }
+                            if !access.is_admitted(&PublicKey::from_bytes(&peer.0).expect("authenticated node identity")) {
                                 continue;
                             }
                             if subscriptions.len() >= telemetry_access::MAX_COLLECTORS { break; }
@@ -252,8 +252,6 @@ impl NodeTelemetry {
                             "git_dirty": crate::build_info::DIRTY,
                             "node_id": driver.listen_addr(),
                             "relay_url": driver.home_relay_url().as_ref().map(|url| url.as_str()),
-                            "operator_public_key": operator.to_string(),
-                            "role": if is_operator { "operator" } else { "member" },
                             "uptime_secs": started.elapsed().as_secs(),
                             "directory_routes": driver.directory_route_count(),
                             "peers": visible.iter().map(|id| {
@@ -261,7 +259,7 @@ impl NodeTelemetry {
                                 let connected = driver.has_active_connection(id);
                                 json!({
                                     "node_id": peer.to_string(),
-                                    "role": if peer == operator { "operator" } else { "member" },
+                                    "admitted": access.is_admitted(&peer),
                                     "connected": connected,
                                     "membership": if members.get(id) == Some(&MemberState::Alive) { "alive" } else { "offline" },
                                     "join_phase": statuses.get(id).map(|status| format!("{:?}", status.phase)).unwrap_or_else(|| if connected { "Accepted" } else { "Waiting" }.to_owned()),

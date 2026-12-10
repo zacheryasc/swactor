@@ -430,15 +430,46 @@ mod native {
                     },
                 );
             }
-            let operator = fixture.node(0)?.public.clone();
+            let peers: Vec<_> = fixture
+                .nodes
+                .values()
+                .map(|node| node.public.clone())
+                .collect();
             fs::write(
                 fixture.root.join("bin/bootstrap.json"),
                 serde_json::to_vec(
-                    &json!({"operator_public_key":operator,"relay_url":fixture._relay.url}),
+                    &json!({"version":2,"peers":peers,"relay_url":fixture._relay.url}),
                 )
                 .map_err(|e| fail(FailureClass::Harness, "bootstrap", e))?,
             )
             .map_err(io)?;
+            for (id, node) in &fixture.nodes {
+                let mut peers = serde_json::Map::new();
+                for (other_id, other) in &fixture.nodes {
+                    if other_id == id {
+                        continue;
+                    }
+                    let caps = if *id == 0 {
+                        json!(["telemetry"])
+                    } else if *other_id == 0 {
+                        json!(["shell", "copy", "telemetry", "machine"])
+                    } else {
+                        json!(["telemetry"])
+                    };
+                    peers.insert(other.public.clone(), json!({"caps": caps}));
+                }
+                fs::write(
+                    node.home.join("identity").join("access.json"),
+                    serde_json::to_vec(&json!({
+                        "version": 1,
+                        "node": node.public,
+                        "peers": peers,
+                        "blocked": [],
+                    }))
+                    .map_err(|e| fail(FailureClass::Harness, "access", e))?,
+                )
+                .map_err(io)?;
+            }
             Ok(fixture)
         }
         fn node(&self, id: u32) -> Result<&Node, Failure> {

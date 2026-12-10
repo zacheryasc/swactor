@@ -2,11 +2,12 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::PublicKey;
 use iroh::endpoint::{Connection, SendStream};
 use iroh_driver::IrohDriver;
 use swactor_engine::{EngineHandle, TaskSpawner};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::access::{Access, Capability};
 
 use super::wire::{self, Code, Failure, Operation, Outcome, Request, Response};
 use super::{
@@ -22,7 +23,7 @@ pub struct Server {
     clock: EngineHandle,
     tasks: TaskSpawner,
     driver: Arc<IrohDriver>,
-    operator: PublicKey,
+    access: Access,
     headers: Arc<Semaphore>,
     status: Semaphore,
     teardown: Semaphore,
@@ -35,13 +36,13 @@ pub struct Server {
 impl Server {
     pub fn new(
         driver: Arc<IrohDriver>,
-        operator: PublicKey,
+        access: Access,
         clock: EngineHandle,
         tasks: TaskSpawner,
     ) -> Self {
         Self {
             driver,
-            operator,
+            access,
             clock,
             tasks,
             headers: Arc::new(Semaphore::new(16)),
@@ -65,12 +66,15 @@ impl Server {
         loop {
             for (_, connection) in self.driver.drain_accepted_for_alpn(wire::ALPN) {
                 // TLS identity, not enrollment or the request's claimed key.
-                if connection.remote_id() != self.operator
-                    || self.driver.node_id().0 == *self.operator.as_bytes()
+                if !self
+                    .access
+                    .allows(&connection.remote_id(), Capability::Machine)
                 {
-                    connection.close(DENIED.into(), b"operator identity required");
+                    connection.close(DENIED.into(), b"machine access required");
                     continue;
                 }
+                self.access
+                    .spawn_revocation_watch(&self.tasks, connection.clone());
                 let Ok(permit) = self.headers.clone().try_acquire_owned() else {
                     connection.close(BUSY.into(), b"machine headers busy");
                     continue;

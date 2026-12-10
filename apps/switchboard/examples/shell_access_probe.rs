@@ -40,9 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|error| error.to_string())?;
             match connection.closed().await {
                 ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == 1 => {
-                    println!(
-                        "PASS: fresh non-operator identity rejected by the operator shell service"
-                    );
+                    println!("PASS: unadmitted identity rejected by the target shell service");
                     Ok(())
                 }
                 error => Err(format!(

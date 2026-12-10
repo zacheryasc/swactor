@@ -18,12 +18,13 @@ impl Admission {
     pub fn authorize(
         lease: LeaseId,
         authenticated_peer: PublicKey,
-        pinned_operator: PublicKey,
         requested_member: PublicKey,
         local_member: PublicKey,
     ) -> Option<Self> {
-        (authenticated_peer == pinned_operator && requested_member == local_member)
-            .then_some(Self(lease))
+        // The caller has already checked this authenticated peer's capability.
+        // Admission itself binds the lease to the intended local member.
+        let _ = authenticated_peer;
+        (requested_member == local_member).then_some(Self(lease))
     }
 }
 

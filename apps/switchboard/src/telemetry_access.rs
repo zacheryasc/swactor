@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail, ensure};
 use dashboard::{DashboardHandle, FrameEvent, SamplingDemand, StreamEvent};
 use iroh::endpoint::Connection;
-use iroh::{Endpoint, EndpointAddr, PublicKey};
+use iroh::{Endpoint, EndpointAddr};
 use iroh_driver::TELEMETRY_ALPN;
 use iroh_driver::telemetry_transport::{
     TelemetryQuicHeader, read_next_events, read_pull_request, read_stream_header,
@@ -20,6 +20,8 @@ use telemetry::{
     SubscriptionRequest, TelemetryEndpoint,
 };
 use tokio::sync::{Semaphore, watch};
+
+use switchboard::access::{Access, Capability};
 
 #[cfg(not(test))]
 pub const MAX_COLLECTORS: usize = 32;
@@ -51,16 +53,17 @@ pub fn serve(
     engine: &EngineHandle,
     connection: Connection,
     endpoint: Arc<TelemetryEndpoint>,
-    allowed_operator: Option<PublicKey>,
+    access: Access,
     pulls: &MemberPulls,
     observability: crate::observability::Observability,
 ) {
-    // The operator only collects. A member serves only the authenticated operator,
-    // even if other peers have been explicitly admitted to its actor transport.
-    if allowed_operator != Some(connection.remote_id()) {
-        connection.close(1u32.into(), b"operator telemetry access required");
+    // Every node serves telemetry; the authenticated peer must hold the local
+    // `telemetry` capability. Admission alone is not enough.
+    if !access.allows(&connection.remote_id(), Capability::Telemetry) {
+        connection.close(1u32.into(), b"telemetry access required");
         return;
     }
+    access.spawn_revocation_watch(tasks, connection.clone());
     let Ok(permit) = pulls.slots.clone().try_acquire_owned() else {
         connection.close(1u32.into(), b"telemetry session limit");
         return;

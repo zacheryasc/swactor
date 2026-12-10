@@ -15,22 +15,23 @@ execution**, but the foundation is lower-level: identities, messages, process
 ownership and streams that applications can compose. This is not an IP-layer
 VPN or a drop-in implementation of Ray's APIs.
 
-## Switchboard: your devices, one operator
+## Switchboard: your devices, local authority
 
 - **Reach machines across NAT.** Authenticated QUIC connections use direct paths
   when possible and relays when necessary.
 - **Use names backed by keys.** Persistent identities and remembered name bindings
-  survive restarts. Only the pinned operator can open remote sessions.
+  survive restarts. Each node grants or revokes capabilities in its own ACL;
+  there is no global operator key.
 - **Keep the real terminal.** Interactive shells support editing, resizing and
   Ctrl-C; direct exec preserves arguments, binary stdin, separate stdout/stderr
   and the program's exit status.
 - **See the fleet.** Inspect hardware, runtime tasks, and live session I/O.
   Compare transport RTT with daemon echo RTT and see direct or relayed paths
   in the topology.
-- **Run it as a daemon.** The same executable serves as operator or member, under
+- **Run it as a daemon.** The same executable serves as either side, under
   the host's existing supervisor: systemd, SysV or OpenWrt procd.
 
-With the operator and members running:
+With the nodes running:
 
 ```sh
 switchboard connect laptop
@@ -156,11 +157,11 @@ not yet a repository-wide one-command deployer. For an existing Linux fleet:
 
 3. **Keep a rollback, then activate.** Save the old executable; make the staged
    one executable and rename it into place on the same filesystem. Preserve
-   `bootstrap.json`, `identity.key`, `names.json` and `telemetry-generation`.
-   Upgrade and verify members one at a time using the old operator, then restart
-   the operator on the new build. The new operator expects session framing that
-   older members do not support. After the operator restart, use the matching CLI
-   build and recheck every member. Never distribute the operator's private state.
+   `bootstrap.json`, `identity.key`, `access.json`, `peer-records.json`,
+   `names.json` and `telemetry-generation`. Upgrade and verify nodes one at a time.
+   The new daemon expects session framing that older nodes do not support. After
+   each restart, use the matching CLI build and recheck that node's grants and
+   peers. Never distribute a node's private state.
 
 4. **Restart through the existing supervisor.** On a Linux root member installed
    with `sudo ./switchboard install-service`, restart `switchboard-remote-access.service`
@@ -194,10 +195,11 @@ qualification. [Test instructions](apps/switchboard/TESTING.md) and the
 [coverage ledger](docs/specs/drafts/SWITCHBOARD_COMPONENT_FUZZ_LEDGER.md) distinguish
 observed behavior from plans.
 
-Keep dashboards on loopback. Switchboard public enrollment is not device
-approval; an operator compromise gives the attacker your fleet access. Myelin's
-dashboard/control API is unauthenticated, and paid workers require explicit
-termination. Follow the application guides before exposing services or renting
+Keep dashboards on loopback. Being listed as a bootstrap seed is not device
+approval; grant capabilities deliberately. A compromised key that a node granted
+`shell` gives the attacker that node's access. Myelin's dashboard/control API is
+unauthenticated, and paid workers require explicit termination. Follow the
+application guides before exposing services or renting
 capacity.
 
 ## License

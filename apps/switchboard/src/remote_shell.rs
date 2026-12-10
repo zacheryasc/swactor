@@ -33,6 +33,8 @@ use crate::protocol::{
     Frame, MAX_DATA, SessionKind, SessionReader, ShellWire, read_frame, read_frame_reusing,
     session_reader, write_frame, write_wire,
 };
+#[cfg(not(test))]
+use switchboard::access::{Access, Capability};
 
 #[cfg(not(test))]
 use timing::{Role, StartupSpan, Timings, selected_path};
@@ -69,11 +71,13 @@ pub struct Service {
     #[cfg(not(test))]
     pub membership: Membership,
     #[cfg(not(test))]
-    pub operator: PublicKey,
+    pub access: Access,
+    #[cfg(not(test))]
+    pub peer_map: distribution::peer_record_actor::PeerMap,
     #[cfg(not(test))]
     pub relay: Option<RelayUrl>,
     #[cfg(not(test))]
-    pub names: Option<Arc<crate::names::NameBindings>>,
+    pub names: Arc<crate::names::NameBindings>,
     pub name: String,
     pub shell: String,
     pub observability: Observability,
@@ -90,27 +94,24 @@ pub struct Service {
 impl Service {
     #[cfg(not(test))]
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        let mut listener = if self.driver.node_id().0 == *self.operator.as_bytes() {
-            Some(
-                local_control::bind(self.operator)
-                    .await
-                    .context("start operator control socket")?,
-            )
-        } else {
-            None
-        };
+        let mut listener = Some(
+            local_control::bind()
+                .await
+                .context("start local control socket")?,
+        );
         let mut ingress = self.driver.ingress_changed();
         loop {
             let accepted = [ALPN, REUSABLE_ALPN]
                 .into_iter()
                 .flat_map(|alpn| self.driver.drain_accepted_for_alpn(alpn));
             for (peer, connection) in accepted {
-                // Gate Describe and process creation on authenticated TLS identity,
-                // never enrollment, advertised names, or a request payload.
-                if peer.0 != *self.operator.as_bytes() {
-                    connection.close(1u32.into(), b"operator identity required");
+                // Transport admission is a prerequisite, never a capability.
+                if !self.access.is_admitted(&PublicKey::from_bytes(&peer.0)?) {
+                    connection.close(1u32.into(), b"admission denied");
                     continue;
                 }
+                self.access
+                    .spawn_revocation_watch(&self.tasks, connection.clone());
                 let service = self.clone();
                 let registration = self.driver.transport_observer().register(&connection);
                 self.tasks.spawn(async move {
@@ -142,7 +143,7 @@ impl Service {
                     let service = self.clone();
                     self.tasks.spawn(async move {
                         if let Err(error) = service.local_session(stream).await {
-                            eprintln!("Operator shell: {error:#}");
+                            eprintln!("Local control: {error:#}");
                         }
                     });
                 }
@@ -181,6 +182,12 @@ impl Service {
         }
         let (target, size, exec) = match request {
             request @ (Frame::Echo(_) | Frame::Sample { .. }) => {
+                #[cfg(not(test))]
+                ensure!(
+                    self.access
+                        .allows(&connection.remote_id(), Capability::Telemetry),
+                    "telemetry access denied"
+                );
                 return self.observability.respond(request, recv, send).await;
             }
             Frame::Describe => {
@@ -193,8 +200,11 @@ impl Service {
                     .copy_slots
                     .try_acquire()
                     .context("file copy capacity exhausted")?;
+                let authorized = self
+                    .access
+                    .allows(&connection.remote_id(), Capability::Copy);
                 return crate::file_copy::serve(
-                    connection.remote_id() == self.operator,
+                    authorized,
                     &self.driver.listen_addr(),
                     request,
                     recv,
@@ -215,6 +225,12 @@ impl Service {
         ensure!(
             target == self.driver.listen_addr(),
             "shell request targets another node"
+        );
+        #[cfg(not(test))]
+        ensure!(
+            self.access
+                .allows(&connection.remote_id(), Capability::Shell),
+            "shell access denied"
         );
         let spec = match exec {
             Some((command, args)) => ProcessSpec {
@@ -374,10 +390,7 @@ impl Service {
         if let Ok(peer) = target.parse::<PublicKey>() {
             return Ok(peer);
         }
-        let names = self
-            .names
-            .as_ref()
-            .context("name selection requires the operator")?;
+        let names = self.names.clone();
         if let Some(peer) = names.lookup(target) {
             return Ok(peer);
         }
@@ -386,7 +399,11 @@ impl Service {
             .borrow()
             .iter()
             .filter(|(peer, state)| {
-                **state == MemberState::Alive && **peer != self.driver.node_id()
+                **state == MemberState::Alive
+                    && **peer != self.driver.node_id()
+                    && self
+                        .access
+                        .is_admitted(&PublicKey::from_bytes(&peer.0).expect("node identity"))
             })
             .map(|(peer, _)| *peer)
             .collect();
@@ -414,11 +431,7 @@ impl Service {
 
     #[cfg(not(test))]
     async fn update_name(&self, name: String, peer: Option<PublicKey>) -> Result<()> {
-        let names = self
-            .names
-            .as_ref()
-            .context("name changes require the operator")?
-            .clone();
+        let names = self.names.clone();
         let (done, receive) = tokio::sync::oneshot::channel();
         self.clock
             .blocking_work_sender()
@@ -429,8 +442,8 @@ impl Service {
                 };
                 let _ = done.send(result);
             }))
-            .map_err(|_| anyhow::anyhow!("operator engine stopped before persisting the name"))?;
-        receive.await.context("operator name persistence stopped")?
+            .map_err(|_| anyhow::anyhow!("node engine stopped before persisting the name"))?;
+        receive.await.context("name persistence stopped")?
     }
 
     #[cfg(not(test))]
@@ -463,6 +476,24 @@ impl Service {
                     Frame::ForgetName { name } => {
                         self.update_name(name, None).await?;
                         write_frame(&mut stream, &Frame::Ready).await?;
+                        return Ok(());
+                    }
+                    Frame::Admin(bytes) => {
+                        let access = self.access.clone();
+                        let peer_map = self.peer_map.clone();
+                        let name = self.name.clone();
+                        let (done, receive) = tokio::sync::oneshot::channel();
+                        self.clock
+                            .blocking_work_sender()
+                            .submit(Box::new(move || {
+                                let _ = done
+                                    .send(crate::admin::handle(&access, &peer_map, &name, &bytes));
+                            }))
+                            .map_err(|_| anyhow::anyhow!("node engine stopped before admin command"))?;
+                        let response = receive
+                            .await
+                            .context("admin task stopped unexpectedly")??;
+                        write_frame(&mut stream, &Frame::AdminResult(response)).await?;
                         return Ok(());
                     }
                     mut request @ (Frame::CopyPut { .. } | Frame::CopyGet { .. }) => {
@@ -1118,14 +1149,14 @@ mod tests {
             )
             .unwrap(),
         );
+        let node = iroh::PublicKey::from_bytes(&driver.node_id().0).unwrap();
         let service = Arc::new(Service {
             clock: engine.handle(),
             observability: Observability::new(
                 driver.clone(),
                 engine.handle(),
                 tasks.clone(),
-                iroh::PublicKey::from_bytes(&driver.node_id().0).unwrap(),
-                true,
+                switchboard::access::Access::in_memory(node, []),
             ),
             driver,
             name: "test".to_owned(),

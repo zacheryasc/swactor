@@ -1,17 +1,22 @@
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use iroh::{PublicKey, RelayUrl};
 use serde::Deserialize;
+
+pub const MAX_SEEDS: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bootstrap {
+    pub version: u32,
     pub relay_url: Option<RelayUrl>,
-    pub operator_public_key: PublicKey,
     #[serde(default)]
     pub dashboard: DashboardSettings,
+    #[serde(default)]
+    pub peers: Vec<PublicKey>,
 }
 
 #[derive(Deserialize)]
@@ -36,8 +41,25 @@ impl Bootstrap {
                 path.display()
             )
         })?;
-        let config: Self = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse bootstrap config {}", path.display()))?;
+        let config: Self = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "parse bootstrap config {}; version 2 is required and operator_public_key is not accepted",
+                path.display()
+            )
+        })?;
+        ensure!(
+            config.version == 2,
+            "unsupported bootstrap version {}; expected 2",
+            config.version
+        );
+        ensure!(
+            config.peers.len() <= MAX_SEEDS,
+            "bootstrap lists more than {MAX_SEEDS} seed peers"
+        );
+        let mut unique = BTreeSet::new();
+        for peer in &config.peers {
+            ensure!(unique.insert(*peer), "duplicate bootstrap seed peer {peer}");
+        }
         Ok(config)
     }
 

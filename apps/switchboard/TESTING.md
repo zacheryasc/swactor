@@ -3,7 +3,7 @@
 Run commands from the repository root. See the [operations guide](README.md) for
 bootstrap/identity setup and the [behavior contract](SWITCHBOARD_SPEC.md) for
 observable acceptance rules. Use disposable identities and isolated infrastructure,
-not live operator keys or fleet state. Cross-compilation is not runtime proof.
+not live node keys or fleet state. Cross-compilation is not runtime proof.
 
 ## Reliability and isolated fleet tests
 
@@ -104,15 +104,17 @@ Windows uses kill-on-close Jobs. Neither is a filesystem or network sandbox.
 
 In a disposable systemd guest, run `sudo ./switchboard install-service` with
 the configured `bootstrap.json` beside the executable. Verify the unit is
-enabled and the pinned operator's `switchboard exec <device> -- id -u` prints
-`0` without `sudo`. Verify the command sees the host PID namespace. Restart
+enabled and a peer granted `shell` can run
+`switchboard exec <device> -- id -u` and print `0` without `sudo`. Verify the
+command sees the host PID namespace. Restart
 the unit and reconnect to the same device ID, then uninstall and verify that
 the unit and identity are gone.
 
 ## Linux Docker member
 
 `connect` targets a running Switchboard node, not an arbitrary container. The member
-must receive a public bootstrap pinned to the operator and reach its relay. No SSH
+must receive a version 2 bootstrap with reachable seeds and its local ACL grants.
+No SSH
 server, Docker socket, or published container ports are required. This is not SSH
 file transfer, forwarding, or session reattachment.
 
@@ -131,7 +133,7 @@ docker run -d --init --name switchboard-linux \
 target/switchboard-dist/switchboard connect linux-demo
 ```
 
-The image contains the configured bootstrap, never the operator's private key.
+The image contains the configured bootstrap, never a node's private key or ACL.
 The named volume preserves member identity across container replacement.
 `docker stop switchboard-linux` stops it; `docker start switchboard-linux` resumes it.
 The Docker host must allow Bubblewrap to create user and PID namespaces in the
@@ -251,7 +253,7 @@ For the service ZIP, test from Windows Explorer as a standard user. Decline
 the install prompt, then test cancelling UAC: neither should create a service.
 Approve both and verify that **Switchboard Remote Access** starts as LocalSystem
 and that a regular user cannot write the installed binary, bootstrap, or
-identity. Connect from the pinned operator, run a command, reboot without
+identity. Connect from a peer granted `shell`, run a command, reboot without
 signing in, and reconnect to the same device ID. Run **Uninstall Switchboard.cmd**
 and verify that the service, process, and installation directory are gone.
 
@@ -266,7 +268,7 @@ docker stop switchboard-windows
 docker start switchboard-windows
 ```
 
-Keep `switchboard-windows-state`, `switchboard-linux-state`, and the operator's
+Keep `switchboard-windows-state`, `switchboard-linux-state`, and each node's
 identity directory. The E2E utility removes its owned processes/containers/volumes
 but retains the private directory printed as `E2E diagnostics retained: ...`,
 including disposable identities and binary copies. Keep useful passing/failing
@@ -312,9 +314,9 @@ disabled; an advertised relay is not accepted as evidence of an active path.
 Fold tests cover numeric session identities, producer generations, counter
 resets, stale/incomplete data, timing epochs, and bounded retention.
 
-Rendered qualification uses disposable operator/member identities and a private
-relay. Open the operator dashboard; check the member's operator-perspective
-path/echo pair, task-group detail, and target-filtered shell/exec roster while
+Rendered qualification uses disposable node identities and a private relay.
+Open a node's local dashboard; check the peer's local-perspective path/echo pair,
+task-group detail, and target-filtered shell/exec roster while
 real sessions move bytes. Verify exact payload totals and terminal outcomes;
 expired sessions are not a history product. Inspect topology and keyboard path
 detail. Click **Enable samples** from the local dashboard, then complete

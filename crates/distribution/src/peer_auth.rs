@@ -44,6 +44,20 @@ impl PeerAllowList {
         }
     }
 
+    /// Create a closed allow-list (no peers admitted).
+    pub fn closed() -> Self {
+        Self {
+            peers: Some(HashMap::new()),
+            path: None,
+        }
+    }
+
+    /// Remove every admitted peer. Unlike [`Self::open`], the result stays
+    /// closed: an empty map admits nobody.
+    pub fn clear(&mut self) {
+        self.peers = Some(HashMap::new());
+    }
+
     /// Load an allow-list from a JSON file.
     ///
     /// If the file doesn't exist, creates an empty allow-list (restrictive mode

@@ -214,23 +214,23 @@ fn local_button_authorization_aliases_member_and_session_limit() {
             );
             assert!(auth.authorize_request(&headers, true).is_err());
         }
-        let member = Observability::new(
+        let member_observability = Observability::new(
             obs.0.driver.clone(),
             obs.0.clock.clone(),
             obs.0.tasks.clone(),
-            obs.0.pinned_operator,
-            false,
-        )
-        .plugin("127.0.0.1:9091".parse().unwrap());
+            obs.0.access.clone(),
+        );
+        member_observability.set_dashboard_address("127.0.0.1:9091".parse().unwrap());
+        let member = member_observability.plugin("127.0.0.1:9091".parse().unwrap());
         assert_eq!(
             post_authorization(&member.routes, origin()).await.status(),
-            StatusCode::FORBIDDEN
+            StatusCode::OK
         );
         let response = get_authorization(&member.routes, origin()).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response_json(response).await,
-            json!({"available":false,"authorized":false,"csrf_token":null})
+            json!({"available":true,"authorized":false,"csrf_token":null})
         );
         obs.set_dashboard_address("127.0.0.1:9091".parse().unwrap());
         for _ in 3..32 {

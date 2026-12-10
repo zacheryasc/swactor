@@ -7,6 +7,7 @@ use swactor::actor::ActorAddress;
 use swactor_transport::{CodecRegistry, NetworkMessage};
 
 use crate::node_metadata::NodeMetadataEntry;
+use crate::peer_record::PeerRecord;
 use crate::registry::RegistryEntry;
 use crate::types::{DirectoryEntry, MemberState, NodeId, NodeRecord};
 
@@ -187,6 +188,22 @@ impl NetworkMessage for MetadataGossip {
     }
 }
 
+/// Signed peer-record gossip — a snapshot or announcement of node advertisements.
+/// Records are hints and never authorize operations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerRecordGossip {
+    pub from: NodeId,
+    pub records: Vec<PeerRecord>,
+    #[serde(default)]
+    pub snapshot: bool,
+}
+
+impl NetworkMessage for PeerRecordGossip {
+    fn type_tag() -> &'static str {
+        "swactor_dist::PeerRecordGossip"
+    }
+}
+
 /// Directory gossip — a batch of signed actor→host claims (`DIRECTORY.md` §3),
 /// disseminated independently of SWIM membership exactly like `RegistryGossip` /
 /// `MetadataGossip`. Each `DirectoryEntry` is the spec's `Claim`: it carries its
@@ -254,6 +271,8 @@ pub fn distribution_codec_registry() -> CodecRegistry {
     cr.register_json::<RegistryGossip>()
         .expect("unique codec registration");
     cr.register_json::<MetadataGossip>()
+        .expect("unique codec registration");
+    cr.register_json::<PeerRecordGossip>()
         .expect("unique codec registration");
     cr.register_json::<DirectoryGossip>()
         .expect("unique codec registration");
@@ -374,6 +393,23 @@ pub fn actor_codec_registry() -> CodecRegistry {
     .expect("unique codec encoder registration");
     cr.register_decoder::<MetadataIn>(MetadataGossip::type_tag(), |b| {
         Ok(MetadataIn::Gossip(d(b)?))
+    })
+    .expect("unique codec decoder registration");
+
+    // ── Peer records: only Gossip crosses the wire ──
+    use crate::peer_record_actor::PeerRecordIn;
+    cr.register_encoder::<PeerRecordIn>(|msg| match msg {
+        PeerRecordIn::Gossip(g) => Ok((
+            PeerRecordGossip::type_tag().to_string(),
+            serde_json::to_vec(g).map_err(|e| Error::from(format!("encode: {e}")))?,
+        )),
+        _ => Err(Error::from(
+            "PeerRecordIn: only Gossip is network-encodable",
+        )),
+    })
+    .expect("unique codec encoder registration");
+    cr.register_decoder::<PeerRecordIn>(PeerRecordGossip::type_tag(), |b| {
+        Ok(PeerRecordIn::Gossip(d(b)?))
     })
     .expect("unique codec decoder registration");
 

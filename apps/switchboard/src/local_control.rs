@@ -1,4 +1,4 @@
-//! Private, per-user transport between the foreground shell client and operator daemon.
+//! Private, per-user transport between a foreground CLI and the local node daemon.
 
 #[cfg(unix)]
 mod platform {
@@ -11,8 +11,6 @@ mod platform {
     use std::path::{Path, PathBuf};
 
     use anyhow::{Context, Result, bail, ensure};
-    #[cfg(not(test))]
-    use iroh::PublicKey;
     use tokio::net::{UnixListener, UnixStream};
 
     #[cfg(not(test))]
@@ -90,27 +88,30 @@ mod platform {
     }
 
     // The control endpoint is the per-user rendezvous for CLI clients, which
-    // have no `--state` flag. The daemon's `--state` selects its identity and
-    // name bindings only; the socket always stays under the default directory.
+    // have no `--state` flag. The daemon's `--state` selects its identity,
+    // ACL, map, and names only; the socket always stays under the default
+    // directory. One daemon per OS user owns it.
     #[cfg(not(test))]
-    fn socket_name(operator: PublicKey) -> String {
-        format!("terminal-{}.sock", &operator.to_string()[..16])
+    fn socket_name() -> &'static str {
+        "terminal.sock"
     }
 
     #[cfg(not(test))]
-    pub(crate) fn socket_path(operator: PublicKey) -> Result<PathBuf> {
-        Ok(crate::default_state()?
-            .join("control")
-            .join(socket_name(operator)))
+    pub(crate) fn socket_path() -> Result<PathBuf> {
+        Ok(crate::default_state()?.join("control").join(socket_name()))
     }
 
     #[cfg(not(test))]
-    fn endpoint(operator: PublicKey, create: bool) -> Result<PathBuf> {
+    fn endpoint(create: bool) -> Result<PathBuf> {
         let state = crate::default_state()?;
         if create {
-            fs::create_dir_all(&state).with_context(|| {
-                format!("create application data directory {}", state.display())
-            })?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&state)
+                .with_context(|| {
+                    format!("create application data directory {}", state.display())
+                })?;
         }
         check_directory(&state, false)?;
         let directory = state.join("control");
@@ -122,13 +123,13 @@ mod platform {
             }
         }
         check_directory(&directory, true)?;
-        Ok(directory.join(socket_name(operator)))
+        Ok(directory.join(socket_name()))
     }
 
     // `connect` must survive a missing data directory: it reports that no
     // daemon has ever run rather than blaming an unreadable directory.
     #[cfg(not(test))]
-    fn existing_endpoint(operator: PublicKey) -> Result<PathBuf> {
+    fn existing_endpoint() -> Result<PathBuf> {
         let state = crate::default_state()?;
         if fs::symlink_metadata(&state).is_ok() {
             check_directory(&state, false)?;
@@ -137,51 +138,16 @@ mod platform {
         if fs::symlink_metadata(&directory).is_ok() {
             check_directory(&directory, true)?;
         }
-        Ok(directory.join(socket_name(operator)))
+        Ok(directory.join(socket_name()))
     }
 
     #[cfg(not(test))]
-    fn missing_daemon(operator: PublicKey, path: &Path) -> anyhow::Error {
-        let pinned = &operator.to_string()[..16];
-        let mut running = None;
-        if let Some(directory) = path.parent()
-            && let Ok(entries) = fs::read_dir(directory)
-        {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                let Some(operator) = name
-                    .strip_prefix("terminal-")
-                    .and_then(|rest| rest.strip_suffix(".sock"))
-                else {
-                    continue;
-                };
-                if operator == pinned {
-                    continue;
-                }
-                if entry
-                    .file_type()
-                    .map(|kind| kind.is_socket())
-                    .unwrap_or(false)
-                {
-                    running = Some(operator.to_owned());
-                    break;
-                }
-            }
-        }
-        match running {
-            Some(other) => anyhow::anyhow!(
-                "operator daemon is listening for operator {other}…, but bootstrap pins {pinned}…; \
-                 start the daemon from the identity directory that holds the pinned operator key"
-            ),
-            None => anyhow::anyhow!(
-                "no operator daemon is running; start the operator node before connecting \
-                 (control socket {})",
-                path.display()
-            ),
-        }
+    fn missing_daemon(path: &Path) -> anyhow::Error {
+        anyhow::anyhow!(
+            "no Switchboard daemon is running for this user; start a node before connecting \
+             (control socket {})",
+            path.display()
+        )
     }
 
     pub(crate) fn check_socket(path: &Path) -> Result<fs::Metadata> {
@@ -214,8 +180,8 @@ mod platform {
     }
 
     #[cfg(not(test))]
-    pub async fn bind(operator: PublicKey) -> Result<Listener> {
-        bind_at(endpoint(operator, true)?).await
+    pub async fn bind() -> Result<Listener> {
+        bind_at(endpoint(true)?).await
     }
 
     pub(crate) async fn bind_at(path: PathBuf) -> Result<Listener> {
@@ -241,14 +207,14 @@ mod platform {
         // SAFETY: lock owns a valid descriptor for the entire Listener lifetime.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error())
-                .context("operator terminal daemon is already running (endpoint locked)");
+                .context("local node daemon is already running (endpoint locked)");
         }
         match fs::symlink_metadata(&path) {
             Ok(_) => {
                 let stale = check_socket(&path)?;
                 match UnixStream::connect(&path).await {
                     Ok(_) => bail!(
-                        "operator terminal daemon is already listening at {}",
+                        "local node daemon is already listening at {}",
                         path.display()
                     ),
                     Err(error)
@@ -292,14 +258,14 @@ mod platform {
     }
 
     #[cfg(not(test))]
-    pub async fn connect(operator: PublicKey) -> Result<LocalStream> {
-        let path = existing_endpoint(operator)?;
+    pub async fn connect() -> Result<LocalStream> {
+        let path = existing_endpoint()?;
         match fs::symlink_metadata(&path) {
             Ok(_) => {
                 check_socket(&path)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(missing_daemon(operator, &path));
+                return Err(missing_daemon(&path));
             }
             Err(error) => {
                 return Err(error)
@@ -308,7 +274,7 @@ mod platform {
         }
         let stream = UnixStream::connect(&path).await.with_context(|| {
             format!(
-                "connect to operator daemon at {}; restart the operator node",
+                "connect to the local Switchboard daemon at {}; restart the node",
                 path.display()
             )
         })?;
@@ -511,7 +477,7 @@ mod platform {
         process_user(unsafe { GetCurrentProcess() })
     }
 
-    fn endpoint(operator: PublicKey, user: &str) -> Result<String> {
+    fn endpoint(user: &str) -> Result<String> {
         // Include the same default per-user state location as Unix, but keep the
         // pipe name short and independent of the daemon's --state override.
         let state = crate::default_state()?.to_string_lossy().to_lowercase();
@@ -521,10 +487,7 @@ mod platform {
             .fold(0xcbf29ce484222325u64, |hash, byte| {
                 (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
             });
-        Ok(format!(
-            r"\\.\pipe\switchboard-{user}-{hash:016x}-{}",
-            &operator.to_string()[..16]
-        ))
+        Ok(format!(r"\\.\pipe\switchboard-{user}-{hash:016x}"))
     }
 
     fn security(user: &str) -> Result<LocalAllocation> {
@@ -572,7 +535,7 @@ mod platform {
                 (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
             )
         }
-        .context("bind private local terminal pipe (is the operator daemon already running?)")
+        .context("bind private local terminal pipe (is the node daemon already running?)")
     }
 
     pub struct Listener {
@@ -594,9 +557,9 @@ mod platform {
         }
     }
 
-    pub async fn bind(operator: PublicKey) -> Result<Listener> {
+    pub async fn bind() -> Result<Listener> {
         let user = current_user()?;
-        let name = endpoint(operator, &user)?;
+        let name = endpoint(&user)?;
         let security = security(&user)?;
         let next = create_pipe(&name, &security, true)?;
         Ok(Listener {
@@ -606,9 +569,9 @@ mod platform {
         })
     }
 
-    pub async fn connect(operator: PublicKey) -> Result<LocalStream> {
+    pub async fn connect() -> Result<LocalStream> {
         let user = current_user()?;
-        let name = endpoint(operator, &user)?;
+        let name = endpoint(&user)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let client = loop {
             match ClientOptions::new().open(&name) {
@@ -623,7 +586,7 @@ mod platform {
                 }
                 Err(error) => {
                     return Err(error).context(
-                        "connect to operator daemon; start the operator node before connecting",
+                        "connect to the local Switchboard daemon; start the node before connecting",
                     );
                 }
             }

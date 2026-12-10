@@ -1,9 +1,9 @@
 # Switchboard
 
-Switchboard connects persistent devices over authenticated QUIC, with operator-only
-remote shells, direct execution, streaming file copies, and a live fleet dashboard
-with optional wire measurements on the operator. It needs no Myelin, SSH,
-Docker, provisioning service, or VPN.
+Switchboard connects persistent devices over authenticated QUIC, with
+capability-authorized remote shells, direct execution, streaming file copies, and a
+local live fleet dashboard with optional wire measurements. It needs no Myelin,
+SSH, Docker, provisioning service, or VPN.
 
 Commands below run from the repository root. See the [behavior contract](SWITCHBOARD_SPEC.md)
 and [testing and platform qualification guide](TESTING.md) for acceptance details.
@@ -29,22 +29,36 @@ test -f .config/switchboard/bootstrap.json || \
 target/debug/switchboard identity --state .config/switchboard
 ```
 
-**First installation:** replace the intentionally invalid `operator_public_key`
-in `.config/switchboard/bootstrap.json` with the printed public ID. Nodes refuse
-to start without a valid operator key. Then start that operator:
+**First node:** the printed public ID is this node's identity. Start it with the
+version 2 bootstrap beside the executable:
 
 ```sh
 cp .config/switchboard/bootstrap.json target/debug/bootstrap.json
-target/debug/switchboard --state .config/switchboard --name operator
+target/debug/switchboard --state .config/switchboard --name laptop
 ```
 
-Leave the operator running. Its startup output says `Role: operator` and lists
-its dashboard URL (normally <http://127.0.0.1:9091/>).
+The startup output lists the node ID, admitted peers, dashboard URL (normally
+<http://127.0.0.1:9091/>), and local control socket. There is no operator key;
+every node authorizes peers through its own `access.json` ACL.
 
 On a second machine, put a platform-compatible executable from the same revision
-and the configured `bootstrap.json` in one directory. Copy only those two files,
-not the operator's state or private key. Switchboard always reads bootstrap
-beside the executable, regardless of the working directory.
+and a version 2 `bootstrap.json` in one directory. Its `peers` list may contain
+the first node's public ID as a seed. Copy only those two files, not another
+node's state or private key. Switchboard always reads bootstrap beside the
+executable, regardless of the working directory.
+
+After the second node prints its ID, grant access explicitly on each side:
+
+```sh
+# on the first node
+switchboard grant <second-node-id> --caps shell,copy,telemetry,machine --label t480
+# on the second node
+switchboard grant <first-node-id> --caps shell,copy,telemetry,machine --label laptop
+```
+
+The first node also needs the second node's ID in its ACL or bootstrap `peers`
+to dial it; `grant` adds it. `switchboard peers` shows the ACL and the signed
+peer map known to the local node.
 
 For distribution, run `cargo switchboard-dist` and copy
 `target/switchboard-dist/switchboard` (or `switchboard.exe`). The command strips
@@ -62,43 +76,44 @@ if needed. Switchboard runs the extracted executable, not the archive.
 
 ### Linux
 
-On a new systemd member, from the directory containing `switchboard` and the
-pinned `bootstrap.json`:
+On a new systemd node, from the directory containing `switchboard` and the
+version 2 `bootstrap.json`:
 
 ```sh
 chmod +x switchboard
 sudo ./switchboard install-service
 ```
 
-This enables **Switchboard Remote Access** at boot. The pinned operator's
-shell, exec and file-copy requests run as host root; no remote `sudo` is
-needed. Share the device ID printed by setup with the operator.
+This enables **Switchboard Remote Access** at boot. Requests from peers granted
+`shell`, `copy`, or `machine` in this node's `access.json` run as host root; no
+remote `sudo` is needed. Share the device ID printed by setup with the
+administrators of nodes that should control it, then grant those keys locally.
 
 Use `sudo systemctl disable --now switchboard-remote-access.service` to turn
 off access, or `sudo /opt/switchboard-remote-access/switchboard uninstall-service`
 to remove the service and its identity.
 
-On Linux with another supervisor, run the member as root with `--host-admin`
-and a private `--state` directory. For an unprivileged member or a macOS
-member, run from the executable directory:
+On Linux with another supervisor, run the node as root with `--host-admin`
+and a private `--state` directory. For an unprivileged node or a macOS node,
+run from the executable directory:
 
 ```sh
 chmod +x switchboard
 ./switchboard --name laptop
 ```
 
-The startup output says `Role: member`. Check that **laptop** appears in the
-operator's **Fleet** view and that its node ID matches the one printed by the
-member. Then, in a second terminal **on the operator machine**, under the same
-user and application-data environment as the operator daemon:
+The startup output lists the node ID, admitted peers, and dashboard URL. Check
+that the node appears in another admitted node's **Fleet** view and that the
+printed IDs match. Then, on a node whose key the target granted `shell`, under
+the same user and application-data environment as that local daemon:
 
 ```sh
-target/debug/switchboard exec laptop -- uname -s
-target/debug/switchboard connect laptop
+target/debug/switchboard exec <node-id> -- uname -s
+target/debug/switchboard connect <node-id>
 ```
 
-The first command prints the member's OS name; the second opens its shell.
-Type `exit` to return to the operator. Expand **Wire vitals** on the member's
+The first command prints the target's OS name; the second opens its shell.
+Type `exit` to return to the local node. Expand **Wire vitals** on the target's
 card or open **Topology** to see how the devices are connected.
 
 ### Windows 11 ZIP
@@ -106,24 +121,27 @@ card or open **Topology** to see how the devices are connected.
 Extract the ZIP, open **Install Switchboard.cmd**, and approve administrator
 access and Windows UAC. **Switchboard Remote Access** runs as LocalSystem
 without a window and starts on every boot, before anyone signs in. Share the
-device ID shown by setup with the operator.
+device ID shown by setup with the administrators of nodes that should control
+it; each of those nodes needs this node's ID in its ACL, and this node needs
+their keys granted locally.
 
 To stop access until you re-enable it, stop and disable **Switchboard Remote
 Access** in Windows Services. To remove it and its device identity, run
 **Uninstall Switchboard.cmd** from the extracted ZIP.
 
-To build a ZIP for your own operator from a clean checkout, run
+To build a ZIP for your own nodes from a clean checkout, run
 `bash apps/switchboard/windows/package.sh BOOTSTRAP.json OUTPUT.zip` on Linux
 with the Windows GNU target and MinGW linker installed. Give recipients only the
-resulting ZIP, never the operator's private state.
+resulting ZIP, never a node's private state.
 
 ## Upgrades
 
-Keep the existing operator identity; do not generate a replacement.
-Preserve `identity.key`, operator `names.json`, and `telemetry-generation` separately
-from release binaries. Each startup advances the telemetry lifetime. State defaults
-to a per-user directory; `--state DIR` overrides identity storage. Never share a
-state directory between running nodes. Ctrl-C or SIGTERM stops a node.
+Keep the existing node identity; do not generate a replacement.
+Preserve `identity.key`, `access.json`, `peer-records.json`, `names.json`, and
+`telemetry-generation` separately from release binaries. Each startup advances
+the telemetry lifetime. State defaults to a per-user directory; `--state DIR`
+overrides identity storage. Never share a state directory between running nodes.
+Ctrl-C or SIGTERM stops a node.
 
 `--version` / `-V` embeds the full 64-character Git commit, plus `-dirty` for staged,
 unstaged, or non-ignored untracked changes anywhere in the checkout. It needs no
@@ -136,21 +154,30 @@ for building, staging, restarting, verification, and rollback.
 
 ## Trust, enrollment, and names
 
-The operator role comes from the retained identity matching the bootstrap's pinned
-public key. Enrollment is open, but members trust only that operator: joining or
-advertising a name grants neither shell authority nor administrator rights.
-Bootstrap changes are trust changes; distribute them deliberately.
+Authority comes from the local `access.json` ACL. `bootstrap.json` only seeds the
+relay, dashboard bind, and initial reachable peers; it carries no authority.
+Adding, revoking, or blocking a capability is a local operation. Bootstrap changes
+are reachability changes, not permission changes.
 
-Keep the operator daemon running, then use a separate CLI under the same user and
+Keep the local daemon running, then use a separate CLI under the same user and
 application-data environment. Clients use private per-user IPC to that daemon;
 they create no identity or transport endpoint. `--state` does **not** relocate the
 per-user control socket.
 
-Friendly names bind to a public key on first use in the operator's `names.json`.
+```sh
+switchboard status
+switchboard peers
+switchboard grant <node-id> --caps shell,copy,telemetry,machine --label laptop
+switchboard revoke <node-id> --caps shell
+switchboard drop <node-id>
+```
+
+Friendly names bind to a public key on first use in the local node's `names.json`.
 Bindings survive restarts/offline periods and cannot be replaced by another device
 advertising the same name. An unbound duplicate name is ambiguous: use a full
 public ID. First-use discovery is not device approval; verify new IDs through the
-installation channel before trusting names.
+installation channel before trusting names. Signed peer-map records are hints and
+never grant access.
 
 ```sh
 switchboard connect linux-demo
@@ -192,7 +219,7 @@ pipes. Unlike `connect`, stdin EOF adds no newline. It preserves separate output
 streams and the program's exit status. Programs inherit the member service account,
 environment, working directory and PATH. Text arguments must be UTF-8 without NUL;
 empty arguments are preserved; the opening payload is limited to 16 KiB. Upgrade
-both operator and member before using `exec`; older nodes reject it.
+both nodes before using `exec`; older nodes reject it.
 
 `cp` copies one regular file between this machine and a Switchboard member,
 using familiar `scp` operands:
@@ -214,7 +241,7 @@ An interrupted transfer before publication leaves the previous destination
 intact. If an upload may have published but the member didn't confirm, `cp`
 reports **remote result unknown** and doesn't retry. Check the member before
 retrying. This is atomic replacement, not power-loss durability or metadata
-preservation. Upgrade the operator and member to use `cp`. It does not start a
+preservation. Upgrade both nodes to use `cp`. It does not start a
 remote process and does not support recursion, resume, globs, or remote-to-remote
 copies.
 
@@ -363,10 +390,10 @@ runqueue is unavailable because per-thread snapshots lose exited-thread cost.
 Hardware/member capture and knob sweeps are outside this pipeline. Prior native
 verification was Linux-only, not a guarantee of native non-Linux recording support.
 
-For stage-level stall diagnosis, start the operator and Linux member with
+For stage-level stall diagnosis, start the requesting node and Linux target with
 `SWITCHBOARD_SHELL_TIMINGS=1`. The daemons write one `switchboard_shell_timing`
 JSON record per session to stderr. Match records by session ID within the same
-operator run. The operator reports dial and Ready timings, QUIC frame read
+local run. The requesting node reports dial and Ready timings, QUIC frame read
 and local socket write durations; the member reports contained launch timings,
 process output waits, and QUIC writes. Path snapshots distinguish direct and
 relay transport where available. Durations are local monotonic measurements:
@@ -470,10 +497,10 @@ with private state separate. Use the host's native supervisor:
 | SysV | Boot-enabled init script plus a respawning supervisor such as `daemon(1)`; a background process alone is insufficient. Use a dedicated cgroup and clean it on stop/restart. |
 | OpenWrt procd | Enabled `/etc/rc.common` service, `USE_PROCD=1`, `procd_set_param respawn`, stdout/stderr to the system log. |
 
-Set `HOME`, shell path and state path explicitly. Run operator clients as the same
-user with the same application-data environment as the daemon. Root members expose
-root shells to the operator; remote shells retain ordinary service-account OS
-permissions. Keep dashboards on loopback. Verify shell execution and exit status,
+Set `HOME`, shell path and state path explicitly. Run clients as the same
+user with the same application-data environment as the local daemon. Root nodes
+expose root shells to `shell`-granted peers; remote shells retain ordinary
+service-account OS permissions. Keep dashboards on loopback. Verify shell execution and exit status,
 then restart and verify autonomous reconnection with unchanged IDs. Relay routing
 and DNS must work; merely having a running service does not establish membership.
 
@@ -509,10 +536,10 @@ watched**. A visible dashboard or hardware SSE consumer keeps sampling active;
 hardware snapshot requests renew a short lease, so a one-off request may return
 the last observation while probes restart. Hiding or closing the last tab stops
 its live demand; other viewers and unexpired snapshot leases still count. A
-member samples if either its own dashboard or its authenticated operator has a
-viewer. Disconnecting the operator releases its vote without affecting local
-viewers. A legacy operator pull counts as watched for its entire connection;
-older members continue sampling regardless of demand.
+node samples if either its own dashboard or a `telemetry`-granted peer has a
+viewer. Disconnecting that peer releases its vote without affecting local
+viewers. A legacy pull counts as watched for its entire connection; older nodes
+continue sampling regardless of demand.
 
 An already running probe can finish after the last viewer leaves. Idle time is
 not backfilled; CPU and network rates need two observations in the new watched
@@ -550,12 +577,12 @@ end-to-end RTT. Relays are actual nodes; advertised relay addresses alone are
 not evidence of active relay traffic.
 Detail trends are bounded live state, not a history or archive product.
 
-On the operator's loopback dashboard, open a member card, then under **Wire
+On a node's loopback dashboard, open a peer card, then under **Wire
 sample**, click **Enable samples**. Choose **echo**, **upload**, or **download**
 and click **Run sample**. This trusts access to the local machine, not the
 identity of the OS user. Other local users and processes with dashboard access
-can authorize too. The browser session expires after 15 minutes or operator
-restart. Member dashboards and non-loopback HTTP listeners cannot authorize.
+can authorize too. The browser session expires after 15 minutes or a node
+restart. Non-loopback HTTP listeners cannot authorize.
 Requests require JSON, `X-Switchboard-Authorize: 1`, and an exact matching Origin
 and Host: the bound loopback address or `localhost`, at the listener's actual
 port. No cross-origin access is enabled. Sample actions also require session CSRF.
@@ -565,8 +592,9 @@ creating a shell or trace report. Maximum: 5 seconds, 1 MiB total payload,
 one sample per peer and two globally, with cancellation and no pending queue.
 Results expire after 60 seconds. Anonymous observation remains read-only.
 
-Members serve network telemetry only to their pinned operator; the operator does
-not serve network pulls. Enrollment grants no telemetry access. Authenticated
-source/lifetime checks reject foreign declarations before publication. Limits
-(32 collectors, 4 concurrent member pulls, 256 channels per stream, 10-second
-request/header waits) are not a comprehensive transport denial-of-service defense.
+Every node serves network telemetry only to keys holding its local `telemetry`
+capability, and may pull from peers that granted it the same capability. Admission
+grants no telemetry access. Authenticated source/lifetime checks reject foreign
+declarations before publication. Limits (32 collectors, 4 concurrent pulls, 256
+channels per stream, 10-second request/header waits) are not a comprehensive
+transport denial-of-service defense.

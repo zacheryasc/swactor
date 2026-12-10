@@ -7,7 +7,8 @@ abbrev BoundaryId := Nat
 /-- Observations abstract the authenticated transport and the native containment backend.
     A concrete implementation must justify these premises at the event, not from stale state. -/
 structure Policy (Observation : Type) where
-  operator : PeerId
+  /-- The local ACL grants this peer the capability required by the session. -/
+  granted : PeerId → Prop
   member : PeerId
   boundary : SessionId → BoundaryId
   distinct : ∀ {a b}, boundary a = boundary b → a = b
@@ -41,11 +42,11 @@ inductive Event (Observation : Type) where
 
 inductive LocalStep (p : Policy Obs) (id : SessionId) (before : Phase) :
     Operation Obs → Phase → Prop where
-  | start : before = .fresh → peer = p.operator → target = p.member →
+  | start : before = .fresh → p.granted peer → target = p.member →
       p.authenticated report id peer → boundary = p.boundary id →
       p.confinedSpawn report id boundary →
       LocalStep p id before (.start peer target boundary report) .live
-  | control : before = .live → peer = p.operator → target = p.member →
+  | control : before = .live → p.granted peer → target = p.member →
       p.authenticated report id peer →
       LocalStep p id before (.control cmd peer target report) cmd.next
   | close : before = .fresh ∨ before = .live → LocalStep p id before .close .closing
@@ -70,7 +71,7 @@ variable {id other : SessionId}
 
 theorem spawnRequiresAuthorityAndContainment
     (h : Step p before (.session id (.start peer target boundary report)) after) :
-    before id = .fresh ∧ after id = .live ∧ peer = p.operator ∧ target = p.member ∧
+    before id = .fresh ∧ after id = .live ∧ p.granted peer ∧ target = p.member ∧
     p.authenticated report id peer ∧ boundary = p.boundary id ∧ p.confinedSpawn report id boundary := by
   cases h with
   | session h =>
@@ -79,7 +80,7 @@ theorem spawnRequiresAuthorityAndContainment
 
 theorem controlRequiresAuthority
     (h : Step p before (.session id (.control cmd peer target report)) after) :
-    before id = .live ∧ peer = p.operator ∧ target = p.member ∧ p.authenticated report id peer := by
+    before id = .live ∧ p.granted peer ∧ target = p.member ∧ p.authenticated report id peer := by
   cases h with
   | session h =>
     cases h with

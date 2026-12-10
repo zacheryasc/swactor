@@ -1,0 +1,177 @@
+//! Local cache for the distributed peer map. This file is a validated cache,
+//! never authority: corrupt state starts empty and never affects the ACL.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use distribution::crypto::Keypair;
+use distribution::peer_record::{MAX_RECORDS, PeerRecord};
+use distribution::peer_record_actor::{PeerMapNotify, PeerMapView};
+use iroh::PublicKey;
+use serde::{Deserialize, Serialize};
+use swactor_engine::TaskSpawner;
+use tokio::sync::mpsc;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    version: u32,
+    node: PublicKey,
+    self_revision: u64,
+    records: Vec<PeerRecord>,
+}
+
+pub struct LoadedPeerMap {
+    pub self_revision: u64,
+    pub records: Vec<PeerRecord>,
+}
+
+pub fn load(state: &Path, node: PublicKey) -> LoadedPeerMap {
+    let path = state.join("peer-records.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return LoadedPeerMap {
+                self_revision: 0,
+                records: Vec::new(),
+            };
+        }
+        Err(error) => {
+            eprintln!(
+                "Peer map {} unreadable ({error}); starting empty",
+                path.display()
+            );
+            return LoadedPeerMap {
+                self_revision: 0,
+                records: Vec::new(),
+            };
+        }
+    };
+    let document: Document = match serde_json::from_slice(&bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            eprintln!(
+                "Peer map {} invalid ({error}); starting empty",
+                path.display()
+            );
+            return LoadedPeerMap {
+                self_revision: 0,
+                records: Vec::new(),
+            };
+        }
+    };
+    if document.version != 1 || document.node != node {
+        eprintln!(
+            "Peer map {} is foreign or unsupported; starting empty",
+            path.display()
+        );
+        return LoadedPeerMap {
+            self_revision: 0,
+            records: Vec::new(),
+        };
+    }
+    let mut records = BTreeMap::new();
+    for record in document.records {
+        if record.verify() {
+            records.insert(record.node, record);
+            if records.len() == MAX_RECORDS {
+                break;
+            }
+        }
+    }
+    let records: Vec<_> = records.into_values().collect();
+    let self_revision = records
+        .iter()
+        .find(|record| record.node.0 == *node.as_bytes())
+        .map_or(document.self_revision, |record| {
+            record.revision.max(document.self_revision)
+        });
+    LoadedPeerMap {
+        self_revision,
+        records,
+    }
+}
+
+pub fn self_record(
+    keypair: &Keypair,
+    revision: u64,
+    driver: &iroh_driver::IrohDriver,
+    name: &str,
+) -> PeerRecord {
+    let issued_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64);
+    PeerRecord::signed(
+        keypair,
+        revision.max(1),
+        driver.home_relay_url().map(|url| url.to_string()),
+        Vec::new(),
+        Some(name.to_owned()),
+        issued_at_unix_ms,
+    )
+}
+
+pub fn spawn_persistence(
+    tasks: &TaskSpawner,
+    state: PathBuf,
+    node: PublicKey,
+    view: PeerMapView,
+) -> PeerMapNotify {
+    let (notify, mut notifications) = mpsc::unbounded_channel::<()>();
+    tasks.spawn(async move {
+        while notifications.recv().await.is_some() {
+            // Coalesce a burst of merge notifications into one durable write.
+            while notifications.try_recv().is_ok() {}
+            let records: Vec<_> = view.read().values().cloned().collect();
+            let self_revision = records
+                .iter()
+                .find(|record| record.node.0 == *node.as_bytes())
+                .map_or(0, |record| record.revision);
+            let document = Document {
+                version: 1,
+                node,
+                self_revision,
+                records,
+            };
+            if let Err(error) = commit(&state.join("peer-records.json"), &document) {
+                eprintln!("Peer map cache not persisted: {error:#}");
+            }
+        }
+    });
+    Arc::new(move || {
+        let _ = notify.send(());
+    })
+}
+
+fn commit(path: &Path, document: &Document) -> Result<()> {
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+    let pending = path.with_file_name(format!(
+        ".peer-records-{}-{sequence}.next",
+        std::process::id()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&pending).context("stage peer map cache")?;
+    serde_json::to_writer_pretty(&mut file, document).context("encode peer map cache")?;
+    file.write_all(b"\n").context("write peer map cache")?;
+    file.sync_all().context("persist peer map cache")?;
+    drop(file);
+    fs::rename(&pending, path).context("commit peer map cache")?;
+    #[cfg(unix)]
+    File::open(path.parent().context("peer map cache has no parent")?)?
+        .sync_all()
+        .context("sync peer map cache directory")?;
+    Ok(())
+}

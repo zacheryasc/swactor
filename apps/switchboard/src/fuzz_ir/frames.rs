@@ -910,6 +910,9 @@ pub(super) fn from_protocol(frame: Frame) -> Value {
         Frame::CopyGet { target, path } => Value::CopyGet { target, path },
         Frame::CopyData { name, bytes } => Value::CopyData { name, bytes },
         Frame::CopyDone => Value::CopyDone,
+        // Admin frames are same-user local control and are not part of the
+        // network shell model.
+        Frame::Admin(_) | Frame::AdminResult(_) => Value::Error("local admin frame".to_owned()),
     }
 }
 
