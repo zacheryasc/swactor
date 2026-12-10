@@ -163,6 +163,10 @@ impl PeerRecordStore {
         self.records.get(&self.self_id)
     }
 
+    pub fn self_revision(&self) -> Option<u64> {
+        self.self_record().map(|record| record.revision)
+    }
+
     pub fn insert_local(&mut self, record: PeerRecord) -> bool {
         if record.node != self.self_id || !record.verify() {
             return false;
