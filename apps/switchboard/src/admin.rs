@@ -11,7 +11,8 @@ use distribution::peer_record_actor::PeerMap;
 use switchboard::access::{Access, Capability};
 
 pub const VERSION: u32 = 1;
-const MAX_LIST: usize = 128;
+const MAX_LIST: usize = 64;
+const MAX_RECORDS: usize = 32;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Request {
@@ -134,10 +135,10 @@ fn peers(access: &Access, map: &PeerMap) -> Value {
             "blocked": true,
         }));
     }
-    let records: Vec<_> = map
-        .records()
-        .into_values()
-        .take(MAX_LIST)
+    let known = map.records();
+    let records: Vec<_> = known
+        .values()
+        .take(MAX_RECORDS)
         .map(|record| {
             json!({
                 "node": iroh::PublicKey::from_bytes(&record.node.0)
@@ -157,8 +158,9 @@ fn peers(access: &Access, map: &PeerMap) -> Value {
         "revision": state.revision(),
         "peers": entries,
         "omitted": omitted,
-        "known": map.len(),
+        "known": known.len(),
         "records": records,
+        "records_omitted": known.len().saturating_sub(records.len()),
     })
 }
 
