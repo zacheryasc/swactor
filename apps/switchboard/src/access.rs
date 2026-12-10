@@ -464,6 +464,98 @@ mod tests {
     }
 
     #[test]
+    fn default_is_deny_and_capabilities_are_exact() {
+        let state = Fixture::new();
+        let node = key();
+        let peer = key();
+        let access = Access::load(&state.0, node, BTreeSet::new()).unwrap();
+        assert!(!access.is_admitted(&peer));
+        for cap in [
+            Capability::Shell,
+            Capability::Copy,
+            Capability::Telemetry,
+            Capability::Machine,
+        ] {
+            assert!(!access.allows(&peer, cap));
+        }
+        access
+            .grant(
+                peer,
+                Some(BTreeSet::from([Capability::Copy])),
+                Some("backup".to_owned()),
+            )
+            .unwrap();
+        assert!(access.is_admitted(&peer));
+        assert!(access.allows(&peer, Capability::Copy));
+        assert!(!access.allows(&peer, Capability::Shell));
+        assert!(!access.allows(&peer, Capability::Telemetry));
+        assert!(!access.allows(&peer, Capability::Machine));
+        access.grant(peer, Some(BTreeSet::new()), None).unwrap();
+        assert!(access.is_admitted(&peer));
+        assert!(!access.allows(&peer, Capability::Copy));
+    }
+
+    #[test]
+    fn admission_cache_tracks_grants_revocations_and_drops() {
+        let state = Fixture::new();
+        let node = key();
+        let peer = key();
+        let seed = key();
+        let access = Access::load(&state.0, node, BTreeSet::from([seed])).unwrap();
+        let admission = Arc::new(Mutex::new(PeerAllowList::closed()));
+        access.bind_admission(admission.clone());
+        let peer_id = NodeId(*peer.as_bytes());
+        let seed_id = NodeId(*seed.as_bytes());
+        assert!(!admission.lock().is_allowed(&peer_id));
+        access
+            .grant(peer, Some(BTreeSet::from([Capability::Copy])), None)
+            .unwrap();
+        assert!(admission.lock().is_allowed(&peer_id));
+        access.revoke(peer, None).unwrap();
+        assert!(admission.lock().is_allowed(&peer_id));
+        assert!(!access.allows(&peer, Capability::Copy));
+        access.drop_peer(peer).unwrap();
+        assert!(!admission.lock().is_allowed(&peer_id));
+        assert!(!access.is_admitted(&peer));
+        access.drop_peer(seed).unwrap();
+        assert!(!access.is_admitted(&seed));
+        assert!(!admission.lock().is_allowed(&seed_id));
+    }
+
+    #[test]
+    fn self_mutation_and_contradictory_acls_are_rejected() {
+        let state = Fixture::new();
+        let node = key();
+        let peer = key();
+        let access = Access::load(&state.0, node, BTreeSet::new()).unwrap();
+        assert!(
+            access
+                .grant(node, Some(BTreeSet::from([Capability::Shell])), None)
+                .is_err()
+        );
+        assert!(access.drop_peer(node).is_err());
+        assert!(!access.is_admitted(&node));
+
+        let write = |body: String| fs::write(state.0.join("access.json"), body).unwrap();
+        write(format!(
+            r#"{{"version":1,"node":"{node}","peers":{{"{peer}":{{"caps":[]}}}},"blocked":["{peer}"]}}"#
+        ));
+        assert!(Access::load(&state.0, node, BTreeSet::new()).is_err());
+        write(format!(
+            r#"{{"version":1,"node":"{node}","peers":{{"{node}":{{"caps":[]}}}},"blocked":[]}}"#
+        ));
+        assert!(Access::load(&state.0, node, BTreeSet::new()).is_err());
+        write(format!(
+            r#"{{"version":1,"node":"{node}","peers":{{}},"blocked":[],"extra":true}}"#
+        ));
+        assert!(Access::load(&state.0, node, BTreeSet::new()).is_err());
+        write(format!(
+            r#"{{"version":1,"node":"{node}","peers":{{"{peer}":{{"label":"a\nb","caps":[]}}}},"blocked":[]}}"#
+        ));
+        assert!(Access::load(&state.0, node, BTreeSet::new()).is_err());
+    }
+
+    #[test]
     fn grants_survive_restart_and_revocation_is_durable() {
         let state = Fixture::new();
         let node = key();

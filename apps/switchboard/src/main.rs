@@ -3,6 +3,16 @@
 
 #[cfg(test)]
 macro_rules! engine_test {
+    (|$tasks:ident| $body:block) => {{
+        let engine = swactor_engine::Engine::new(
+            swactor::runtime::RuntimeParts::new(Default::default()),
+            swactor_engine::TokioBackend::new(swactor_engine::TokioConfig {
+                worker_threads: 1, ..Default::default()
+            }).unwrap(),
+        ).unwrap();
+        let $tasks = engine.task_spawner();
+        crate::test_support::run($tasks.clone(), async move $body);
+    }};
     ($body:block) => {{
         let engine = swactor_engine::Engine::new(
             swactor::runtime::RuntimeParts::new(Default::default()),
@@ -65,6 +75,119 @@ mod trace;
 mod trace_cli;
 #[cfg(all(not(test), windows))]
 mod windows_service;
+
+#[cfg(test)]
+mod acl_tests {
+    use std::collections::BTreeSet;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::path::PathBuf;
+
+    use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
+    use switchboard::access::{Access, Capability};
+
+    struct StateDir(PathBuf);
+
+    impl StateDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "switchboard-access-{}",
+                SecretKey::generate().public()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for StateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn endpoint_address(endpoint: &Endpoint) -> EndpointAddr {
+        let mut address = EndpointAddr::new(endpoint.id());
+        for mut socket in endpoint.bound_sockets() {
+            if socket.ip().is_unspecified() {
+                socket.set_ip(if socket.is_ipv4() {
+                    Ipv4Addr::LOCALHOST.into()
+                } else {
+                    Ipv6Addr::LOCALHOST.into()
+                });
+            }
+            address = address.with_ip_addr(socket);
+        }
+        address
+    }
+
+    #[derive(Clone, Copy)]
+    enum Revocation {
+        Capabilities,
+        Admission,
+    }
+
+    async fn assert_revocation_closes(tasks: swactor_engine::TaskSpawner, change: Revocation) {
+        let state = StateDir::new();
+        let server_key = SecretKey::generate();
+        let client_key = SecretKey::generate();
+        let server_id = server_key.public();
+        let client_id = client_key.public();
+        let access = Access::load(&state.0, server_id, BTreeSet::new()).unwrap();
+        access
+            .grant(client_id, Some(BTreeSet::from([Capability::Shell])), None)
+            .unwrap();
+        let server = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(server_key)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![b"switchboard/test/1".to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let client = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(client_key)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![b"switchboard/test/1".to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let address = endpoint_address(&server);
+        let (client_conn, server_conn) = tokio::join!(
+            async {
+                client
+                    .connect(address, b"switchboard/test/1")
+                    .await
+                    .unwrap()
+            },
+            async { server.accept().await.unwrap().await.unwrap() },
+        );
+        access.spawn_revocation_watch(&tasks, server_conn);
+        match change {
+            Revocation::Capabilities => access.revoke(client_id, None).unwrap(),
+            Revocation::Admission => access.drop_peer(client_id).unwrap(),
+        };
+        let reason = client_conn.closed().await;
+        assert!(
+            matches!(&reason, iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                    if u64::from(close.error_code) == 1),
+            "revocation did not close the connection: {reason:?}"
+        );
+        client.close().await;
+        server.close().await;
+    }
+
+    #[test]
+    fn revoking_a_capability_closes_the_active_connection() {
+        engine_test!(|tasks| {
+            assert_revocation_closes(tasks, Revocation::Capabilities).await;
+        });
+    }
+
+    #[test]
+    fn dropping_admission_closes_the_active_connection() {
+        engine_test!(|tasks| {
+            assert_revocation_closes(tasks, Revocation::Admission).await;
+        });
+    }
+}
 
 #[cfg(test)]
 mod fuzz_ir;
