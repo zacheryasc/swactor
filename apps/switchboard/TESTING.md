@@ -75,6 +75,11 @@ the budget. Expected executable identity is checked after freezing inputs.
 
 Linux requires Bubblewrap at `/usr/bin/bwrap`, enabled user and PID namespaces,
 `/proc`, pidfds, `/bin/sh`, `stty`, `sleep`, and `yes`.
+Containment tests need those namespaces available to the test process. A
+Switchboard-contained shell intentionally disables nested user namespaces, so
+`bwrap`/`unshare` inside it fail with `ENOSPC`; run fleet and containment tests
+from the host (or through the host's privileged bridge) rather than weakening
+`--disable-userns`.
 Docker/Wine are needed only for the Wine lane. A short `TMPDIR` can select another
 volume; Unix socket paths must fit 108 bytes. Cleanup accepts only a same-user
 private ownership root, checks process birth identities and the run environment
