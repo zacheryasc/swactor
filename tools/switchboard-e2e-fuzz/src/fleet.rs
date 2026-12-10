@@ -1650,8 +1650,7 @@ impl Fleet<'_> {
     pub fn invalid_ipc(&mut self) -> Result<()> {
         let socket = self.nodes[&0]
             .home
-            .join("data/switchboard/control")
-            .join(format!("terminal-{}.sock", &self.nodes[&0].public[..16]));
+            .join("data/switchboard/control/terminal.sock");
         let mut attacks = invalid_frames();
         // Valid Open, then a second Open: invalid input state after real admission.
         let open = wire_frame(0, self.nodes[&1].public.as_bytes());
