@@ -408,7 +408,10 @@ def step? (s : State) : Event → Option State
         some { s with records := RecordMap.insert s.records { self with revision := next, valid := true } }
   | .tick p => some { s with rate := fun n => if n = p then 0 else s.rate n }
   | .aclChange => some s.aclChange
-  | .nameRemember name p => some { s with names := fun n => if n = name then some p else s.names n }
+  | .nameRemember name p =>
+    match s.names name with
+    | none => some { s with names := fun n => if n = name then some p else s.names n }
+    | some existing => if existing = p then some s else none
   | .nameForget name => some { s with names := fun n => if n = name then none else s.names n }
   | .describe p => if s.memory.admittedB p then some s else none
 

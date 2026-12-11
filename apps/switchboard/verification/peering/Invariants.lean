@@ -237,9 +237,16 @@ theorem announce_frame (s : State) (sender : Node) (record : Record) {next : Sta
 theorem name_frame (s : State) (name : String) (p : Node) {next : State}
     (h : step? s (.nameRemember name p) = some next) :
     next.memory = s.memory ∧ next.admission = s.admission := by
-  simp [step?] at h
-  rcases h with rfl
-  exact ⟨rfl, rfl⟩
+  simp only [step?] at h
+  split at h
+  · injection h with hnext
+    subst next
+    exact ⟨rfl, rfl⟩
+  · split at h
+    · injection h with hnext
+      subst next
+      exact ⟨rfl, rfl⟩
+    · cases h
 
 /-- AUTH-INFLIGHT: once a session is live and granted, an effect does not
     re-check the current ACL. Revocation can stop new starts but cannot undo an

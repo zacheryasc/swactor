@@ -32,6 +32,12 @@ fi
 if [[ -n ${COVERAGE_TARGET_DIR:-} ]]; then
     export CARGO_TARGET_DIR=$COVERAGE_TARGET_DIR
 fi
+profile_dir=${CARGO_TARGET_DIR:-target/llvm-cov-target}
+[[ $profile_dir = /* ]] || profile_dir=$root/$profile_dir
+# Profiles from earlier runs would otherwise be merged into this report: the
+# same test binary can lose branches when an old profile wins the merge.
+find "$profile_dir" -name '*.profraw' -delete 2>/dev/null || true
+find "$coverage_dir" -maxdepth 1 -name '*.profraw' -delete 2>/dev/null || true
 unset LLVM_PROFILE_FILE
 
 lane() {
@@ -57,7 +63,6 @@ lane generated -p switchboard --features fuzz --test peering_generated
 lane distribution -p distribution --lib
 
 # Aggregate: accumulate profraws across the same test set, then export once.
-export LLVM_PROFILE_FILE="$coverage_dir/peering.profraw"
 cargo llvm-cov --locked -p distribution --lib --branch --no-report >/dev/null
 cargo llvm-cov --locked -p switchboard --features fuzz --lib --bin switchboard \
     --test peering_oracle --test peering_generated --branch --no-report \
@@ -66,7 +71,6 @@ cargo llvm-cov --locked -p switchboard --features fuzz --lib --bin switchboard \
 # ignored without the supervised VM; machine/server.rs stays integration-only.
 cargo llvm-cov --locked -p switchboard --features machine --test machine \
     --branch --no-report >/dev/null
-unset LLVM_PROFILE_FILE
 cargo llvm-cov report --locked -p switchboard -p distribution --json \
     > "$coverage_dir/report.json"
 

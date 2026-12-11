@@ -26,6 +26,8 @@ runtime_retained=cases/runtime-retained.cases
 : >"$runtime_retained"
 for ((round = 0; round < rounds; round++)); do
     current=$((seed + round))
+    : >cases/model.cases
+    : >cases/generated.cases
     PEERING_FUZZ_SEED=$current PEERING_FUZZ_CASES=$cases PEERING_FUZZ_STEPS=$steps \
         LEAN_PATH=. lean --run FuzzMain.lean
     cat cases/model.cases >>"$model_corpus"

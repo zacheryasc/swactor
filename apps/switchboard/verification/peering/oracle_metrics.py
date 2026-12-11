@@ -130,6 +130,25 @@ def acl_fuzz_action_kinds():
     return int(match.group(1)) if match else None
 
 
+def retained_constructor_kinds():
+    """Constructors actually present in the corpus replayed through Rust.
+
+    `fuzz.sh` writes `runtime-retained.cases` and feeds it to
+    `tests/peering_generated.rs`; counting kinds here checks the generated
+    evidence, not just the generator's declared branches.
+    """
+    path = CASES / "runtime-retained.cases"
+    if not path.exists():
+        return None
+    kinds = set()
+    for line in read(path).splitlines():
+        command = line.split(maxsplit=1)[0] if line.strip() else ""
+        kind = COMMAND_TO_CONSTRUCTOR.get(command)
+        if kind is not None:
+            kinds.add(kind)
+    return len(kinds)
+
+
 def acl_bfs_metrics(name="acl-bfs.json"):
     path = CASES / name
     if not path.exists():
@@ -293,7 +312,14 @@ def rows():
             "label": "Random generator action kinds",
             "current": fuzz_action_kinds(),
             "target": 24,
-            "gate": "ratchet",
+            "gate": "target",
+        },
+        {
+            "id": "fuzz.retained_action_kinds",
+            "label": "Retained constructor kinds",
+            "current": retained_constructor_kinds(),
+            "target": 24,
+            "gate": "target",
         },
         {
             "id": "acl.fuzz.action_kinds",
@@ -341,10 +367,10 @@ def rows():
             "id": "bfs.transitions",
             "label": "BFS transition edges replayed in Rust",
             "current": edge_count,
-            # The corpus file is the declared input; `peering_bfs` asserts every
-            # edge replays with exact state. `check-bfs.sh` gates closure.
-            "target": edge_count,
-            "gate": "target",
+            # Fixed floor: deleting or truncating the committed corpus must fail.
+            # `peering_bfs` still asserts every parsed edge replays exactly.
+            "target": 3198,
+            "gate": "ratchet",
         },
         {
             "id": "bfs.closure",

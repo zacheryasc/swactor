@@ -561,13 +561,14 @@ impl Harness {
                 let deny = t.command() == "denyGossip";
                 let p = t.number()?;
                 let count = t.count()?;
+                let valid = if deny { true } else { bool_from(t.next()?)? };
                 let allowed = p != self.authority.node_id() && count as usize <= GOSSIP_RATE;
                 if allowed == deny {
                     return Err("gossip expectation mismatch".to_owned());
                 }
                 if allowed {
                     let records = (1..=count)
-                        .map(|i| signed_record(i as u32, 1, true))
+                        .map(|i| signed_record(i as u32, 1, valid))
                         .collect::<Vec<_>>();
                     for record in records {
                         self.records.merge(record);
@@ -599,13 +600,14 @@ impl Harness {
                 let deny = t.command() == "denyAnnounce";
                 let p = t.number()?;
                 let revision = t.count()?;
+                let valid = if deny { true } else { bool_from(t.next()?)? };
                 if deny {
                     return Ok(());
                 }
                 if p == self.authority.node_id() {
                     return Err("announce from the local node".to_owned());
                 }
-                self.records.merge(signed_record(p, revision, true));
+                self.records.merge(signed_record(p, revision, valid));
             }
             "resign" | "denyResign" => {
                 let deny = t.command() == "denyResign";

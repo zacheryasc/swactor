@@ -15,7 +15,10 @@ steps=${PEERING_FUZZ_ACL_STEPS:-24}
 rounds=${PEERING_FUZZ_ROUNDS:-1}
 export LEAN_PATH=.
 
-if [ ! -f Fuzz.olean ] || [ ! -f Replay.olean ] || [ ! -f Basic.olean ]; then
+stale=$(find . -maxdepth 1 -name '*.lean' -newer Fuzz.olean -print -quit 2>/dev/null || true)
+if [ ! -f Fuzz.olean ] || [ ! -f Replay.olean ] || [ ! -f Basic.olean ] || [ -n "$stale" ]; then
+  # Rebuild every module when any model source is newer than the generated
+  # olean, so the corpus cannot be emitted from a stale Fuzz.olean.
   ./check.sh >/dev/null
 fi
 

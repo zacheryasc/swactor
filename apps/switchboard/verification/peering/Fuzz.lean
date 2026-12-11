@@ -72,13 +72,18 @@ def randomCaps (rng : Rng) : List Cap × Rng :=
     if (mask >>> i) &&& 1 = 1 then Cap.all[i]? else none)
   (caps, rng)
 
+/-- One command for each `Spec.Event` constructor. Denial/setup spellings are
+    used where the constructor only has a rejecting form (`loadCorrupt`,
+    `releaseSession`) or where a successful form needs a prior history. -/
 def commandFor (rng : Rng) (w : Replay.World) : String × Rng :=
-  let (kind, rng) := Rng.below rng 12
+  let (kind, rng) := Rng.below rng 24
   let (peer, rng) := Rng.below rng 2
   let (slot, rng) := Rng.below rng 3
   let (second, rng) := Rng.below rng 3
   let (capIndex, rng) := Rng.below rng 4
+  let (third, rng) := Rng.below rng 4
   let cap := match Cap.all[capIndex]? with | some c => c | none => .shell
+  let other := match Cap.all[third]? with | some c => c | none => .copy
   match kind with
   | 0 =>
     let (caps, rng) := randomCaps rng
@@ -87,21 +92,53 @@ def commandFor (rng : Rng) (w : Replay.World) : String × Rng :=
     let (caps, rng) := randomCaps rng
     (s!"revoke {peer + 1} {capsText caps}", rng)
   | 2 => (s!"drop {peer + 1}", rng)
-  | 3 =>
-    let gate := match second with | 0 => "none" | 1 => "telemetry" | _ => "machine"
-    (s!"connect {slot} {peer + 1} {gate}", rng)
-  | 4 => (s!"disconnect {slot}", rng)
+  | 3 => ("restart", rng)
+  | 4 => ("denyLoadCorrupt", rng)
   | 5 =>
+    let gate := match second with
+      | 0 => "none" | 1 => capName cap | 2 => capName other | _ => "machine"
+    (s!"connect {slot} {peer + 1} {gate}", rng)
+  | 6 => (s!"disconnect {slot}", rng)
+  | 7 =>
     let target := if second = 0 then "node" else "wrong"
-    (s!"open {slot} {peer} {capName cap} {target}", rng)
-  | 6 => (s!"start {slot}", rng)
-  | 7 => (s!"effect {slot}", rng)
-  | 8 =>
+    (s!"open {slot} {second % 2} {capName cap} {target}", rng)
+  | 8 => (s!"start {slot}", rng)
+  | 9 => (s!"effect {slot}", rng)
+  | 10 =>
     let target := if second = 0 then "node" else "wrong"
     (s!"startSession {slot} {peer + 1} {capName cap} {target}", rng)
-  | 9 => (s!"effectSession {slot}", rng)
-  | 10 => (s!"cancelSession {slot}", rng)
-  | _ => (s!"releaseSession {slot}", rng)
+  | 11 => (s!"effectSession {slot}", rng)
+  | 12 => (s!"controlSession {slot}", rng)
+  | 13 => (s!"cancelSession {slot}", rng)
+  | 14 => (s!"denyReleaseSession {slot}", rng)
+  | 15 =>
+    let (count, rng) := Rng.below rng 4
+    let valid := if second = 0 then "true" else "false"
+    (s!"gossip {peer + 1} {count} {valid}", rng)
+  | 16 =>
+    let (count, rng) := Rng.below rng 4
+    let (bytes, rng) := Rng.below rng 3
+    (s!"snapshot {peer + 1} {count} {(bytes + 1) * 128}", rng)
+  | 17 =>
+    let (revision, rng) := Rng.below rng 4
+    let valid := if second = 0 then "true" else "false"
+    (s!"announce {peer + 1} {revision} {valid}", rng)
+  | 18 =>
+    let (observed, rng) := Rng.below rng 4
+    let verified := if second = 0 then "true" else "false"
+    (s!"resign {observed} {verified}", rng)
+  | 19 => (s!"tick {peer}", rng)
+  | 20 => ("aclChange", rng)
+  | 21 =>
+    let name := match second with | 0 => "alice" | 1 => "bob" | _ => "x"
+    (s!"nameRemember {name} {peer + 1}", rng)
+  | 22 =>
+    let name := match second with | 0 => "alice" | 1 => "bob" | _ => "x"
+    (s!"nameForget {name}", rng)
+  | _ =>
+    let p := peer + 1
+    let command := if w.state.memory.admittedB p then "describe" else "denyDescribe"
+    (s!"{command} {p}", rng)
 
 def capsOfMask (mask : Nat) : List Cap :=
   (List.range 4).filterMap (fun i =>
@@ -176,6 +213,56 @@ def replaySignature (lines : List String) : Option String :=
         | .ok next => go next tail
         | .error _ => none
   go { state := State.initial 9 [] } lines
+
+/-- Directed seed history: every `Spec.Event` constructor appears in a form the
+    shared runner accepts. This is the retention floor for the generated
+    corpus; random cases add depth and interleavings on top. -/
+def coverageCommands : List String := [
+  "grant 1 shell,copy,telemetry,machine",
+  "connect 0 1 none",
+  "open 0 0 shell node",
+  "start 0",
+  "effect 0",
+  "startSession 0 1 shell node",
+  "effectSession 0",
+  "controlSession 0",
+  "cancelSession 0",
+  "denyReleaseSession 0",
+  "disconnect 0",
+  "restart",
+  "denyLoadCorrupt",
+  "gossip 1 1 true",
+  "snapshot 2 1 128",
+  "announce 1 2 true",
+  "record 9 1 0 true",
+  "resign 1 true",
+  "tick 1",
+  "aclChange",
+  "nameRemember alice 1",
+  "nameForget alice",
+  "describe 1",
+  "denyDescribe 2",
+  "grant 2 shell",
+  "revoke 2 shell",
+  "drop 2"
+]
+
+def coverageCommandsOk : Bool := (replaySignature coverageCommands).isSome
+
+/-- `(command, resulting-state)` pairs for a replayable history. Retention uses
+    these keys so a case is kept when it reaches a transition the corpus has not
+    seen, not merely when its final state is new. -/
+def transitionKeys (lines : List String) : List String :=
+  let rec go (w : Replay.World) (rest : List String) (acc : List String) : List String :=
+    match rest with
+    | [] => acc
+    | line :: tail =>
+      if isExpect line then go w tail acc
+      else
+        match Replay.step w line with
+        | .ok next => go next tail (s!"{commandKind line}|{stateSignature next}" :: acc)
+        | .error _ => go w tail acc
+  go { state := State.initial 9 [] } lines []
 
 def takeExpects : List String → List String × List String
   | [] => ([], [])
@@ -408,6 +495,8 @@ def writeCase (path : String) (candidate : Candidate) : IO Unit := do
   IO.FS.writeFile path (String.intercalate "\n" lines)
 
 def fuzzMain : IO Unit := do
+  unless coverageCommandsOk do
+    throw (IO.userError "fuzz: directed constructor seed does not replay")
   let seed ← getSeedEnv "PEERING_FUZZ_SEED" 0
   let count ← getNatEnv "PEERING_FUZZ_CASES" 32
   let steps ← getNatEnv "PEERING_FUZZ_STEPS" 24
@@ -422,9 +511,11 @@ def fuzzMain : IO Unit := do
   let mut rng : Rng := { seed := UInt64.ofNat seed }
   let mut actions : List String := []
   let mut signatures : List String := []
+  let mut transitions : List String := transitionKeys coverageCommands
   let mut kept : Nat := 0
-  let mut modelLines : List String := []
-  let mut runtimeLines : List String := []
+  let coverageLines := ["case " ++ s!"coverage_{seed}"] ++ coverageCommands ++ [""]
+  let mut modelLines : List String := coverageLines
+  let mut runtimeLines : List String := coverageLines
   let mut last : Option Candidate := none
   for i in List.range count do
     let (base, next) := buildCandidate rng steps s!"fuzz_{seed}_{i}"
@@ -441,12 +532,15 @@ def fuzzMain : IO Unit := do
       | none => pure (base, next)
     last := some candidate
     rng := next
+    let candidateTransitions := transitionKeys candidate.commands
     let newAction := candidate.actions.any (fun action => !actions.contains action)
     let newSignature := !signatures.contains candidate.signature
-    if newAction || newSignature then
+    let newTransition := candidateTransitions.any (fun key => !transitions.contains key)
+    if newAction || newSignature || newTransition then
       kept := kept + 1
       actions := actions ++ candidate.actions.filter (fun a => !actions.contains a)
       signatures := candidate.signature :: signatures
+      transitions := transitions ++ candidateTransitions.filter (fun key => !transitions.contains key)
       modelLines := modelLines ++ ["case " ++ candidate.name] ++ candidate.commands ++ [""]
       runtimeLines := runtimeLines ++ ["case " ++ candidate.name] ++ candidate.commands ++ [""]
   IO.FS.writeFile modelPath (String.intercalate "\n" modelLines)

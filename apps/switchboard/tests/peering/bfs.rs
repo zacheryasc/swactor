@@ -71,6 +71,8 @@ fn caps_from_mask(mask: u32) -> BTreeSet<Capability> {
 struct ConnAbs {
     peer: u32,
     gate: u32,
+    /// Capabilities observed when the connection was accepted.
+    baseline: u32,
     is_open: bool,
 }
 
@@ -162,7 +164,7 @@ fn parse_state(line: &str) -> Result<AbsState, String> {
             return Ok(None);
         }
         let fields: Vec<&str> = value.split('/').collect();
-        if fields.len() != 3 {
+        if fields.len() != 4 {
             return Err(format!("invalid connection {value}"));
         }
         Ok(Some(ConnAbs {
@@ -172,7 +174,10 @@ fn parse_state(line: &str) -> Result<AbsState, String> {
             gate: fields[1]
                 .parse()
                 .map_err(|_| format!("invalid conn gate {}", fields[1]))?,
-            is_open: bool_from(fields[2])?,
+            baseline: fields[2]
+                .parse()
+                .map_err(|_| format!("invalid conn baseline {}", fields[2]))?,
+            is_open: bool_from(fields[3])?,
         }))
     })?;
     let streams = parse_list(parts[5], |value| {
@@ -367,6 +372,32 @@ impl Machine {
         }
     }
 
+    fn cap_mask(&self, peer: u32) -> u32 {
+        cap_mask(&self.access.snapshot().caps_owned(&peer_key(peer)))
+    }
+
+    /// Close every connection owned by `peer` and cancel its still-open
+    /// streams, matching `Authority::close_peer` / the Lean `revokePeer`.
+    fn revoke_peer(&mut self, peer: u32) {
+        let owners: Vec<Option<u32>> = self
+            .conns
+            .iter()
+            .map(|conn| conn.as_ref().map(|conn| conn.peer))
+            .collect();
+        for conn in self.conns.iter_mut().flatten() {
+            if conn.peer == peer {
+                conn.is_open = false;
+            }
+        }
+        for stream in self.streams.iter_mut().flatten() {
+            if stream.phase == 0
+                && owners.get(stream.conn as usize).copied().flatten() == Some(peer)
+            {
+                stream.phase = 2;
+            }
+        }
+    }
+
     fn refresh_conns(&mut self) {
         for conn in self.conns.iter_mut().flatten() {
             let admitted = self.access.is_admitted(&peer_key(conn.peer));
@@ -380,7 +411,12 @@ impl Machine {
                     .allows(&peer_key(conn.peer), Capability::Machine),
                 _ => false,
             };
-            conn.is_open = conn.is_open && admitted && gated;
+            let caps = cap_mask(&self.access.snapshot().caps_owned(&peer_key(conn.peer)));
+            let baseline_ok = conn.baseline & !caps == 0;
+            conn.is_open = conn.is_open && admitted && gated && baseline_ok;
+            if conn.is_open {
+                conn.baseline = caps;
+            }
         }
         for stream in self.streams.iter_mut().flatten() {
             if !self
@@ -415,7 +451,7 @@ impl Machine {
                 self.access
                     .revoke(peer_key(*p), Some(BTreeSet::from([cap])))
                     .map_err(|error| format!("revoke {p}: {error:#}"))?;
-                self.refresh_conns();
+                self.revoke_peer(*p);
                 Ok(true)
             }
             Event::Drop(p) => {
@@ -425,7 +461,7 @@ impl Machine {
                 if self.access.drop_peer(peer_key(*p)).is_err() {
                     return Ok(false);
                 }
-                self.refresh_conns();
+                self.revoke_peer(*p);
                 Ok(true)
             }
             Event::Restart => {
@@ -443,9 +479,11 @@ impl Machine {
                 {
                     return Ok(false);
                 }
+                let baseline = self.cap_mask(*p);
                 self.conns[slot] = Some(ConnAbs {
                     peer: *p,
                     gate: *gate,
+                    baseline,
                     is_open: true,
                 });
                 Ok(true)
@@ -459,11 +497,8 @@ impl Machine {
                     return Ok(false);
                 };
                 conn.is_open = false;
-                for stream in self.streams.iter_mut().flatten() {
-                    if stream.conn as usize == slot {
-                        stream.phase = 2;
-                    }
-                }
+                let peer = conn.peer;
+                self.revoke_peer(peer);
                 Ok(true)
             }
             Event::Open(slot, conn, cap, target_ok) => {
@@ -475,7 +510,14 @@ impl Machine {
                 let Some(Some(conn_state)) = self.conns.get(conn_slot) else {
                     return Ok(false);
                 };
-                if !conn_state.is_open || !self.access.is_admitted(&peer_key(conn_state.peer)) {
+                let Some(capability) = cap_from(*cap) else {
+                    return Ok(false);
+                };
+                if !conn_state.is_open
+                    || !*target_ok
+                    || !self.access.is_admitted(&peer_key(conn_state.peer))
+                    || !self.access.allows(&peer_key(conn_state.peer), capability)
+                {
                     return Ok(false);
                 }
                 self.streams[slot] = Some(StreamAbs {
@@ -518,6 +560,9 @@ impl Machine {
             Event::StartSession(slot, p, cap, target_ok) => {
                 let slot = *slot as usize;
                 if slot >= self.sessions.len() || self.sessions[slot].is_some() {
+                    return Ok(false);
+                }
+                if *cap != 0 {
                     return Ok(false);
                 }
                 let Some(capability) = cap_from(*cap) else {
@@ -589,9 +634,10 @@ fn state_key(state: &AbsState) -> String {
         .map(|conn| match conn {
             None => "-".to_owned(),
             Some(conn) => format!(
-                "{}/{}/{}",
+                "{}/{}/{}/{}",
                 conn.peer,
                 conn.gate,
+                conn.baseline,
                 if conn.is_open { "1" } else { "0" }
             ),
         })

@@ -42,6 +42,9 @@ structure ConnAbs where
   peer : Nat
   /-- 0 = shell (ungated at accept), 1 = telemetry, 2 = machine. -/
   gate : Nat
+  /-- Capability mask observed at accept. The watcher closes the connection when
+      any of these capabilities is later removed. -/
+  baseline : Nat := 0
   isOpen : Bool := true
 deriving Repr, DecidableEq, BEq, Hashable
 
@@ -144,16 +147,23 @@ def gateAllows (s : AbsState) (conn : ConnAbs) : Bool :=
   | 2 => s.allowsB conn.peer 3
   | _ => false
 
-/-- Re-evaluate conn-gated accept decisions. -/
+def baselineAllowed (s : AbsState) (conn : ConnAbs) : Bool :=
+  (conn.baseline &&& s.capsAt conn.peer) = conn.baseline
+
+def keepConn (s : AbsState) (conn : ConnAbs) : Bool :=
+  conn.isOpen && s.admittedB conn.peer && s.gateAllows conn && s.baselineAllowed conn
+
+/-- Re-evaluate connections against the current ACL. This mirrors
+    `State.aclChange`: admission, the accept gate, and every capability in the
+    accept baseline must still be allowed; a surviving connection rebases its
+    baseline to the current capability set. -/
 def refreshConns (s : AbsState) : AbsState :=
   { s with conns := s.conns.map (fun entry =>
       entry.map (fun conn =>
-        { conn with isOpen := conn.isOpen && s.admittedB conn.peer &&
-            (match conn.gate with
-             | 0 => true
-             | 1 => s.allowsB conn.peer 2
-             | 2 => s.allowsB conn.peer 3
-             | _ => false) })) }
+        let alive := s.keepConn conn
+        { conn with
+          isOpen := alive
+          baseline := if alive then s.capsAt conn.peer else conn.baseline })) }
 
 def cancelOpenStreams (s : AbsState) : AbsState :=
   { s with streams := s.streams.map (fun entry =>
@@ -161,6 +171,20 @@ def cancelOpenStreams (s : AbsState) : AbsState :=
         match s.conns.getD st.conn none with
         | some conn => if conn.isOpen then st else { st with phase := 2 }
         | none => { st with phase := 2 })) }
+
+/-- Close every connection owned by `p` and cancel its still-open streams.
+    This mirrors `State.revokePeer`; active streams are left alone because
+    cancellation cannot undo an effect already in progress. -/
+def revokePeer (s : AbsState) (p : Nat) : AbsState :=
+  let peers := s.conns.map (fun entry => entry.map (·.peer))
+  let conns := s.conns.map (fun entry =>
+    entry.map (fun conn => { conn with isOpen := if conn.peer = p then false else conn.isOpen }))
+  let streams := s.streams.map (fun entry =>
+    entry.map (fun st =>
+      match peers.getD st.conn none with
+      | some peer => if peer = p ∧ st.phase = 0 then { st with phase := 2 } else st
+      | none => st))
+  { s with conns := conns, streams := streams }
 
 end AbsState
 
@@ -208,7 +232,7 @@ def step (s : AbsState) : AbsEvent → Option AbsState
   | .revoke p c =>
     if p ≠ 0 ∧ p < s.peerCaps.size then
       let s := { s with peerCaps := s.peerCaps.set! p (withoutBit (s.capsAt p) c) }
-      some (s.refreshConns.cancelOpenStreams)
+      some (s.revokePeer p)
     else none
   | .drop p =>
     if p ≠ 0 ∧ p < s.peerCaps.size then
@@ -216,7 +240,7 @@ def step (s : AbsState) : AbsEvent → Option AbsState
         peerCaps := s.peerCaps.set! p 0
         peerPresent := withoutBit s.peerPresent p
         blocked := withBit s.blocked p }
-      some (s.refreshConns.cancelOpenStreams)
+      some (s.revokePeer p)
     else none
   | .restart =>
     some { s with
@@ -226,16 +250,15 @@ def step (s : AbsState) : AbsEvent → Option AbsState
   | .connect slot p gate =>
     if slot < s.conns.size ∧ s.conns.getD slot none = none ∧ s.admittedB p = true ∧
         (gate = 1 → s.allowsB p 2 = true) ∧ (gate = 2 → s.allowsB p 3 = true) then
-      some (s.setConn slot (some { peer := p, gate := gate, isOpen := true }))
+      some (s.setConn slot (some
+        { peer := p, gate := gate, baseline := s.capsAt p, isOpen := true }))
     else none
   | .disconnect slot =>
     if slot < s.conns.size then
       match s.conns.getD slot none with
       | none => none
       | some conn =>
-        let s := s.setConn slot (some { conn with isOpen := false })
-        some { s with streams := s.streams.map (fun entry =>
-          entry.map (fun st => if st.conn = slot then { st with phase := 2 } else st)) }
+        some ((s.setConn slot (some { conn with isOpen := false })).revokePeer conn.peer)
     else none
   | .openStream slot conn cap targetOk =>
     if slot < s.streams.size ∧ s.streams.getD slot none = none ∧ cap < 2 then
@@ -304,7 +327,8 @@ def checkWF (s : AbsState) : Bool :=
     | none => true
     | some conn => (!conn.isOpen || s.admittedB conn.peer) &&
         (conn.gate != 1 || !conn.isOpen || s.allowsB conn.peer 2) &&
-        (conn.gate != 2 || !conn.isOpen || s.allowsB conn.peer 3)) &&
+        (conn.gate != 2 || !conn.isOpen || s.allowsB conn.peer 3) &&
+        (!conn.isOpen || s.baselineAllowed conn)) &&
   s.streams.all (fun entry =>
     match entry with
     | none => true
@@ -327,6 +351,7 @@ def eventsFor (b : Bounds) : List AbsEvent :=
   let drops := peers.map AbsEvent.drop
   let connects := slotsK.flatMap (fun slot =>
     peers.flatMap (fun p => [0, 1, 2].map (fun gate => AbsEvent.connect slot p gate)))
+  let disconnects := slotsK.map AbsEvent.disconnect
   let opens := slotsK.flatMap (fun conn =>
     slotsS.flatMap (fun slot =>
       caps.flatMap (fun cap => [true, false].map (fun targetOk =>
@@ -340,8 +365,8 @@ def eventsFor (b : Bounds) : List AbsEvent :=
   let sessionOps := (List.range b.sessions).flatMap (fun slot =>
     [AbsEvent.effectSession slot, AbsEvent.controlSession slot,
      AbsEvent.cancelSession slot, AbsEvent.releaseSession slot])
-  grants ++ revokes ++ drops ++ connects ++ opens ++ streamOps ++ sessionStarts ++
-    sessionOps ++ [AbsEvent.restart, AbsEvent.aclChange]
+  grants ++ revokes ++ drops ++ connects ++ disconnects ++ opens ++ streamOps ++
+    sessionStarts ++ sessionOps ++ [AbsEvent.restart, AbsEvent.aclChange]
 
 /-- Direct finite step. -/
 def stepAbsDirect (s : AbsState) (e : AbsEvent) : Option AbsState :=
