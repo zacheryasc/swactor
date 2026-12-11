@@ -6,9 +6,6 @@
 //! `NameBindings` stores. After every command the full canonical state is
 //! compared against the Lean trace (`cases/trace.tsv`).
 
-// Each integration test compiles this module separately and uses a subset.
-#![allow(dead_code)]
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

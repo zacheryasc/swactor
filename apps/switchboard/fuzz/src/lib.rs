@@ -4,8 +4,6 @@
 //! included here by path so the fuzz lane exercises the exact production
 //! source without moving them into the library.
 
-#![allow(dead_code)]
-
 #[path = "../../src/admin.rs"]
 pub mod admin;
 #[path = "../../src/protocol.rs"]

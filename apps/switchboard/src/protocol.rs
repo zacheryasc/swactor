@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io::{ErrorKind, IoSlice};
 
 use anyhow::{Result, bail, ensure};
@@ -82,18 +83,18 @@ pub enum Frame {
 
 /// Read ahead only after shell admission, never across the switch from
 /// framed requests to raw file data. One read can supply header and payload.
-pub(crate) fn session_reader<R: AsyncRead>(reader: R) -> tokio::io::BufReader<R> {
+pub fn session_reader<R: AsyncRead>(reader: R) -> tokio::io::BufReader<R> {
     tokio::io::BufReader::with_capacity(MAX_DATA + 5, reader)
 }
 
-pub(crate) enum SessionKind {
+pub enum SessionKind {
     Stdin,
     Stdout,
     Stderr,
     Control(Frame),
 }
 
-pub(crate) struct SessionPacket<'a> {
+pub struct SessionPacket<'a> {
     pub kind: SessionKind,
     wire: &'a [u8],
 }
@@ -112,7 +113,7 @@ impl SessionPacket<'_> {
 
 /// Only for admitted, framed sessions. Borrow complete packets in place;
 /// readahead must never consume raw file data following the opening request.
-pub(crate) struct SessionReader<R> {
+pub struct SessionReader<R> {
     inner: R,
     buf: Vec<u8>,
     start: usize,
@@ -165,21 +166,31 @@ impl<R: AsyncRead + Unpin> SessionReader<R> {
     }
 }
 
-pub(crate) trait ShellWire: AsyncWrite + Unpin {
+pub trait ShellWire: AsyncWrite + Unpin + Send {
+    // Public traits that expose `async fn` hide the future's auto-trait
+    // bounds; state them explicitly so the fuzz library can call these.
     #[cfg(target_os = "linux")]
-    async fn write_packet(&mut self, packet: &mut Vec<u8>) -> Result<()> {
-        self.write_all(packet).await?;
-        self.flush().await?;
-        Ok(())
+    fn write_packet(&mut self, packet: &mut Vec<u8>) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            self.write_all(packet).await?;
+            self.flush().await?;
+            Ok(())
+        }
     }
 
-    async fn write_chunks(&mut self, header: [u8; 5], data: [Vec<u8>; 4]) -> Result<()> {
-        self.write_all(&header).await?;
-        for chunk in data {
-            self.write_all(&chunk).await?;
+    fn write_chunks(
+        &mut self,
+        header: [u8; 5],
+        data: [Vec<u8>; 4],
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            self.write_all(&header).await?;
+            for chunk in data {
+                self.write_all(&chunk).await?;
+            }
+            self.flush().await?;
+            Ok(())
         }
-        self.flush().await?;
-        Ok(())
     }
 }
 
@@ -218,7 +229,7 @@ impl ShellWire for Vec<u8> {}
 #[cfg(test)]
 impl ShellWire for tokio::io::DuplexStream {}
 
-pub(crate) async fn write_wire(
+pub async fn write_wire(
     writer: &mut impl ShellWire,
     frame: Frame,
     extra: [Vec<u8>; 3],
@@ -675,7 +686,7 @@ fn make_header(tag: u8, len: usize) -> Result<[u8; 5]> {
 /// A pipe read already supplied the payload behind five bytes of headroom.
 /// Submit one contiguous frame without allocating a standalone header/chunk.
 #[cfg(target_os = "linux")]
-pub(crate) async fn write_output_buffer(
+pub async fn write_output_buffer(
     writer: &mut impl ShellWire,
     stderr: bool,
     frame: &mut Vec<u8>,

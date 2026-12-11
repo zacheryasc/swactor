@@ -4178,6 +4178,7 @@ dependencies = [
  "swactor-process",
  "swactor-transport",
  "switchboard-e2e-fuzz",
+ "switchboard-peering-support",
  "telemetry",
  "tempfile",
  "tokio",
@@ -4221,6 +4222,17 @@ dependencies = [
  "swactor-engine",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "switchboard-peering-support"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "distribution",
+ "iroh",
+ "switchboard",
+ "tempfile",
 ]
 
 [[package]]

@@ -210,6 +210,11 @@ fn collect_rust_sources(directory: &Path, sources: &mut Vec<PathBuf>) {
         let entry = entry.unwrap_or_else(|error| panic!("read directory entry: {error}"));
         let path = entry.path();
         if path.is_dir() {
+            // Nested build output (e.g. the fuzz crate's own target directory)
+            // is generated code outside the workspace graph; never lint it.
+            if path.file_name().is_some_and(|name| name == "target") {
+                continue;
+            }
             collect_rust_sources(&path, sources);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             sources.push(path);

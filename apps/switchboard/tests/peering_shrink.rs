@@ -4,11 +4,10 @@
 //! test with `SWITCHBOARD_SHRINK_CASE`/`SWITCHBOARD_SHRINK_TRACE`. A non-zero
 //! exit means the candidate still reproduces the mismatch.
 
-#[path = "peering/support.rs"]
-mod support;
-
 use std::fs;
 use std::path::PathBuf;
+
+use switchboard_peering_support::support;
 
 #[test]
 fn shrink_candidate_replays() {
