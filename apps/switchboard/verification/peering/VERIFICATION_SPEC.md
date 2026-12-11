@@ -7,10 +7,10 @@ inductive `Step` relation defined by that function, universal theorems over
 traces, a finite abstraction with BFS closure, shared oracle cases, Rust
 adapters, deterministic generation, and an obligation ledger.
 
-Evidence scope: model-oracle conformance, not a mechanized Rust-to-Lean
-refinement proof. The current oracle surface, the test-local lifecycle table,
-and the open mutation gap are listed in `COVERAGE.md` and `GAP_REGISTER.md` G1
-and G19–G21; G22–G23 are closed.
+Evidence scope: model-oracle conformance over the production seam, not a
+mechanized Rust-to-Lean refinement proof. The current oracle surface and the
+Track E boundary are listed in `COVERAGE.md` and `GAP_REGISTER.md` (G1a closed,
+G1b outside Track E); G19–G23 and the residual coverage gaps are closed.
 
 ```
 Basic.lean       nodes, capabilities, ACL, records
@@ -128,6 +128,25 @@ separately and are not part of the closure state. This is a declared quotient:
 claims a bound outside it. The finite checker remains useful for reachability
 and for finding counterexamples; it is no longer the only safety evidence.
 
+### 4.4 Bounded core equivalence (Track E)
+
+`crates/peering-core` is a no-I/O, no-lock transcription of `AbsState.step`
+over the same bounded state. `CoreTable.lean` exports the total table for the
+declared bound: every state reachable from `Check.initialStates` crossed with
+every event, with `deny` or the exact target index. `tests/peering_core.rs`
+rejects missing, duplicate, or partial rows and replays every row through the
+pure core; `core-equivalence.sh`
+regenerates the table, rejects drift from the committed artifact, and runs an
+injected-mismatch negative control. The metric `core.equivalence` is gated at
+zero mismatches and `core.rows` is ratcheted.
+
+This is exhaustive equivalence over the reachable quotient of the finite
+abstraction, not a proof about arbitrary states or the production `Lifecycle`
+seam. The Rust mask domain is peers <= 64 and caps <= 32; wider bounds are
+refused by the generator. Kani was not required: explicit enumeration of the
+full finite domain is a bounded verifier with the same scope; a symbolic harness
+can replace it without changing the table or the gate.
+
 ## 5. Findings F1-F18
 
 | ID | Resolution | Evidence |
@@ -160,11 +179,11 @@ the finite closure and runs the depth differential. A state cap or timeout is
 that refusal, and CI exercises it at a tiny cap. `fuzz.sh` generates seeded
 histories, replays the model corpus, and replays the runtime corpus through Rust.
 `coverage.sh` produces `COVERAGE.md`; coverage is realization, not correctness.
-The maintained gap register is `GAP_REGISTER.md`; G2–G3, G5, G7–G9, and P3
-residuals G14–G18 are closed there. G1 and G19–G21 remain open; G22–G23 are closed by the trace and
-record-map differentials.
+The maintained gap register is `GAP_REGISTER.md`; G1a, G2–G5, G7–G11, and
+P3 residuals G12–G18 are closed there. G19–G23 are closed by the production
+lifecycle trace and record-map differentials. G1b is outside Track E.
 
-### 6.1 Oracle conformance (G1, open)
+### 6.1 Oracle conformance (G1a closed; G1b outside Track E)
 
 `Conformance.lean` enumerates all 24 `Spec.Event` constructors and checks that
 `cases/conformance.cases` drives each one. `check.sh` generates
@@ -172,16 +191,21 @@ record-map differentials.
 `tests/peering_conformance.rs` load that trace and compare the full canonical
 projection after every command. `BfsCorpus.lean` exports every finite-closure
 edge; `tests/peering_bfs.rs` replays each edge with exact state.
+`CoreTable.lean` exports the total bounded transition table;
+`core-equivalence.sh` rejects drift, replays every reachable state × event
+through `crates/peering-core`, and asserts that an injected mismatch fails the
+comparator.
 `Schema.lean` generates `cases/schema.json` and `src/peering_schema.rs`, and
 `tests/peering_schema.rs` enforces the exhaustive handler trait.
 
-G1 remains open because the connection/stream/session lifecycle table is
-test-local (`switchboard::authority::Authority`), production services share only
-the gate predicates, the BFS bound is finite, and the nightly mutation campaign
-has not yet produced a zero-survivor score. `tests/peering_trace.rs` does replay
-a real `Access` authority trace through `ReplayMain.lean`; `tests/peering_record_map.rs`
-compares the exact equal-revision record map. This is model-oracle conformance,
-not a mechanized refinement proof.
+G1a is closed because production services drive the shared
+`switchboard::authority::Authority` lifecycle table, `tests/peering_trace.rs`
+replays recorded production lifecycle transitions through `ReplayMain.lean`
+(`runtime.{trace,lifecycle}_mismatches = 0`), and `PRODUCTION_MAPPING.md` names
+every event and declared abstraction. `tests/peering_record_map.rs` compares
+the exact equal-revision record map. The BFS bound remains finite and the
+nightly mutation gate remains scoped evidence. G1b (mechanized refinement)
+is not claimed; this is model-oracle conformance.
 
 ### 6.2 Oracle gates
 

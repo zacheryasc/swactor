@@ -106,16 +106,23 @@ are never dialed or authorized.
 - No mechanized Rust-to-Lean refinement. The conformance harness replays every
   `Spec.Event` constructor through the real ACL, record store, name bindings,
   and the shared gate predicates. Connection/stream/session lifecycle state is
-  held by `switchboard::authority::Authority`; the adapter drives that table,
-  while production services call the same gate predicates. This is
-  model-oracle conformance, not proof that the lifecycle table is the
-  production service implementation.
+  held by `switchboard::authority::Authority`; production services own that
+  `Arc<Authority>` and drive the same table for accept, stream, and session
+  transitions. This is model-oracle conformance over the production seam
+  (`G1a`), not a mechanized refinement proof (`G1b`, Track E).
+- Bounded core equivalence is checked, not refinement. `crates/peering-core` is
+  an I/O-free transcription of `AbsState.step`; `CoreTable.lean` enumerates
+  every reachable state of the declared finite abstraction crossed with every
+  event in its alphabet, and `core-equivalence.sh` replays every row through
+  the core. This proves the pure core matches the bounded Lean transition
+  table, not that production `Lifecycle` refines the core or that I/O, key
+  custody, or async scheduling matches.
 - The oracle compares the full canonical projection after every command
   (`cases/trace.tsv`); it does not prove equivalence for state outside that
   projection, for BFS bounds beyond the exported corpus, or for production
-  scheduling. The lifecycle-table seam remains open (`GAP_REGISTER.md` G1,
-  G19); the production `Access` trace, exact record-map differential, and
-  zero-survivor mutation gate are in place.
+  scheduling. The lifecycle-table seam is closed (`G1a`); the production
+  trace, exact record-map differential, and nightly mutation gate are in
+  place. Mechanized refinement (`G1b`) remains outside Track E.
 - No proof for Ed25519, QUIC/TLS, kernel containment, filesystem power loss, or
   OS scheduling; native failpoint and deterministic scheduler campaigns cover
   the ACL commit and revocation-watcher realization.
@@ -138,10 +145,10 @@ are never dialed or authorized.
   full functional correctness.
 - No migration or mixed-version compatibility proof.
 - Accepted residuals and open proof/realization gaps are tracked in
-  `GAP_REGISTER.md`; G2–G3, G5, G7–G9, G12–G18, and G22–G23 are closed (G13 by
-  ghost-history proof, G12 by local stabilization plus a documented non-claim,
-  G14–G18 as boundaries; G22–G23 closed by trace and record-map differentials).
-  G1 and G19–G21 are open oracle-surface work.
+  `GAP_REGISTER.md`; G1a, G2–G5, G7–G11, G12–G18, and G19–G23 are closed.
+  G1b (mechanized refinement) is outside Track E; G6 (host admin) is a
+  deployment boundary. G10 is bounded by `PLATFORM.md`; G4 by the supervised
+  VM lane.
 
 ## 7. Oracle surface and trust boundary
 
@@ -151,12 +158,13 @@ are never dialed or authorized.
 | `Access`, `PeerRecordStore`, `NameBindings` | real Rust stores |
 | ACL/admin/record/name decisions | real Rust paths |
 | `switchboard::authority::{stream_allowed,session_allowed,revocation_decision}` | shared production predicates |
-| connection/stream/session lifecycle table | `Authority`, driven by the conformance harness; not the production service object |
+| connection/stream/session lifecycle table | production `Authority`, driven by shell/telemetry/machine services and the conformance adapter |
 | canonical state | full projection after every command (`cases/trace.tsv`) |
 | BFS | finite closure and exported transition corpus; each edge replayed with exact state |
-| fuzz | seeded generator, 24/24 constructors; directed seed plus novelty retention; retained constructor kinds gated |
-| mutation | `cargo-mutants` nightly gate over `Access`, the six authority gates, and record merge; scoped campaign 50 killed, 0 survived, 0 timeout |
-| production traces | real `Access` authority decisions replayed through Lean; service scheduling remains outside |
+| bounded core equivalence | `crates/peering-core` matches every row of `CoreTable.lean`'s total table (every reachable state × every event); zero mismatches gated |
+| fuzz | seeded generator, 24/24 constructors; directed seed plus novelty retention; retained candidates minimized; constructor kinds gated |
+| mutation | `cargo-mutants` nightly gate over `Access`, the six authority gates, the production `Lifecycle` transitions, and record merge; scoped campaign 50 killed, 0 survived, 0 timeout before the lifecycle addition |
+| production traces | real `Access` decisions and production lifecycle transitions replayed through Lean; service scheduling remains outside |
 
 `oracle-metrics.sh --check` enforces the `target` and `ratchet` rows in
 `COVERAGE.md` in PR CI. The nightly long campaign enforces the same rows, and

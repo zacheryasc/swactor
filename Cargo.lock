@@ -2890,6 +2890,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "peering-core"
+version = "0.1.0"
+
+[[package]]
 name = "pem"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4161,6 +4165,7 @@ dependencies = [
  "libc",
  "log",
  "parking_lot",
+ "peering-core",
  "proptest",
  "rand",
  "rusqlite",

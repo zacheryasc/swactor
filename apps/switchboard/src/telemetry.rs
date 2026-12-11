@@ -20,6 +20,7 @@ use swactor_engine::{EngineHandle, EngineMetrics, TaskSpawner};
 use crate::cluster::Membership;
 use crate::telemetry_access;
 use switchboard::access::Access;
+use switchboard::authority::Authority;
 
 pub struct NodeTelemetry {
     endpoint: Arc<TelemetryEndpoint>,
@@ -31,6 +32,7 @@ pub struct TelemetryPeers {
     pub dashboard: DashboardHandle,
     pub membership: Membership,
     pub access: Access,
+    pub authority: std::sync::Arc<Authority>,
     pub peer_map: PeerMap,
     pub relay: Option<RelayUrl>,
     pub observability: crate::observability::Observability,
@@ -106,6 +108,7 @@ impl NodeTelemetry {
             dashboard,
             membership,
             access,
+            authority,
             peer_map,
             relay,
             observability,
@@ -195,7 +198,7 @@ impl NodeTelemetry {
                 for (_, connection) in driver.drain_accepted_for_alpn(TELEMETRY_ALPN) {
                     telemetry_access::serve(
                         &connection_tasks, &collection_engine, connection, self.endpoint.clone(),
-                        access.clone(), &pulls, observability.clone(),
+                        authority.clone(), &pulls, observability.clone(),
                     );
                 }
                 tokio::select! {

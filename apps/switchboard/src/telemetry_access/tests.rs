@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 use iroh::PublicKey;
 use switchboard::access::{Access, Capability};
+use switchboard::authority::Authority;
 
 use crate::observability::Observability;
 use dashboard::DashboardConfig;
@@ -63,8 +64,11 @@ fn address(endpoint: &Endpoint) -> EndpointAddr {
     address
 }
 
-fn telemetry_acl(server: PublicKey, peer: PublicKey) -> Access {
-    Access::in_memory(server, [(peer, BTreeSet::from([Capability::Telemetry]))])
+fn telemetry_acl(server: PublicKey, peer: PublicKey) -> Arc<Authority> {
+    Arc::new(Authority::from_access(Access::in_memory(
+        server,
+        [(peer, BTreeSet::from([Capability::Telemetry]))],
+    )))
 }
 
 fn source(key: PublicKey) -> Arc<TelemetryEndpoint> {
@@ -102,6 +106,41 @@ impl DashboardView for Observed {
     fn snapshot_json(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
+}
+
+#[test]
+fn a_full_pull_set_closes_before_serving() {
+    run!(|tasks: TaskSpawner,
+          clock: EngineHandle,
+          operator_key: iroh::SecretKey,
+          observability: Observability| async move {
+        let member = endpoint(None).await;
+        let operator = endpoint(Some(operator_key)).await;
+        let telemetry = source(member.id());
+        let access = telemetry_acl(member.id(), operator.id());
+        let pulls = MemberPulls::new(1, SamplingDemand::new());
+        let _held = pulls.slots.clone().acquire_owned().await.unwrap();
+        let (client, incoming) =
+            tokio::join!(operator.connect(address(&member), TELEMETRY_ALPN), async {
+                member.accept().await.unwrap().await.unwrap()
+            },);
+        let client = client.unwrap();
+        serve(
+            &tasks,
+            &clock,
+            incoming,
+            telemetry,
+            access,
+            &pulls,
+            observability,
+        );
+        let reason = client.closed().await;
+        assert!(
+            matches!(&reason, iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                    if u64::from(close.error_code) == 1),
+            "a full pull set must close the connection: {reason:?}"
+        );
+    });
 }
 
 #[test]
@@ -456,7 +495,7 @@ fn node_status_payload_excludes_local_authority() {
             &clock,
             incoming,
             telemetry.clone(),
-            access.clone(),
+            Arc::new(Authority::from_access(access.clone())),
             &pulls,
             observability.clone(),
         );

@@ -13,31 +13,31 @@ below.
 
 | Surface | Kind | Lines | Regions | Branches | Functions |
 |---|---|---|---|---|---|
-| `apps/switchboard/src/access.rs` | modeled | 95.1% (1058/1112) | 94.5% | 86.2% | 95.4% |
-| `apps/switchboard/src/admin.rs` | modeled | 98.0% (295/301) | 97.5% | 96.2% | 85.0% |
+| `apps/switchboard/src/access.rs` | modeled | 95.5% (1072/1123) | 94.7% | 87.9% | 96.4% |
+| `apps/switchboard/src/admin.rs` | modeled | 98.1% (303/309) | 97.5% | 96.7% | 85.0% |
 | `apps/switchboard/src/bootstrap.rs` | modeled | 91.9% (79/86) | 91.5% | 50.0% | 92.3% |
-| `apps/switchboard/src/remote_shell.rs` | modeled | 70.5% (1023/1451) | 67.1% | 47.0% | 71.2% |
+| `apps/switchboard/src/remote_shell.rs` | modeled | 72.2% (1200/1661) | 69.1% | 45.8% | 74.4% |
 | `apps/switchboard/src/file_copy.rs` | modeled | 82.1% (308/375) | 74.1% | 81.2% | 94.1% |
-| `apps/switchboard/src/telemetry_access.rs` | modeled | 89.3% (274/307) | 85.7% | 77.8% | 65.0% |
-| `apps/switchboard/src/machine/server.rs` | integration-only | 0.0% (0/144) | 0.0% | 0.0% | 0.0% |
-| `crates/distribution/src/peer_record.rs` | modeled | 92.0% (310/337) | 94.2% | 75.0% | 88.0% |
+| `apps/switchboard/src/telemetry_access.rs` | modeled | 89.9% (276/307) | 86.7% | 83.3% | 65.0% |
+| `apps/switchboard/src/machine/server.rs` | in-process | 88.3% (263/298) | 88.8% | 57.1% | 94.7% |
+| `crates/distribution/src/peer_record.rs` | modeled | 99.1% (345/348) | 99.5% | 83.3% | 100.0% |
 | `crates/distribution/src/peer_record_actor.rs` | modeled | 91.8% (223/243) | 93.8% | 69.0% | 83.9% |
-| `apps/switchboard/src/peer_store.rs` | modeled | 85.3% (180/211) | 87.9% | 80.0% | 78.9% |
+| `apps/switchboard/src/peer_store.rs` | modeled | 91.0% (244/268) | 92.1% | 85.0% | 81.8% |
 
 ## Per-lane coverage (line % / branch %)
 
 | Surface | languages | bin-unit | lib | oracle | generated | distribution |
 |---|---|---|---|---|---|---|
-| `apps/switchboard/src/access.rs` | 89.8/80.4 | 76.1/63.0 | 92.0/79.3 | 56.0/38.6 | 53.6/38.6 | — |
-| `apps/switchboard/src/admin.rs` | 63.8/84.6 | 66.1/42.3 | — | 0.0/0.0 | 0.0/0.0 | — |
+| `apps/switchboard/src/access.rs` | 90.1/80.4 | 79.1/63.0 | 91.1/77.6 | 59.9/47.7 | 53.0/38.6 | — |
+| `apps/switchboard/src/admin.rs` | 64.4/86.7 | 65.7/43.3 | — | 0.0/0.0 | 0.0/0.0 | — |
 | `apps/switchboard/src/bootstrap.rs` | 37.2/0.0 | 76.7/50.0 | — | 0.0/0.0 | 0.0/0.0 | — |
-| `apps/switchboard/src/remote_shell.rs` | 33.7/38.1 | 85.8/61.9 | — | 0.0/0.0 | 0.0/0.0 | — |
+| `apps/switchboard/src/remote_shell.rs` | 30.7/39.1 | 90.7/64.1 | — | 0.0/0.0 | 0.0/0.0 | — |
 | `apps/switchboard/src/file_copy.rs` | 38.2/40.0 | 87.7/80.0 | — | 0.0/0.0 | 0.0/0.0 | — |
 | `apps/switchboard/src/telemetry_access.rs` | 0.0/0.0 | 89.3/77.8 | — | 0.0/0.0 | 0.0/0.0 | — |
 | `apps/switchboard/src/machine/server.rs` | — | — | — | — | — | — |
-| `crates/distribution/src/peer_record.rs` | — | — | — | — | — | 89.6/70.8 |
-| `crates/distribution/src/peer_record_actor.rs` | — | — | — | — | — | 42.4/12.1 |
-| `apps/switchboard/src/peer_store.rs` | 65.4/70.0 | 42.7/30.0 | — | 0.0/0.0 | 0.0/0.0 | — |
+| `crates/distribution/src/peer_record.rs` | — | — | — | — | — | 96.8/79.2 |
+| `crates/distribution/src/peer_record_actor.rs` | — | — | — | — | — | 42.4/70.0 |
+| `apps/switchboard/src/peer_store.rs` | 51.5/70.0 | 62.7/50.0 | — | 0.0/0.0 | 0.0/0.0 | — |
 
 Lane definitions:
 
@@ -51,16 +51,16 @@ Lane definitions:
 
 ## Uncovered line ranges (aggregate)
 
-- `apps/switchboard/src/access.rs`: 54, 243, 262-264, 282-292, 297, 517, 546, 550-552, 559, 569, 573, 575, 631, 666-671, 673-674, 677-681, 721-722, 770, 1138, 1174, 1177-1180, 1182-1187, 1455
-- `apps/switchboard/src/admin.rs`: 133, 141, 171-172, 261-262, 267, 269, 278-279, 351
+- `apps/switchboard/src/access.rs`: 54, 243, 282-292, 297, 517, 546, 550-552, 559, 569, 573, 575, 647, 682-687, 689-690, 693-697, 737-738, 786, 1154, 1190, 1193-1196, 1198-1203, 1471
+- `apps/switchboard/src/admin.rs`: 137, 149, 179-180, 269-270, 275, 277, 286-287, 359
 - `apps/switchboard/src/bootstrap.rs`: 40-41, 43, 45, 74, 77, 109-110, 133-134
-- `apps/switchboard/src/remote_shell.rs`: 97-99, 101, 103, 105-108, 110, 112, 114-115, 117-125, 127, 133-138, 140, 142-148, 150-151, 155, 167, 174-175, 177, 183, 187, 190, 195-196, 202, 209, 215, 219-220, 222-224, 226-229, 249, 263, 265-273, 275-276, 278-280, 283, 286, 288, 304-307, 309, 313-316, 323, 326, 329, 332, 334, 336, 338, 342, 348, 354, 356, 361-367, 369, 372, 374-376, 378-385, 388-398, 400-403, 406-414, 418-421, 423-431, 433-434, 437-438, 440-441, 444-447, 450-453, 455-458, 460-464, 467-474, 476-478, 483-485, 487-490, 493-496, 498-503, 505-510, 512-514, 516-520, 522-526, 529, 531-532, 535-539, 541-547, 549-550, 552-555, 557, 560-563, 565-571, 573, 575-580, 583-588, 591, 597-602, 604-606, 609-610, 631-632, 636, 652-654, 656, 698, 708, 717-719, 731-732, 742, 784, 797, 809-811, 845-847, 853-855, 858, 888, 903, 926, 929, 938, 949-951, 960, 974, 981, 984, 989, 993, 995-996, 1038, 1041, 1048, 1064, 1084, 1092, 1101-1104, 1106, 1109-1112, 1115-1117, 1229, 1232-1233, 1235-1237, 1255, 1268, 1485, 1530, 1604, 1612, 1629, 1662, 1684, 1706, 1717, 1730, 1741, 1763, 1775, 1791, 1794, 1810, 1814, 1826, 1855, 1867
+- `apps/switchboard/src/remote_shell.rs`: 100-102, 104, 106, 108-111, 115, 117-121, 123-124, 126-135, 137-138, 145-150, 152, 154-160, 162-163, 167, 181, 185, 187-189, 197-198, 200, 209, 213, 216, 221-222, 226-227, 237, 241, 255, 258, 264, 268-269, 271-273, 275-276, 278-281, 300-301, 311, 315, 319-320, 330, 334-335, 354, 356-364, 366-367, 369-371, 374, 377, 379, 395-398, 400, 404-407, 414, 417, 420, 423, 425, 427, 429, 433, 439, 445, 447, 452-458, 460, 463, 465-467, 469-476, 479-489, 491-494, 497-505, 509-512, 514-522, 524-525, 528-529, 531-532, 535-538, 541-544, 546-549, 551-555, 558-565, 567-569, 574-576, 578-581, 584-587, 589-590, 592-598, 600-603, 607-609, 611-613, 615-619, 621-625, 628, 630-631, 634-638, 640-646, 648-649, 651-654, 656, 659-662, 664-670, 672, 674-679, 682-687, 690, 696-701, 703-705, 708-709, 730-731, 735, 751-753, 755, 797, 807, 816-818, 830-831, 841, 883, 896, 908-910, 944-946, 952-954, 957, 987, 1002, 1025, 1028, 1037, 1048-1050, 1059, 1073, 1080, 1083, 1088, 1092, 1094-1095, 1137, 1140, 1147, 1163, 1183, 1191, 1200-1203, 1205, 1208-1211, 1214-1216, 1516, 1519-1520, 1522-1524, 1542, 1555, 1772, 1817, 1891, 1899, 1916, 1949, 1971, 1993, 2004, 2017, 2028, 2050, 2062, 2078, 2081, 2097, 2101, 2113, 2142, 2154
 - `apps/switchboard/src/file_copy.rs`: 61, 90, 95, 116-121, 123-125, 127-130, 132-133, 138-140, 143-144, 146-147, 150-152, 154-156, 158, 160-168, 171-172, 175, 184-185, 219, 234, 310-312, 327-328, 343, 364, 387, 389-390, 408-409, 418-420, 423-426, 430, 432, 436, 450, 459-461, 466, 468-469, 475, 478-481, 487, 490
-- `apps/switchboard/src/telemetry_access.rs`: 70-71, 84, 88-89, 98, 102, 106-107, 131-132, 136, 144, 158, 164-165, 167, 205, 209, 225-226, 231, 247, 254-256, 260-261, 267, 276, 295-296, 300, 342-343, 375, 390-392, 395, 397
-- `apps/switchboard/src/machine/server.rs`: 37, 43-51, 56, 59-62, 64-65, 67, 69-71, 73-74, 76-79, 81-84, 86-88, 90, 92-93, 95-108, 111-112, 115-120, 123-131, 133-135, 139-140, 142-144, 146, 148-150, 152-153, 155, 160-161, 163-169, 176-177, 182-184, 187-190, 196, 198, 200
-- `crates/distribution/src/peer_record.rs`: 100, 107-112, 116-117, 121-124, 126-129, 392
+- `apps/switchboard/src/telemetry_access.rs`: 85, 89-90, 99, 103, 107-108, 132-133, 137, 145, 159, 165-166, 168, 206, 210, 226-227, 232, 248, 255-257, 261-262, 268, 277, 296-297, 301, 343-344, 376, 391-393, 396, 398
+- `apps/switchboard/src/machine/server.rs`: 60-63, 79-80, 88, 91, 97, 100, 107-109, 129-131, 135-136, 143-144, 150-151, 164-165, 189-191, 197, 232, 251, 253, 302, 315, 331-332, 348
+- `crates/distribution/src/peer_record.rs`: 100, 407
 - `crates/distribution/src/peer_record_actor.rs`: 110, 113, 127, 131, 153, 180, 202, 216, 220, 274-276, 282-284, 286-288, 331-333, 343
-- `apps/switchboard/src/peer_store.rs`: 45-46, 48, 50, 95, 131, 137-141, 143, 145, 151-152, 190, 195, 197, 217-220, 222, 224, 226
+- `apps/switchboard/src/peer_store.rs`: 95, 131, 137-141, 143, 145, 151-152, 190, 195, 197, 217-220, 222, 224, 226
 
 ## ACL uncovered classification
 
@@ -73,7 +73,6 @@ Every uncovered ACL line must be classified as `unreachable`,
 |---|---|---|---|
 | `apps/switchboard/src/access.rs` | 54 | gap | Telemetry FromStr arm has no aggregate caller; documents use serde |
 | `apps/switchboard/src/access.rs` | 243 | gap | in-memory constructor grant insertion is only reached by embedder/test combinations outside the aggregate lanes |
-| `apps/switchboard/src/access.rs` | 262-264 | test-only | authority_trace accessor is exercised by peering_trace, which is outside the aggregate coverage lanes |
 | `apps/switchboard/src/access.rs` | 282-297 | test-only | duplicate() is exercised by the peering BFS adapter, which is outside the aggregate coverage lanes |
 | `apps/switchboard/src/access.rs` | 517 | unreachable | u64 revision exhaustion after checked_add is not reachable in a test |
 | `apps/switchboard/src/access.rs` | 546 | gap | staging-file AlreadyExists retry is not fault-injected |
@@ -81,21 +80,21 @@ Every uncovered ACL line must be classified as `unreachable`,
 | `apps/switchboard/src/access.rs` | 559 | test-only | child-process crash-before-rename failpoint |
 | `apps/switchboard/src/access.rs` | 569 | test-only | child-process crash-after-rename failpoint |
 | `apps/switchboard/src/access.rs` | 573-575 | gap | directory-sync failure is not fault-injected; the success path is covered |
-| `apps/switchboard/src/access.rs` | 631 | unreachable | the watch sender lives in the watcher's own Access handle, so changed() cannot fail |
-| `apps/switchboard/src/access.rs` | 666-681 | test-only | fuzz-feature document entry point is exercised by the separate cargo-fuzz lane |
-| `apps/switchboard/src/access.rs` | 721-722 | test-only | power-loss child exits only inside the crash-test child process |
-| `apps/switchboard/src/access.rs` | 770 | test-only | assertion failure branch of the seed-ceiling test |
-| `apps/switchboard/src/access.rs` | 1138 | test-only | test assertion closure is not evaluated when no staging files exist |
-| `apps/switchboard/src/access.rs` | 1174-1187 | test-only | crash-child body runs only when SWITCHBOARD_ACL_CRASH_DIR is set |
-| `apps/switchboard/src/access.rs` | 1455 | test-only | test failure branch for a missing label corpus |
-| `apps/switchboard/src/admin.rs` | 133 | gap | admin revoke success path is not generated by the aggregate admin language |
-| `apps/switchboard/src/admin.rs` | 141 | gap | admin response serialization error branch is not fault-injected |
-| `apps/switchboard/src/admin.rs` | 171-172 | gap | seed list overflow branch is not exercised; the grant list cap is |
-| `apps/switchboard/src/admin.rs` | 261-262 | gap | revoke usage error path is not in the admin language |
-| `apps/switchboard/src/admin.rs` | 267 | gap | missing revoke option value error path is not in the admin language |
-| `apps/switchboard/src/admin.rs` | 269 | gap | revoke --caps parse path is not in the aggregate admin language |
-| `apps/switchboard/src/admin.rs` | 278-279 | gap | drop usage error path is not in the admin language |
-| `apps/switchboard/src/admin.rs` | 351 | test-only | assertion message is not evaluated when the malformed-envelope test passes |
+| `apps/switchboard/src/access.rs` | 647 | unreachable | the watch sender lives in the watcher's own Access handle, so changed() cannot fail |
+| `apps/switchboard/src/access.rs` | 682-697 | test-only | fuzz-feature document entry point is exercised by the separate cargo-fuzz lane |
+| `apps/switchboard/src/access.rs` | 737-738 | test-only | power-loss child exits only inside the crash-test child process |
+| `apps/switchboard/src/access.rs` | 786 | test-only | assertion failure branch of the seed-ceiling test |
+| `apps/switchboard/src/access.rs` | 1154 | test-only | test assertion closure is not evaluated when no staging files exist |
+| `apps/switchboard/src/access.rs` | 1190-1203 | test-only | crash-child body runs only when SWITCHBOARD_ACL_CRASH_DIR is set |
+| `apps/switchboard/src/access.rs` | 1471 | test-only | test failure branch for a missing label corpus |
+| `apps/switchboard/src/admin.rs` | 137 | gap | admin revoke success path is not generated by the aggregate admin language |
+| `apps/switchboard/src/admin.rs` | 149 | gap | admin response serialization error branch is not fault-injected |
+| `apps/switchboard/src/admin.rs` | 179-180 | gap | seed list overflow branch is not exercised; the grant list cap is |
+| `apps/switchboard/src/admin.rs` | 269-270 | gap | revoke usage error path is not in the admin language |
+| `apps/switchboard/src/admin.rs` | 275 | gap | missing revoke option value error path is not in the admin language |
+| `apps/switchboard/src/admin.rs` | 277 | gap | revoke --caps parse path is not in the aggregate admin language |
+| `apps/switchboard/src/admin.rs` | 286-287 | gap | drop usage error path is not in the admin language |
+| `apps/switchboard/src/admin.rs` | 359 | test-only | assertion message is not evaluated when the malformed-envelope test passes |
 | `apps/switchboard/src/bootstrap.rs` | 40-45 | gap | bootstrap read-error context is not exercised by a missing/unreadable config test |
 | `apps/switchboard/src/bootstrap.rs` | 74-77 | unreachable | current_exe and its parent are always available on supported hosts |
 | `apps/switchboard/src/bootstrap.rs` | 109-110 | test-only | assertion failure branch of the seed-ceiling test |
@@ -107,15 +106,15 @@ Unclassified ACL uncovered lines: none.
 
 | Surface | Lines | Branches |
 |---|---|---|
-| `apps/switchboard/src/access.rs` | -0.0 | -0.0 |
-| `apps/switchboard/src/admin.rs` | -0.0 | -0.0 |
+| `apps/switchboard/src/access.rs` | +0.3 | +1.7 |
+| `apps/switchboard/src/admin.rs` | +0.1 | +0.5 |
 | `apps/switchboard/src/bootstrap.rs` | +0.0 | +0.0 |
-| `apps/switchboard/src/remote_shell.rs` | +0.0 | +1.5 |
+| `apps/switchboard/src/remote_shell.rs` | +1.7 | +0.3 |
 | `apps/switchboard/src/file_copy.rs` | +0.0 | +0.0 |
-| `apps/switchboard/src/telemetry_access.rs` | -0.0 | -0.0 |
-| `crates/distribution/src/peer_record.rs` | +0.0 | +0.0 |
+| `apps/switchboard/src/telemetry_access.rs` | +0.7 | +5.6 |
+| `crates/distribution/src/peer_record.rs` | +7.1 | +8.3 |
 | `crates/distribution/src/peer_record_actor.rs` | -0.0 | -0.0 |
-| `apps/switchboard/src/peer_store.rs` | +0.0 | +0.0 |
+| `apps/switchboard/src/peer_store.rs` | +5.7 | +5.0 |
 
 ## Oracle surface (model-oracle conformance)
 
@@ -125,7 +124,34 @@ enforces every row marked `target` or `ratchet`; the nightly job
 enforces the `nightly` mutation row. `pending` rows are target work and
 are not claimed as met.
 
-Oracle metrics were not generated; run `oracle-metrics.sh --write`.
+| Metric | Current | Target | Gate | Status |
+|---|---:|---:|---|---|
+| Model event constructors | 24 | 24 | target | met |
+| Rust event constructors | 24 | 24 | target | met |
+| Rust constructor table length | 24 | 24 | target | met |
+| Conformance corpus cases | 24 | 24 | target | met |
+| Random generator action kinds | 24 | 24 | target | met |
+| Retained constructor kinds | 24 | 24 | target | met |
+| ACL generator action kinds | 27 | 27 | external | external |
+| ACL quotient closure at the declared bound | yes | yes | external | external |
+| ACL quotient invariant failures | 0 | 0 | external | external |
+| Larger ACL bound attempt refuses closure | no | no | external | external |
+| Generated corpus produced | yes | yes | target | met |
+| Full canonical state per step | yes | yes | target | met |
+| BFS transition edges replayed in Rust | 3198 | 3198 | ratchet | ratchet |
+| Finite BFS closure | yes | yes | external | external |
+| Bounded core equivalence (Lean total table) | yes | yes | target | met |
+| Total transition rows replayed through the core | 7560 | 7560 | ratchet | ratchet |
+| Core gate predicates shared with production | 3 | 3 | target | met |
+| Connection/stream/session table in production | yes | yes | target | met |
+| Failing case minimized with a Lean trace per candidate | yes | yes | nightly | nightly gate |
+| Critical mutant kill score | — | 100 | nightly | nightly gate |
+| Production trace mismatches | 0 | 0 | target | met |
+| Production lifecycle trace mismatches | 0 | 0 | target | met |
+| Generated event schema and exhaustive handlers | yes | yes | target | met |
+| Equal-revision oracle differential | 0 | 0 | target | met |
+| Modeled-surface coverage ratchet | yes | yes | external | external |
+| Scope claim enforced | yes | yes | target | met |
 
 
 ## Adapter and oracle matrix
@@ -133,26 +159,30 @@ Oracle metrics were not generated; run `oracle-metrics.sh --write`.
 | Model action | Evidence |
 |---|---|
 | `grant` / `revoke` / `drop` | `peering_oracle` authority cases; ACL unit tests; `admin` language |
-| `connect` / `openStream` / `startStream` | `peering_oracle` stream cases; request, dispatch, and target gates; shell dispatch tests |
-| `startSession` / `effectSession` / `cancelSession` | `peering_oracle` session cases; shell-only session gate |
+| `connect` / `openStream` / `startStream` | `peering_oracle` stream cases; production `Authority` accept/stream leases; request, dispatch, and target gates |
+| `startSession` / `effectSession` / `cancelSession` | `peering_oracle` session cases; production shell session leases; shell-only session gate |
 | `gossip` / `snapshot` / `announce` / `resign` | record unit tests; record oracle cases; fuzz corpus |
 | `restart` / `aclChange` | ACL restart, cache reload, and revocation tests |
 | `nameRemember` / `nameForget` | names fuzz language; non-authority frame models |
 | real `Access` authority trace | `peering_trace`; `trace-report.json`; zero mismatches gated |
+| production lifecycle trace | `peering_trace` drives `Authority` transitions, replays through `ReplayMain.lean`; `lifecycle_mismatches` gated |
 | exact record map | `peering_record_map`; `MapDiffMain.lean`; zero mismatches gated |
+| bounded core equivalence | `peering_core`; `CoreTable.lean`; `core-report.json`; zero mismatches gated |
 
 ## Classification
 
 - `modeled`: part of the peering authority contract and ratcheted.
-- `integration-only`: exercised only by the supervised-VM test lane.
+- `in-process`: machine accept/deny/error harness; the supervised-VM test remains ignored.
 - `test-only`: OS service, process containment, or platform branches unavailable to this test target.
 - `unreachable`: rejection paths guarded by an earlier validation in the same function.
 
 ## Known gaps
 
-- `machine/server.rs` is integration-only: the `machine` test is ignored
-  without a supervised isolated VM and contributes no local profile.
-- `remote_shell.rs` OS containment branches are test-only on this host.
+- `machine/server.rs` accept/dispatch loop is exercised by the
+  in-process machine-feature unit harness (accept, deny, malformed,
+  wrong-member); the supervised-VM test remains ignored (G4 bounded).
+- `remote_shell.rs` OS containment branches are test-only on this host;
+  `PLATFORM.md` states the Linux-only containment boundary (G10).
 - `peer_record_actor.rs` runtime paths are exercised by the live
   `records_actor` campaign (snapshot, announce, flood, resign).
 

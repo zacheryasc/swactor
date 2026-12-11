@@ -36,7 +36,7 @@ use crate::protocol::{
     session_reader, write_frame, write_wire,
 };
 use switchboard::access::{Access, Capability};
-use switchboard::authority;
+use switchboard::authority::{self, Authority, StreamLease};
 
 #[cfg(not(test))]
 use timing::{Role, StartupSpan, Timings, selected_path};
@@ -73,6 +73,9 @@ pub struct Service {
     #[cfg(not(test))]
     pub membership: Membership,
     pub access: Access,
+    /// Production authority shared by every service. `None` only in the
+    /// in-process test fixtures, which drive the pure gate predicates.
+    pub authority: Option<Arc<Authority>>,
     #[cfg(not(test))]
     pub peer_map: distribution::peer_record_actor::PeerMap,
     #[cfg(not(test))]
@@ -107,13 +110,20 @@ impl Service {
                 .flat_map(|alpn| self.driver.drain_accepted_for_alpn(alpn));
             for (peer, connection) in accepted {
                 // Transport admission is a prerequisite, never a capability.
-                let Some(authorization) = self
-                    .access
-                    .authorize_connection(&PublicKey::from_bytes(&peer.0)?, None)
+                // The shared authority records the connection and owns the
+                // lifecycle slot the request path keys streams against.
+                let authority = self
+                    .authority
+                    .as_ref()
+                    .context("production shell service has no authority")?
+                    .clone();
+                let Some(authorization) =
+                    authority.authorize_connection(&PublicKey::from_bytes(&peer.0)?, None)
                 else {
                     connection.close(1u32.into(), b"admission denied");
                     continue;
                 };
+                let conn_slot = authorization.connection_id();
                 authorization.spawn(&self.tasks, connection.clone());
                 let service = self.clone();
                 let registration = self.driver.transport_observer().register(&connection);
@@ -124,10 +134,12 @@ impl Service {
                         let connection = connection.clone();
                         service.tasks.clone().spawn(async move {
                             #[cfg(target_os = "linux")]
-                            let result = service.request(&connection, &mut recv, &mut send).await;
+                            let result = service
+                                .request(conn_slot, &connection, &mut recv, &mut send)
+                                .await;
                             #[cfg(not(target_os = "linux"))]
                             let result = tokio::select! {
-                                result = service.request(&connection, &mut recv, &mut send) => result,
+                                result = service.request(conn_slot, &connection, &mut recv, &mut send) => result,
                                 _ = connection.closed() => return,
                             };
                             if let Err(error) = result {
@@ -156,17 +168,28 @@ impl Service {
 
     pub(crate) async fn request(
         &self,
+        #[cfg(not(test))] conn_slot: u32,
         #[cfg(not(test))] connection: &Connection,
         #[cfg(not(test))] recv: &mut RecvStream,
         #[cfg(not(test))] send: &mut SendStream,
         #[cfg(test)] recv: &mut (impl AsyncRead + Unpin),
         #[cfg(test)] send: &mut impl ShellWire,
+        #[cfg(test)] conn_slot: u32,
         #[cfg(test)] peer: &PublicKey,
     ) -> Result<()> {
         #[cfg(not(test))]
         let peer = connection.remote_id();
         #[cfg(test)]
         let peer = *peer;
+        #[cfg(not(test))]
+        let node_authority = self
+            .authority
+            .as_ref()
+            .context("production shell service has no authority")?
+            .clone();
+        #[cfg(test)]
+        let node_authority = self.authority.clone();
+        let mut stream_lease: Option<StreamLease> = None;
         let mut request = self
             .clock
             .timeout(Duration::from_secs(10), read_frame(recv))
@@ -178,6 +201,9 @@ impl Service {
         if let Frame::SessionId(id) = request {
             // Check before echoing anything: an unauthorized peer must not
             // receive an application response on a denied stream.
+            // A session-id pre-negotiation is a permission probe, not a
+            // stream: the real shell/copy stream is opened only once the
+            // request type is known.
             if !authority::stream_allowed(&self.access, &peer, Capability::Shell, true) {
                 #[cfg(not(test))]
                 connection.close(1u32.into(), b"unauthorized: shell capability required");
@@ -195,19 +221,42 @@ impl Service {
                 .map_err(|_| anyhow::anyhow!("session request timed out"))??
                 .context("session request closed")?;
         }
-        if matches!(&request, Frame::CopyPut { .. } | Frame::CopyGet { .. })
-            && !authority::stream_allowed(&self.access, &peer, Capability::Copy, true)
-        {
+        if matches!(&request, Frame::CopyPut { .. } | Frame::CopyGet { .. }) {
             #[cfg(not(test))]
-            connection.close(1u32.into(), b"unauthorized: copy capability required");
-            return Ok(());
+            let mut lease =
+                node_authority.begin_stream(conn_slot, Capability::Copy, &node_authority.node());
+            #[cfg(test)]
+            let mut lease = node_authority.as_ref().and_then(|authority| {
+                authority.begin_stream(conn_slot, Capability::Copy, &authority.node())
+            });
+            let authorized = match lease.as_mut() {
+                Some(lease) => lease.start(),
+                #[cfg(test)]
+                None => authority::stream_allowed(&self.access, &peer, Capability::Copy, true),
+                #[cfg(not(test))]
+                None => false,
+            };
+            if !authorized {
+                #[cfg(not(test))]
+                connection.close(1u32.into(), b"unauthorized: copy capability required");
+                return Ok(());
+            }
+            stream_lease = lease;
         }
         let (target, size, exec) = match request {
             request @ (Frame::Echo(_) | Frame::Sample { .. }) => {
+                // Telemetry frames can ride the reusable shell transport. The
+                // model has no telemetry stream capability: telemetry is a
+                // connection gate, covered by the dedicated telemetry ALPN and
+                // its production trace. This frame-level re-check is the
+                // declared abstraction in PRODUCTION_MAPPING.md.
                 if !authority::stream_allowed(&self.access, &peer, Capability::Telemetry, true) {
                     #[cfg(not(test))]
                     connection.close(1u32.into(), b"unauthorized: telemetry capability required");
                     return Ok(());
+                }
+                if let Some(lease) = stream_lease.as_ref() {
+                    let _ = lease.effect();
                 }
                 return self.observability.respond(request, recv, send).await;
             }
@@ -221,6 +270,9 @@ impl Service {
                     .copy_slots
                     .try_acquire()
                     .context("file copy capacity exhausted")?;
+                if let Some(lease) = stream_lease.as_ref() {
+                    let _ = lease.effect();
+                }
                 return crate::file_copy::serve(
                     true,
                     &self.driver.listen_addr(),
@@ -244,10 +296,49 @@ impl Service {
             target == self.driver.listen_addr(),
             "shell request targets another node"
         );
-        if !authority::session_allowed(&self.access, &peer, Capability::Shell, true) {
+        #[cfg(not(test))]
+        let shell_stream =
+            node_authority.begin_stream(conn_slot, Capability::Shell, &node_authority.node());
+        #[cfg(test)]
+        let shell_stream = node_authority.as_ref().and_then(|authority| {
+            authority.begin_stream(conn_slot, Capability::Shell, &authority.node())
+        });
+        let shell_authorized = match shell_stream.as_ref() {
+            Some(lease) => lease.start(),
+            #[cfg(test)]
+            None => authority::stream_allowed(&self.access, &peer, Capability::Shell, true),
+            #[cfg(not(test))]
+            None => false,
+        };
+        if !shell_authorized {
             #[cfg(not(test))]
             connection.close(1u32.into(), b"unauthorized: shell capability required");
             return Ok(());
+        }
+        #[cfg(not(test))]
+        let session_lease =
+            node_authority.begin_session(peer, Capability::Shell, &node_authority.node());
+        #[cfg(test)]
+        let session_lease = node_authority.as_ref().and_then(|authority| {
+            authority.begin_session(peer, Capability::Shell, &authority.node())
+        });
+        let session_authorized = match session_lease.as_ref() {
+            Some(_) => true,
+            #[cfg(test)]
+            None => authority::session_allowed(&self.access, &peer, Capability::Shell, true),
+            #[cfg(not(test))]
+            None => false,
+        };
+        if !session_authorized {
+            #[cfg(not(test))]
+            connection.close(1u32.into(), b"unauthorized: shell capability required");
+            return Ok(());
+        }
+        if let Some(lease) = session_lease.as_ref() {
+            let _ = lease.effect();
+        }
+        if let Some(stream) = shell_stream.as_ref() {
+            let _ = stream.effect();
         }
         let spec = match exec {
             Some((command, args)) => ProcessSpec {
@@ -496,15 +587,23 @@ impl Service {
                         return Ok(());
                     }
                     Frame::Admin(bytes) => {
-                        let access = self.access.clone();
+                        let authority = self
+                            .authority
+                            .as_ref()
+                            .context("production shell service has no authority")?
+                            .clone();
                         let peer_map = self.peer_map.clone();
                         let name = self.name.clone();
                         let (done, receive) = tokio::sync::oneshot::channel();
                         self.clock
                             .blocking_work_sender()
                             .submit(Box::new(move || {
-                                let _ = done
-                                    .send(crate::admin::handle(&access, &peer_map, &name, &bytes));
+                                let _ = done.send(crate::admin::handle(
+                                    &authority,
+                                    &peer_map,
+                                    &name,
+                                    &bytes,
+                                ));
                             }))
                             .map_err(|_| anyhow::anyhow!("node engine stopped before admin command"))?;
                         let response = receive
@@ -1125,6 +1224,7 @@ mod tests {
     use swactor::runtime::RuntimeParts;
     use swactor_engine::{Engine, TokioBackend, TokioConfig};
     use switchboard::access::Capability;
+    use switchboard::authority_trace::AuthorityEvent;
     use tokio::io::AsyncWriteExt;
 
     const CHILD: &str = "SWITCHBOARD_SHELL_TEST_CHILD";
@@ -1191,12 +1291,199 @@ mod tests {
             ),
             driver,
             access,
+            authority: None,
             name: "test".to_owned(),
             shell: String::new(),
         });
         crate::test_support::run(tasks, async move {
             test(service.clone()).await;
             service.driver.close().await;
+        });
+    }
+
+    macro_rules! run_traced {
+        ($test:expr) => {{
+            let parts = RuntimeParts::new(Default::default());
+            let engine = Engine::new(
+                parts,
+                TokioBackend::new(TokioConfig {
+                    worker_threads: 2,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            run_traced(&engine, engine.task_spawner(), $test);
+        }};
+    }
+
+    fn run_traced<F: Future<Output = ()> + Send + 'static>(
+        engine: &Engine,
+        tasks: TaskSpawner,
+        test: impl FnOnce(Arc<Service>, Arc<Authority>) -> F + Send + 'static,
+    ) {
+        let driver = Arc::new(
+            IrohDriver::with_engine(
+                tasks.clone(),
+                engine.handle(),
+                iroh_driver::IrohDriverConfig {
+                    secret_key: None,
+                    relay_mode: iroh::RelayMode::Disabled,
+                    bind_port: None,
+                    node: Default::default(),
+                    peer_auth: None,
+                    additional_alpns: Vec::new(),
+                },
+            )
+            .unwrap(),
+        );
+        let node = iroh::PublicKey::from_bytes(&driver.node_id().0).unwrap();
+        let access = switchboard::access::Access::in_memory(
+            node,
+            [(
+                caller(),
+                std::collections::BTreeSet::from([switchboard::access::Capability::Shell]),
+            )],
+        );
+        let authority = Arc::new(Authority::from_access(access.clone()));
+        let service = Arc::new(Service {
+            clock: engine.handle(),
+            observability: Observability::new(
+                driver.clone(),
+                engine.handle(),
+                tasks.clone(),
+                access,
+            ),
+            driver,
+            access: authority.access().clone(),
+            authority: Some(authority.clone()),
+            name: "test".to_owned(),
+            shell: String::new(),
+        });
+        crate::test_support::run(tasks, async move {
+            test(service.clone(), authority).await;
+            service.driver.close().await;
+        });
+    }
+
+    #[test]
+    fn traced_dispatch_records_copy_and_shell_lifecycle() {
+        run_traced!(|service, authority| async move {
+            assert!(authority.connect(1, caller(), None));
+            let trace = service.access.authority_trace();
+
+            // Denied copy: the request reaches the service, not a bare predicate.
+            let mut denied = Vec::new();
+            write_frame(
+                &mut denied,
+                &Frame::CopyPut {
+                    target: service.driver.listen_addr(),
+                    path: "/tmp/denied".to_owned(),
+                    name: "denied".to_owned(),
+                    bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+            trace.begin();
+            let mut output = Vec::new();
+            service
+                .request(&mut denied.as_slice(), &mut output, 1, &caller())
+                .await
+                .unwrap();
+            let events = trace.events();
+            assert!(events.iter().any(|event| matches!(
+                event,
+                AuthorityEvent::OpenStream {
+                    accepted: false,
+                    ..
+                }
+            )));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AuthorityEvent::StartStream { .. }))
+            );
+
+            // Accepted copy: open, start, effect are recorded from dispatch.
+            authority
+                .grant(
+                    caller(),
+                    Some(BTreeSet::from([Capability::Shell, Capability::Copy])),
+                    None,
+                )
+                .unwrap();
+            let mut accepted = Vec::new();
+            write_frame(
+                &mut accepted,
+                &Frame::CopyPut {
+                    target: service.driver.listen_addr(),
+                    path: "/tmp/accepted".to_owned(),
+                    name: "accepted".to_owned(),
+                    bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+            trace.begin();
+            let mut output = Vec::new();
+            let _ = service
+                .request(&mut accepted.as_slice(), &mut output, 1, &caller())
+                .await;
+            let events = trace.events();
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AuthorityEvent::OpenStream { accepted: true, .. }
+                )),
+                "missing open lifecycle event: {events:?}"
+            );
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AuthorityEvent::StartStream { accepted: true, .. }
+                )),
+                "missing start lifecycle event: {events:?}"
+            );
+            // Accepted shell: stream and session transitions are recorded
+            // before the (deliberately empty) shell command fails.
+            let mut shell = Vec::new();
+            write_frame(
+                &mut shell,
+                &Frame::Open {
+                    target: service.driver.listen_addr(),
+                },
+            )
+            .await
+            .unwrap();
+            trace.begin();
+            let mut output = Vec::new();
+            let _ = service
+                .request(&mut shell.as_slice(), &mut output, 1, &caller())
+                .await;
+            let events = trace.events();
+            for wanted in [
+                |event: &AuthorityEvent| {
+                    matches!(event, AuthorityEvent::OpenStream { accepted: true, .. })
+                },
+                |event: &AuthorityEvent| {
+                    matches!(event, AuthorityEvent::StartStream { accepted: true, .. })
+                },
+                |event: &AuthorityEvent| {
+                    matches!(event, AuthorityEvent::StartSession { accepted: true, .. })
+                },
+                |event: &AuthorityEvent| {
+                    matches!(event, AuthorityEvent::EffectSession { allowed: true, .. })
+                },
+                |event: &AuthorityEvent| {
+                    matches!(event, AuthorityEvent::EffectStream { allowed: true, .. })
+                },
+            ] {
+                assert!(
+                    events.iter().any(wanted),
+                    "missing session event: {events:?}"
+                );
+            }
         });
     }
 
@@ -1394,7 +1681,7 @@ mod tests {
             .unwrap();
             let mut output = Vec::new();
             service
-                .request(&mut request.as_slice(), &mut output, &caller())
+                .request(&mut request.as_slice(), &mut output, 0, &caller())
                 .await
                 .unwrap();
             assert!(output.is_empty(), "denied request produced a response");
@@ -1429,7 +1716,7 @@ mod tests {
                 let mut output = Vec::new();
                 assert!(
                     service
-                        .request(&mut bytes.as_slice(), &mut output, &caller())
+                        .request(&mut bytes.as_slice(), &mut output, 0, &caller())
                         .await
                         .is_err()
                 );

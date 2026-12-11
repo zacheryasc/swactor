@@ -1,8 +1,10 @@
 //! Production authority trace capture for Lean replay.
 //!
-//! The trace is deliberately decision-level: ACL mutations and the allow/admit
-//! predicates that drive service gates. It is disabled by default and has one
-//! atomic check per decision when disabled.
+//! The trace is deliberately decision-level: ACL mutations, the allow/admit
+//! predicates that drive service gates, and the production connection/stream/
+//! session transitions. It is disabled by default and has one atomic check per
+//! decision when disabled. Stream completion is not traced (see
+//! `PRODUCTION_MAPPING.md`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -43,6 +45,51 @@ pub enum AuthorityEvent {
         peer: [u8; 32],
         gate: Option<Capability>,
         allowed: bool,
+    },
+    Connect {
+        slot: u32,
+        peer: [u8; 32],
+        gate: Option<Capability>,
+        accepted: bool,
+    },
+    Disconnect {
+        slot: u32,
+    },
+    OpenStream {
+        slot: u32,
+        conn: u32,
+        cap: Capability,
+        target: [u8; 32],
+        accepted: bool,
+    },
+    StartStream {
+        slot: u32,
+        accepted: bool,
+    },
+    EffectStream {
+        slot: u32,
+        allowed: bool,
+    },
+    StartSession {
+        slot: u32,
+        peer: [u8; 32],
+        cap: Capability,
+        target: [u8; 32],
+        accepted: bool,
+    },
+    EffectSession {
+        slot: u32,
+        allowed: bool,
+    },
+    ControlSession {
+        slot: u32,
+        allowed: bool,
+    },
+    CancelSession {
+        slot: u32,
+    },
+    ReleaseSession {
+        slot: u32,
     },
 }
 

@@ -138,6 +138,13 @@ fn sample_id() -> String {
     }
     text
 }
+/// Auxiliary echo/sample connections are measurement-only and re-checked at
+/// the frame owner. They are not shell/copy streams and do not allocate an
+/// authority lifecycle slot (declared abstraction in PRODUCTION_MAPPING.md).
+pub fn auxiliary_allowed(access: &Access, peer: &iroh::PublicKey) -> bool {
+    access.allows(peer, Capability::Telemetry)
+}
+
 impl Observability {
     pub fn register_connection(
         &self,
@@ -478,11 +485,7 @@ impl Observability {
             .map_err(|_| anyhow::anyhow!("sample deadline"))?
     }
     pub fn serve_auxiliary(&self, connection: Connection) {
-        if !self
-            .0
-            .access
-            .allows(&connection.remote_id(), Capability::Telemetry)
-        {
+        if !auxiliary_allowed(&self.0.access, &connection.remote_id()) {
             return;
         }
         let obs = self.clone();

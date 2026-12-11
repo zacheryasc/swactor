@@ -379,7 +379,7 @@ async fn exchange(
         .await
         .expect("queue dispatch request bytes");
     let mut output = Vec::new();
-    let result = service.request(&mut recv, &mut output, &caller()).await;
+    let result = service.request(&mut recv, &mut output, 0, &caller()).await;
     drop(send);
     let mut frames = Vec::new();
     let mut cursor = output.as_slice();

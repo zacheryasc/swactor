@@ -35,7 +35,10 @@ jobs:
           apps/switchboard/verification/peering/bfs-corpus.sh
           PEERING_BFS_CORPUS="$PWD/apps/switchboard/verification/peering/cases/bfs-transitions.txt" \
             cargo test --locked -p switchboard --test peering_bfs
+          apps/switchboard/verification/peering/core-equivalence.sh
           apps/switchboard/verification/peering/fuzz.sh
+          apps/switchboard/verification/peering/shrink.sh --self-test
+          apps/switchboard/verification/peering/oracle-metrics.sh --check --nightly --only fuzz.minimized_regressions
           cargo test --locked -p switchboard --test peering_oracle
           cargo test --locked -p switchboard --test peering_conformance
           cargo test --locked -p switchboard --test peering_record_map

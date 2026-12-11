@@ -20,6 +20,7 @@ use distribution::types::NodeId;
 use iroh::SecretKey;
 use parking_lot::RwLock;
 use switchboard::access::Access;
+use switchboard::authority::Authority;
 
 fn node() -> iroh::PublicKey {
     SecretKey::from_bytes(&[9; 32]).public()
@@ -35,7 +36,8 @@ pub fn admin_request(data: &[u8]) {
         return;
     };
     let map = PeerMap::new(Arc::new(RwLock::new(BTreeMap::new())));
-    let _ = admin::handle(&access, &map, "fuzz", data);
+    let authority = Authority::from_access(access);
+    let _ = admin::handle(&authority, &map, "fuzz", data);
     let Ok(text) = std::str::from_utf8(data) else {
         return;
     };
@@ -46,7 +48,7 @@ pub fn admin_request(data: &[u8]) {
     if let Ok(request) = admin::parse_args(&command, parts)
         && let Ok(encoded) = serde_json::to_vec(&request)
     {
-        let _ = admin::handle(&access, &map, "fuzz", &encoded);
+        let _ = admin::handle(&authority, &map, "fuzz", &encoded);
     }
 }
 

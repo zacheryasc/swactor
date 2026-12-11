@@ -8,6 +8,7 @@ members = [
     "crates/process",
     "crates/process-context",
     "crates/provisioning",
+    "crates/peering-core",
     "crates/distribution",
     "crates/iroh-driver",
     "crates/dashboard",

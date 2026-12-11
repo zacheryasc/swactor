@@ -19,10 +19,17 @@ Three complementary lanes; none replaces the Lean model checking.
   `oracle-metrics.sh --check` gates both the 24 generator branches and the
   24 constructor kinds actually present in the retained Rust corpus.
 - Retention keeps a case when it adds an action, a state signature, or a
-  `(command, resulting-state)` transition. The ACL lane also has a self-tested
-  minimizer; general retained cases are not minimized.
+  `(command, resulting-state)` transition. Every retained candidate is then
+  minimized (`minimizeCandidate`) against its final state and every retained
+  expectation: command units are dropped only when replay still satisfies all
+  observations. `shrink.sh` regenerates the Lean trace for each candidate it
+  tests.
 - The mutation lane checks panic/non-panic invariants, not model-oracle
   mismatches. A surviving authority mutant is not a finding in this lane.
+- `shrink.sh CASE_FILE` delta-debugs a failing case against the shared Lean
+  replay, regenerating the trace for every candidate and writing the minimal
+  case under `cases/regressions/`; `shrink.sh --self-test` proves the reducer on
+  an injected adapter fault. The nightly gate requires the self-test report.
 - `oracle-metrics.sh --check` enforces the target/ratchet rows and reports the
   pending/nightly-only rows; see `COVERAGE.md`. The retained-constructor row
   reads the generated corpus, so run `fuzz.sh` first (as `ci.sh` does).
@@ -60,11 +67,11 @@ surviving mutant:
 |---|---|
 | `records` | `PeerRecord::verify`, `wins_over`, `PeerRecordStore::{merge,insert_local}` |
 | `access` | `State::{allows,is_admitted,authorized_for}`, `Access::{grant,revoke,drop_peer}` |
-| `authority` | shared connection/stream/session/effect/control gates and `revocation_decision` |
+| `authority` | shared connection/stream/session/effect/control gates, production `Lifecycle` transitions, and `revocation_decision` |
 
-The scoped campaign reports 50 killed, 0 survived, and 0 timeouts; the
-test-local `Authority` lifecycle table is outside the mutation filter because
-it is harness state, not a production decision. The script writes
+The scoped campaign reported 50 killed, 0 survived, and 0 timeouts before the
+production `Lifecycle` methods were added to the filter; the nightly job
+re-establishes the score for the wider target. The script writes
 `coverage/mutation-report.json` with killed, survived, and timeout counts.
 `oracle-metrics.sh --nightly --only mutation.kill_score` requires a 100% score. An empty or interrupted report is a failure, not a
 zero-survivor pass. `MUTANTS_TARGET` selects one target for local iteration;

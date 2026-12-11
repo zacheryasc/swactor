@@ -59,6 +59,8 @@ lane lib -p switchboard --lib
 # Lean oracle and generated-corpus adapters.
 lane oracle -p switchboard --test peering_oracle
 lane generated -p switchboard --features fuzz --test peering_generated
+# Machine accept/gate harness: in-process, no supervised VM.
+lane machine -p switchboard --features machine --lib -- machine::server
 # Signed-record and actor-helper unit tests.
 lane distribution -p distribution --lib
 
@@ -67,10 +69,10 @@ cargo llvm-cov --locked -p distribution --lib --branch --no-report >/dev/null
 cargo llvm-cov --locked -p switchboard --features fuzz --lib --bin switchboard \
     --test peering_oracle --test peering_generated --branch --no-report \
     -- --skip concurrency_snapshots_stay_consistent_under_churn --test-threads=1 >/dev/null
-# The machine feature is compiled into the profile, but its integration test is
-# ignored without the supervised VM; machine/server.rs stays integration-only.
-cargo llvm-cov --locked -p switchboard --features machine --test machine \
-    --branch --no-report >/dev/null
+# The machine unit harness runs in-process; the supervised-VM integration test
+# remains ignored.
+cargo llvm-cov --locked -p switchboard --features machine --lib \
+    --branch --no-report -- machine::server >/dev/null
 cargo llvm-cov report --locked -p switchboard -p distribution --json \
     > "$coverage_dir/report.json"
 
@@ -81,6 +83,7 @@ python3 "$peering/coverage.py" \
     --lane "lib=$coverage_dir/lane-lib.json" \
     --lane "oracle=$coverage_dir/lane-oracle.json" \
     --lane "generated=$coverage_dir/lane-generated.json" \
+    --lane "machine=$coverage_dir/lane-machine.json" \
     --lane "distribution=$coverage_dir/lane-distribution.json" \
     --baseline "$baseline" \
     --oracle-metrics "$coverage_dir/oracle-metrics.json" \
