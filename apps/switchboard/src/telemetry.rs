@@ -14,7 +14,6 @@ use distribution::peer_record_actor::PeerMap;
 use distribution::types::MemberState;
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use iroh_driver::{IrohDriver, TELEMETRY_ALPN};
-use serde_json::json;
 use swactor::runtime::Runtime;
 use swactor_engine::{EngineHandle, EngineMetrics, TaskSpawner};
 
@@ -235,10 +234,15 @@ impl NodeTelemetry {
                         live_seq = live_seq.saturating_add(1);
                         let mono = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
                         let pressure = crate::runtime_pressure::snapshot(&metrics.snapshot(), live_seq, mono);
-                        crate::live_publication::publish(pressure, &mut live_drops[0], |bytes| {
-                            producer.submit_bytes(live_channels[0], bytes)
-                        });
+                        if !crate::telemetry_egress::reject(&pressure) {
+                            crate::live_publication::publish(pressure, &mut live_drops[0], |bytes| {
+                                producer.submit_bytes(live_channels[0], bytes)
+                            });
+                        }
                         for (index, (_, record)) in observability.snapshots(live_seq, mono).into_iter().enumerate() {
+                            if crate::telemetry_egress::reject(&record) {
+                                continue;
+                            }
                             crate::live_publication::publish(record, &mut live_drops[index + 1], |bytes| {
                                 producer.submit_bytes(live_channels[index + 1], bytes)
                             });
@@ -254,33 +258,52 @@ impl NodeTelemetry {
                             .copied()
                             .collect();
                         visible.remove(&driver.node_id());
-                        let snapshot = json!({
-                            "name": self.name,
-                            "version": crate::build_info::VERSION,
-                            "git_commit": crate::build_info::COMMIT,
-                            "git_dirty": crate::build_info::DIRTY,
-                            "node_id": driver.listen_addr(),
-                            "relay_url": driver.home_relay_url().as_ref().map(|url| url.as_str()),
-                            "uptime_secs": started.elapsed().as_secs(),
-                            "directory_routes": driver.directory_route_count(),
-                            "peers": visible.iter().map(|id| {
-                                let peer = PublicKey::from_bytes(&id.0).expect("authenticated node identity");
+                        // The node-status projection reads transport, membership, and
+                        // peer-map observations only. Local ACL and names never enter it.
+                        let peers = visible
+                            .iter()
+                            .map(|id| {
+                                let peer = PublicKey::from_bytes(&id.0)
+                                    .expect("authenticated node identity");
                                 let connected = driver.has_active_connection(id);
                                 let record = records.get(id);
-                                json!({
-                                    "node_id": peer.to_string(),
-                                    "admitted": access.is_admitted(&peer),
-                                    "known": record.is_some(),
-                                    "label": record.and_then(|record| record.label.clone()),
-                                    "revision": record.map(|record| record.revision),
-                                    "relay_url": record.and_then(|record| record.relay_url.clone()),
-                                    "connected": connected,
-                                    "membership": if members.get(id) == Some(&MemberState::Alive) { "alive" } else { "offline" },
-                                    "join_phase": statuses.get(id).map(|status| format!("{:?}", status.phase)).unwrap_or_else(|| if connected { "Accepted" } else { "Waiting" }.to_owned()),
-                                })
-                            }).collect::<Vec<_>>()
-                        });
-                        producer.submit_bytes(status, serde_json::to_vec(&snapshot).expect("serialize node status"));
+                                crate::telemetry_egress::PeerStatus {
+                                    node_id: peer.to_string(),
+                                    known: record.is_some(),
+                                    label: record.and_then(|record| record.label.clone()),
+                                    revision: record.map(|record| record.revision),
+                                    relay_url: record.and_then(|record| record.relay_url.clone()),
+                                    connected,
+                                    membership_alive: members.get(id)
+                                        == Some(&MemberState::Alive),
+                                    join_phase: statuses
+                                        .get(id)
+                                        .map(|status| format!("{:?}", status.phase))
+                                        .unwrap_or_else(|| {
+                                            if connected { "Accepted" } else { "Waiting" }
+                                                .to_owned()
+                                        }),
+                                }
+                            })
+                            .collect();
+                        let snapshot = crate::telemetry_egress::node_status(
+                            &crate::telemetry_egress::NodeStatus {
+                                name: self.name.clone(),
+                                version: crate::build_info::VERSION,
+                                git_commit: crate::build_info::COMMIT,
+                                git_dirty: crate::build_info::DIRTY,
+                                node_id: driver.listen_addr(),
+                                relay_url: driver
+                                    .home_relay_url()
+                                    .map(|url| url.as_str().to_owned()),
+                                uptime_secs: started.elapsed().as_secs(),
+                                directory_routes: driver.directory_route_count(),
+                                peers,
+                            },
+                        );
+                        if let Some(bytes) = crate::telemetry_egress::encode_json(&snapshot) {
+                            producer.submit_bytes(status, bytes);
+                        }
                         self.endpoint.tick();
                     }
                 }

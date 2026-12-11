@@ -1,0 +1,142 @@
+name: switchboard peering nightly
+
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: switchboard-peering-nightly
+  cancel-in-progress: false
+
+jobs:
+  long-campaign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust and Lean toolchains
+        run: |
+          rustup show active-toolchain
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+
+      - name: Long peering campaign
+        env:
+          PEERING_FUZZ_ROUNDS: "32"
+          PEERING_FUZZ_CASES: "256"
+          PEERING_FUZZ_STEPS: "64"
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          apps/switchboard/verification/peering/check.sh
+          PEERING_ACL_FULL=1 apps/switchboard/verification/peering/check-bfs.sh
+          PEERING_FUZZ_ROUNDS=4 apps/switchboard/verification/peering/acl-fuzz.sh
+          apps/switchboard/verification/peering/bfs-corpus.sh
+          PEERING_BFS_CORPUS="$PWD/apps/switchboard/verification/peering/cases/bfs-transitions.txt" \
+            cargo test --locked -p switchboard --test peering_bfs
+          apps/switchboard/verification/peering/fuzz.sh
+          cargo test --locked -p switchboard --test peering_oracle
+          cargo test --locked -p switchboard --test peering_conformance
+          cargo test --locked -p switchboard --test peering_record_map
+          cargo test --locked -p switchboard --test peering_trace
+          PEERING_BFS_CORPUS="$PWD/apps/switchboard/verification/peering/cases/bfs-transitions.txt" \
+            apps/switchboard/verification/peering/oracle-metrics.sh --check
+          PEERING_BFS_BOUNDS=3,4,2,2,2 PEERING_BFS_MAX_STATES=500000 \
+            PEERING_BFS_TIMEOUT=900 PEERING_BFS_DIFF_DEPTH=0 \
+            PEERING_BFS_EXPECT_INCOMPLETE=1 \
+            apps/switchboard/verification/peering/check-bfs.sh
+          cargo test --locked -p switchboard --test fleet
+
+  parser-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [acl_document, admin_request, peer_record, frame]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install fuzzing toolchain
+        run: |
+          toolchain=$(rustup show active-toolchain | awk '{print $1}')
+          rustup component add --toolchain "$toolchain" llvm-tools-preview rust-src
+          cargo install cargo-fuzz --locked
+
+      - name: Restore libFuzzer corpus
+        uses: actions/cache@v4
+        with:
+          path: |
+            apps/switchboard/fuzz/corpus/${{ matrix.target }}
+            apps/switchboard/verification/peering/cases/libfuzzer/${{ matrix.target }}
+          key: libfuzzer-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: libfuzzer-${{ matrix.target }}-
+
+      - name: Fuzz ${{ matrix.target }}
+        run: |
+          target=${{ matrix.target }}
+          corpus=apps/switchboard/fuzz/corpus/$target
+          committed=apps/switchboard/verification/peering/cases/libfuzzer/$target
+          artifacts=apps/switchboard/fuzz/artifacts/$target
+          mkdir -p "$corpus" "$committed" "$artifacts"
+          cargo fuzz run --fuzz-dir apps/switchboard/fuzz "$target" \
+            "$committed" "$corpus" -- \
+            -max_total_time=600 -timeout=15 -rss_limit_mb=4096 \
+            -artifact_prefix="$artifacts/"
+
+      - name: Promote crash artifacts
+        if: failure()
+        run: |
+          target=${{ matrix.target }}
+          shopt -s nullglob
+          for artifact in apps/switchboard/fuzz/artifacts/"$target"/{crash,timeout,oom,leak,sig,slow-unit}-*; do
+            apps/switchboard/verification/peering/fuzz-promote.sh "$target" "$artifact" || true
+          done
+
+      - name: Upload corpus and artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfuzzer-${{ matrix.target }}
+          path: |
+            apps/switchboard/verification/peering/cases/libfuzzer/${{ matrix.target }}
+            apps/switchboard/fuzz/artifacts/${{ matrix.target }}
+
+  mutation-campaign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Install mutation tool
+        run: cargo install cargo-mutants --version 27.1.0 --locked
+
+      - name: Install Lean toolchain
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+
+      - name: Generate oracle traces
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          apps/switchboard/verification/peering/check.sh
+
+      - name: Long mutation campaign
+        env:
+          SWITCHBOARD_COMPONENT_FUZZ_MUTATIONS: "10000"
+          SWITCHBOARD_COMPONENT_FUZZ_MUTATION_KINDS: "frames,names,lifecycle,ipc"
+          SWITCHBOARD_PEERING_MUTATIONS: "2000"
+        run: |
+          cargo test --locked -p switchboard --bin switchboard mutation_campaign -- --nocapture
+          cargo test --locked -p switchboard --bin switchboard peering_language_mutations -- --nocapture
+          cargo test --locked -p switchboard --bin switchboard concurrency_ -- --nocapture
+
+      - name: Critical-function mutation score
+        run: apps/switchboard/verification/peering/mutants.sh
+
+      - name: Enforce mutation metric
+        run: apps/switchboard/verification/peering/oracle-metrics.sh --check --nightly --only mutation.kill_score

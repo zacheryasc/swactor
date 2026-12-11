@@ -59,11 +59,13 @@ pub fn serve(
 ) {
     // Every node serves telemetry; the authenticated peer must hold the local
     // `telemetry` capability. Admission alone is not enough.
-    if !access.allows(&connection.remote_id(), Capability::Telemetry) {
+    let Some(authorization) =
+        access.authorize_connection(&connection.remote_id(), Some(Capability::Telemetry))
+    else {
         connection.close(1u32.into(), b"telemetry access required");
         return;
-    }
-    access.spawn_revocation_watch(tasks, connection.clone());
+    };
+    authorization.spawn(tasks, connection.clone());
     let Ok(permit) = pulls.slots.clone().try_acquire_owned() else {
         connection.close(1u32.into(), b"telemetry session limit");
         return;

@@ -1,7 +1,11 @@
 pub mod access;
+pub mod authority;
+pub mod authority_trace;
 pub mod browser_auth;
 #[cfg(feature = "machine")]
 pub mod machine;
 #[cfg(feature = "machine")]
 pub mod machine_control;
+pub mod names;
+pub mod peering_schema;
 pub mod session;

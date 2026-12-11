@@ -1,0 +1,26 @@
+name: switchboard peering verification
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust, coverage, and Lean toolchains
+        run: |
+          rustup show active-toolchain
+          rustup component add llvm-tools-preview
+          cargo install cargo-llvm-cov --version 0.9.4 --locked
+          cargo install cargo-nextest --version 0.9.152 --locked
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+
+      - name: Verify peering
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          apps/switchboard/verification/peering/ci.sh

@@ -1,0 +1,29 @@
+# Record merge histories (symbolic signature tie-break).
+case higher_revision
+record 1 1 5 true
+expect revision 1 1
+record 1 2 5 true
+expect revision 1 2
+record 1 1 6 true
+expect revision 1 2
+expect records 1
+
+case invalid_rejected
+record 1 1 5 false
+expect records 0
+record 1 1 5 true
+expect records 1
+expect revision 1 1
+
+case equal_revision_stable
+record 1 2 5 true
+record 1 2 9 true
+expect revision 1 2
+record 1 2 5 true
+expect revision 1 2
+
+case two_nodes
+record 1 1 1 true
+record 2 4 2 true
+expect records 2
+expect revision 2 4

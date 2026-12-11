@@ -1,0 +1,1 @@
+{"seed":0,"generated":24,"retained":24,"steps":24,"transitions":412,"minimizer_self_test":true,"actions":["revokeFail","denyLoadCorrupt","dropFlood","denyStartupSeeds","drop","grant","startupSeeds","denyDrop","dropFail","restart","disconnect","aclChange","denyGrantLabel","revoke","grantFail","grantKeep","revokeAll","grantLabel","grantFlood","denyGrant","connect"]}

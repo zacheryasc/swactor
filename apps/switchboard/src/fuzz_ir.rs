@@ -22,8 +22,17 @@
 //! telemetry identity remain handoffs to the companion fleet runner. Native
 //! Windows console/ConPTY is unsupported by this unit target.
 
+#[path = "fuzz_ir/access.rs"]
+mod access;
+#[path = "fuzz_ir/admin.rs"]
+mod admin_language;
+#[path = "fuzz_ir/concurrency.rs"]
+mod concurrency;
 #[path = "fuzz_ir/copy.rs"]
 mod copy;
+#[cfg(unix)]
+#[path = "fuzz_ir/dispatch.rs"]
+mod dispatch;
 #[path = "fuzz_ir/frames.rs"]
 mod frames;
 #[cfg(unix)]
@@ -31,11 +40,19 @@ mod frames;
 mod ipc;
 #[path = "fuzz_ir/lifecycle.rs"]
 mod lifecycle;
+#[path = "fuzz_ir/mutation.rs"]
+mod mutation;
 #[path = "fuzz_ir/names.rs"]
 mod names;
+#[path = "fuzz_ir/records.rs"]
+mod records;
+#[path = "fuzz_ir/records_actor.rs"]
+mod records_actor;
 #[cfg(unix)]
 #[path = "fuzz_ir/session.rs"]
 mod session;
+#[path = "fuzz_ir/store.rs"]
+mod store;
 #[path = "fuzz_ir/support.rs"]
 mod support;
 
@@ -47,7 +64,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u32 = 1;
-const GENERATOR_VERSION: u32 = 3;
+const GENERATOR_VERSION: u32 = 4;
 const MAX_CASE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SHRINK_ATTEMPTS: usize = 40;
 const MAX_ADDITIONAL_CASES: u64 = 16;
@@ -90,6 +107,13 @@ enum Program {
     Names(names::Case),
     Lifecycle(lifecycle::Case),
     Copy(copy::Case),
+    Access(access::Case),
+    Records(records::Case),
+    RecordsActor(records_actor::Case),
+    Admin(admin_language::Case),
+    Store(store::Case),
+    #[cfg(unix)]
+    Dispatch(dispatch::Case),
     #[cfg(unix)]
     Session(session::Case),
     #[cfg(unix)]
@@ -103,6 +127,13 @@ enum Observation {
     Names(names::Observation),
     Lifecycle(lifecycle::Observation),
     Copy(copy::Observation),
+    Access(Vec<String>),
+    Records(Vec<String>),
+    RecordsActor(Vec<String>),
+    Admin(Vec<String>),
+    Store(Vec<String>),
+    #[cfg(unix)]
+    Dispatch(Vec<String>),
     #[cfg(unix)]
     Session(session::Observation),
     #[cfg(unix)]
@@ -119,6 +150,13 @@ impl SavedCase {
             Program::Names(case) => case.validate(),
             Program::Lifecycle(case) => case.validate(),
             Program::Copy(case) => case.validate(),
+            Program::Access(case) => case.validate(),
+            Program::Records(case) => case.validate(),
+            Program::RecordsActor(case) => case.validate(),
+            Program::Admin(case) => case.validate(),
+            Program::Store(case) => case.validate(),
+            #[cfg(unix)]
+            Program::Dispatch(case) => case.validate(),
             #[cfg(unix)]
             Program::Session(case) => case.validate(),
             #[cfg(unix)]
@@ -135,6 +173,23 @@ impl SavedCase {
             Program::Names(case) => case.run().map(Observation::Names),
             Program::Lifecycle(case) => case.run().map(Observation::Lifecycle),
             Program::Copy(case) => case.run().map(Observation::Copy),
+            Program::Access(case) => access::run(case)
+                .map(Observation::Access)
+                .map_err(|detail| Failure::new("switchboard.access", detail)),
+            Program::Records(case) => records::run(case)
+                .map(Observation::Records)
+                .map_err(|detail| Failure::new("switchboard.records", detail)),
+            Program::RecordsActor(case) => records_actor::run(case)
+                .map(Observation::RecordsActor)
+                .map_err(|detail| Failure::new("switchboard.records-actor", detail)),
+            Program::Admin(case) => admin_language::run(case)
+                .map(Observation::Admin)
+                .map_err(|detail| Failure::new("switchboard.admin", detail)),
+            Program::Store(case) => store::run(case)
+                .map(Observation::Store)
+                .map_err(|detail| Failure::new("switchboard.store", detail)),
+            #[cfg(unix)]
+            Program::Dispatch(case) => dispatch::run(case).map(Observation::Dispatch),
             #[cfg(unix)]
             Program::Session(case) => case.run().map(Observation::Session),
             #[cfg(unix)]
@@ -177,6 +232,37 @@ impl SavedCase {
                 .reductions()
                 .into_iter()
                 .map(|case| wrap(Program::Copy(case)))
+                .collect(),
+            Program::Access(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Access(case)))
+                .collect(),
+            Program::Records(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Records(case)))
+                .collect(),
+            Program::RecordsActor(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::RecordsActor(case)))
+                .collect(),
+            Program::Admin(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Admin(case)))
+                .collect(),
+            Program::Store(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Store(case)))
+                .collect(),
+            #[cfg(unix)]
+            Program::Dispatch(case) => case
+                .reductions()
+                .into_iter()
+                .map(|case| wrap(Program::Dispatch(case)))
                 .collect(),
             #[cfg(unix)]
             Program::Session(case) => case
@@ -315,6 +401,39 @@ fn build_cases(seed: u64, additional: u64, copy_additional: u64) -> Vec<SavedCas
     for case in copy::generate(seed ^ 0x636f_7079_0001, copy_additional as usize) {
         programs.push(Program::Copy(case));
     }
+    for case in access::seeds() {
+        programs.push(Program::Access(case));
+    }
+    for case in access::generate(seed ^ 0x6163_6365_7373, additional as usize) {
+        programs.push(Program::Access(case));
+    }
+    for case in records::seeds() {
+        programs.push(Program::Records(case));
+    }
+    for case in records::generate(seed ^ 0x7265_636f_7264, additional as usize) {
+        programs.push(Program::Records(case));
+    }
+    for case in records_actor::seeds() {
+        programs.push(Program::RecordsActor(case));
+    }
+    for case in records_actor::generate(seed ^ 0x7265_6361_6374, additional as usize) {
+        programs.push(Program::RecordsActor(case));
+    }
+    for case in admin_language::generate(seed ^ 0x6164_6d69_6e01, additional as usize) {
+        programs.push(Program::Admin(case));
+    }
+    for case in store::generate(seed ^ 0x7374_6f72_6501, additional as usize) {
+        programs.push(Program::Store(case));
+    }
+    #[cfg(unix)]
+    {
+        for case in dispatch::seeds() {
+            programs.push(Program::Dispatch(case));
+        }
+        for case in dispatch::generate(seed ^ 0x6469_7370_6174, additional as usize) {
+            programs.push(Program::Dispatch(case));
+        }
+    }
     #[cfg(unix)]
     {
         for case in session::seeds() {
@@ -379,6 +498,52 @@ impl CampaignCounts {
         }
         Ok(())
     }
+}
+
+#[test]
+fn peering_languages() {
+    for case in access::seeds() {
+        access::run(&case).unwrap_or_else(|error| panic!("access seed {}: {error}", case.seed));
+    }
+    for case in access::generate(7, 4) {
+        access::run(&case)
+            .unwrap_or_else(|error| panic!("access generated {}: {error}", case.seed));
+    }
+    for case in records::seeds() {
+        records::run(&case).unwrap_or_else(|error| panic!("records seed {}: {error}", case.seed));
+    }
+    for case in records::generate(7, 4) {
+        records::run(&case)
+            .unwrap_or_else(|error| panic!("records generated {}: {error}", case.seed));
+    }
+}
+
+#[test]
+fn admin_language_campaign() {
+    for case in admin_language::seeds() {
+        admin_language::run(&case)
+            .unwrap_or_else(|error| panic!("admin seed {}: {error}", case.seed));
+    }
+    for case in admin_language::generate(7, 4) {
+        admin_language::run(&case)
+            .unwrap_or_else(|error| panic!("admin generated {}: {error}", case.seed));
+    }
+}
+
+#[test]
+fn store_language_campaign() {
+    for case in store::seeds() {
+        store::run(&case).unwrap_or_else(|error| panic!("store seed {}: {error}", case.seed));
+    }
+    for case in store::generate(7, 4) {
+        store::run(&case).unwrap_or_else(|error| panic!("store generated {}: {error}", case.seed));
+    }
+}
+
+#[test]
+fn store_persistence_language() {
+    support::install_mint(|engine| engine.task_spawner());
+    store::persistence().unwrap_or_else(|error| panic!("store persistence: {error}"));
 }
 
 #[test]
@@ -682,4 +847,27 @@ fn fuzz_ir_materialized_unsupported_replay_is_not_successful() {
         counts.qualification(false, false).unwrap_err().invariant,
         "unsupported_capability"
     );
+}
+
+#[test]
+fn dispatch_and_actor_languages() {
+    support::install_mint(|engine| engine.task_spawner());
+    for case in records_actor::seeds() {
+        records_actor::run(&case)
+            .unwrap_or_else(|error| panic!("records-actor seed {}: {error}", case.seed));
+    }
+    for case in records_actor::generate(13, 4) {
+        records_actor::run(&case)
+            .unwrap_or_else(|error| panic!("records-actor generated {}: {error}", case.seed));
+    }
+    #[cfg(unix)]
+    for case in dispatch::seeds() {
+        dispatch::run(&case)
+            .unwrap_or_else(|error| panic!("dispatch seed {}: {error:?}", case.seed));
+    }
+    #[cfg(unix)]
+    for case in dispatch::generate(17, 4) {
+        dispatch::run(&case)
+            .unwrap_or_else(|error| panic!("dispatch generated {}: {error:?}", case.seed));
+    }
 }

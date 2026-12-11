@@ -6,3 +6,5 @@ corpus
 
 # environment variables for deployment configurations
 .config/
+# Local agent archive; never part of the source tree.
+.loop/

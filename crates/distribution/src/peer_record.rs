@@ -102,6 +102,32 @@ impl PeerRecord {
         verify(&self.node, &bytes, &self.signature)
     }
 
+    /// Signature bytes as a decimal integer. This is the model's full
+    /// equal-revision tie-break key.
+    pub fn tie_decimal(&self) -> String {
+        let mut digits: Vec<u8> = vec![0];
+        for byte in self.signature.0 {
+            let mut carry = u32::from(byte);
+            for digit in digits.iter_mut() {
+                let value = u32::from(*digit) * 256 + carry;
+                *digit = (value % 10) as u8;
+                carry = value / 10;
+            }
+            while carry > 0 {
+                digits.push((carry % 10) as u8);
+                carry /= 10;
+            }
+        }
+        if digits.iter().all(|digit| *digit == 0) {
+            return "0".to_owned();
+        }
+        digits
+            .iter()
+            .rev()
+            .map(|digit| char::from(b'0' + *digit))
+            .collect()
+    }
+
     fn wins_over(&self, current: &Self) -> bool {
         self.revision > current.revision
             || (self.revision == current.revision && self.signature.0 < current.signature.0)
@@ -140,6 +166,9 @@ impl PeerRecordStore {
         if !record.verify() {
             return false;
         }
+        if !self.records.contains_key(&record.node) && self.records.len() >= MAX_RECORDS {
+            return false;
+        }
         match self.records.get(&record.node) {
             Some(current) if !record.wins_over(current) => false,
             _ => {
@@ -167,18 +196,34 @@ impl PeerRecordStore {
         self.self_record().map(|record| record.revision)
     }
 
+    /// Install the local record only when it advances the revision. A local
+    /// restart or a stale `SetLocal` cannot regress the self revision.
     pub fn insert_local(&mut self, record: PeerRecord) -> bool {
         if record.node != self.self_id || !record.verify() {
             return false;
         }
-        self.records.insert(self.self_id, record);
-        true
+        match self.records.get(&self.self_id) {
+            Some(current) if record.revision <= current.revision => false,
+            _ => {
+                if !self.records.contains_key(&self.self_id)
+                    && self.records.len() >= MAX_RECORDS
+                    && let Some(victim) = self.records.keys().next().copied()
+                {
+                    // Reserve the self record deterministically by evicting the
+                    // lowest node ID; the map ceiling still holds.
+                    self.records.remove(&victim);
+                }
+                self.records.insert(self.self_id, record);
+                true
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::net::{Ipv4Addr, SocketAddr};
 
     #[test]
@@ -201,6 +246,94 @@ mod tests {
         assert!(!tampered.verify());
     }
 
+    fn signed_unchecked(
+        key: &Keypair,
+        version: u8,
+        revision: u64,
+        relay_url: Option<String>,
+        direct_addrs: Vec<SocketAddr>,
+        label: Option<String>,
+    ) -> PeerRecord {
+        let payload = Payload {
+            version,
+            node: key.node_id(),
+            revision,
+            relay_url: &relay_url,
+            direct_addrs: &direct_addrs,
+            label: &label,
+            issued_at_unix_ms: 1,
+        };
+        let bytes = serde_json::to_vec(&payload).expect("payload serializes");
+        PeerRecord {
+            version,
+            node: key.node_id(),
+            revision,
+            relay_url,
+            direct_addrs,
+            label,
+            issued_at_unix_ms: 1,
+            signature: key.sign(&bytes),
+        }
+    }
+
+    #[test]
+    fn verify_rejects_each_bound_even_with_a_matching_signature() {
+        let key = Keypair::generate();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 4433));
+        let at_limit = [
+            signed_unchecked(
+                &key,
+                RECORD_VERSION,
+                1,
+                None,
+                vec![address; MAX_ADDRS],
+                Some("l".repeat(MAX_LABEL)),
+            ),
+            signed_unchecked(
+                &key,
+                RECORD_VERSION,
+                1,
+                Some("r".repeat(MAX_RELAY)),
+                vec![],
+                None,
+            ),
+        ];
+        for record in at_limit {
+            assert!(record.verify());
+        }
+        let cases = [
+            signed_unchecked(&key, RECORD_VERSION + 1, 1, None, vec![], None),
+            signed_unchecked(&key, RECORD_VERSION, 0, None, vec![], None),
+            signed_unchecked(
+                &key,
+                RECORD_VERSION,
+                1,
+                None,
+                vec![address; MAX_ADDRS + 1],
+                None,
+            ),
+            signed_unchecked(
+                &key,
+                RECORD_VERSION,
+                1,
+                None,
+                vec![],
+                Some("l".repeat(MAX_LABEL + 1)),
+            ),
+            signed_unchecked(
+                &key,
+                RECORD_VERSION,
+                1,
+                Some("r".repeat(MAX_RELAY + 1)),
+                vec![],
+                None,
+            ),
+        ];
+        for record in cases {
+            assert!(!record.verify());
+        }
+    }
+
     #[test]
     fn higher_revision_wins_and_equal_revision_is_stable() {
         let a = Keypair::generate();
@@ -217,6 +350,103 @@ mod tests {
         let changed = store.merge(tie);
         assert_eq!(changed, winner);
         assert_eq!(store.get(&peer).unwrap().revision, 2);
+    }
+
+    #[test]
+    fn equal_revision_with_a_larger_tie_loses() {
+        let key = Keypair::generate();
+        let peer = key.node_id();
+        let current = PeerRecord::signed(&key, 2, None, vec![], Some("current".to_owned()), 2);
+        let mut incoming = None;
+        for index in 0..512 {
+            let candidate =
+                PeerRecord::signed(&key, 2, None, vec![], Some(format!("later-{index}")), 2);
+            if candidate.signature.0 > current.signature.0 {
+                incoming = Some(candidate);
+                break;
+            }
+        }
+        let incoming = incoming.expect("a larger equal-revision signature exists");
+        let mut store = PeerRecordStore::new(key.node_id(), [current]);
+        assert!(!store.merge(incoming));
+        assert_eq!(
+            store.get(&peer).expect("current record").label.as_deref(),
+            Some("current")
+        );
+        let duplicate = store.get(&peer).expect("current record").clone();
+        assert!(!store.merge(duplicate));
+    }
+
+    #[test]
+    fn revision_dominates_the_tie_break_in_both_orders() {
+        let key = Keypair::generate();
+        let mut pair = None;
+        for index in 0..512 {
+            let lower =
+                PeerRecord::signed(&key, 1, None, vec![], Some(format!("lower-{index}")), 1);
+            let higher =
+                PeerRecord::signed(&key, 2, None, vec![], Some(format!("higher-{index}")), 2);
+            if lower.signature.0 < higher.signature.0 {
+                pair = Some((lower, higher));
+                break;
+            }
+        }
+        let (lower, higher) = pair.expect("a lower-signature pair exists");
+        let mut high_store = PeerRecordStore::new(key.node_id(), [higher.clone()]);
+        assert!(!high_store.merge(lower.clone()));
+        let mut low_store = PeerRecordStore::new(key.node_id(), [lower]);
+        assert!(low_store.merge(higher));
+    }
+
+    #[test]
+    fn store_caps_new_records_and_self_insert_is_monotone() {
+        let self_key = Keypair::generate();
+        let peer_key = Keypair::generate();
+        let mut store = PeerRecordStore::new(self_key.node_id(), []);
+        let own = PeerRecord::signed(&self_key, 2, None, vec![], None, 1);
+        assert!(store.insert_local(own.clone()));
+        let stale = PeerRecord::signed(&self_key, 1, None, vec![], None, 2);
+        assert!(!store.insert_local(stale));
+        assert_eq!(store.self_revision(), Some(2));
+        for index in 0..MAX_RECORDS {
+            let key = Keypair::from_bytes(&[(index as u8).wrapping_add(1); 32]);
+            let record = PeerRecord::signed(&key, 1, None, vec![], None, 1);
+            store.merge(record);
+        }
+        assert_eq!(store.records().len(), MAX_RECORDS);
+        let extra = PeerRecord::signed(&peer_key, 1, None, vec![], None, 1);
+        assert!(!store.merge(extra));
+        assert_eq!(store.records().len(), MAX_RECORDS);
+
+        // A full map still reserves the local self record.
+        let mut full = PeerRecordStore::new(self_key.node_id(), []);
+        for index in 0..MAX_RECORDS {
+            let key = Keypair::from_bytes(&[(index as u8).wrapping_add(20); 32]);
+            full.merge(PeerRecord::signed(&key, 1, None, vec![], None, 1));
+        }
+        assert_eq!(full.records().len(), MAX_RECORDS);
+        assert!(full.insert_local(PeerRecord::signed(&self_key, 1, None, vec![], None, 1)));
+        assert_eq!(full.records().len(), MAX_RECORDS);
+        assert!(full.self_record().is_some());
+    }
+
+    proptest! {
+        #[test]
+        fn merge_order_is_revision_deterministic(first in 1u64..32, second in 1u64..32) {
+            let key = Keypair::generate();
+            let peer = key.node_id();
+            let self_key = Keypair::generate();
+            let left = PeerRecord::signed(&key, first, None, vec![], Some("left".into()), first);
+            let right = PeerRecord::signed(&key, second, None, vec![], Some("right".into()), second);
+            let mut a = PeerRecordStore::new(self_key.node_id(), []);
+            let mut b = PeerRecordStore::new(self_key.node_id(), []);
+            a.merge(left.clone());
+            a.merge(right.clone());
+            b.merge(right);
+            b.merge(left);
+            prop_assert_eq!(a.get(&peer).map(|record| record.revision), b.get(&peer).map(|record| record.revision));
+            prop_assert_eq!(a.get(&peer).map(|record| record.revision), Some(first.max(second)));
+        }
     }
 
     #[test]

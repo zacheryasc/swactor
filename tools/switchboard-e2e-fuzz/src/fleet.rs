@@ -530,11 +530,13 @@ impl<'a> Fleet<'a> {
         Ok(fleet)
     }
     fn bootstrap(&self) -> Result<()> {
-        let peers: Vec<_> = self
+        let mut peers: Vec<_> = self
             .nodes
             .values()
             .map(|node| node.public.clone())
             .collect();
+        peers.sort();
+        peers.dedup();
         fs::write(
             self.root.join("bootstrap.json"),
             serde_json::to_vec(&serde_json::json!({

@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+#[cfg(test)]
+use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -6,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use iroh::{PublicKey, RelayUrl};
 use serde::Deserialize;
 
-pub const MAX_SEEDS: usize = 64;
+use switchboard::access::MAX_SEEDS;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +62,10 @@ impl Bootstrap {
         for peer in &config.peers {
             ensure!(unique.insert(*peer), "duplicate bootstrap seed peer {peer}");
         }
+        ensure!(
+            config.peers.windows(2).all(|window| window[0] < window[1]),
+            "bootstrap seed peers must be sorted"
+        );
         Ok(config)
     }
 
@@ -70,5 +76,62 @@ impl Bootstrap {
             .parent()
             .context("executable has no parent directory")?
             .join("bootstrap.json"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    fn key(byte: u8) -> PublicKey {
+        SecretKey::from_bytes(&[byte; 32]).public()
+    }
+
+    #[test]
+    fn seed_ceiling_is_64() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bootstrap.json");
+        let write = |peers: &[PublicKey]| {
+            let peers: Vec<String> = peers.iter().map(|peer| format!("\"{peer}\"")).collect();
+            fs::write(
+                &path,
+                format!(r#"{{"version":2,"peers":[{}]}}"#, peers.join(",")),
+            )
+            .unwrap();
+        };
+        let mut seeds: Vec<PublicKey> = (1..=65).map(key).collect();
+        seeds.sort();
+        write(&seeds);
+        assert!(Bootstrap::load(&path).is_err(), "65 seeds must be refused");
+        seeds.truncate(MAX_SEEDS);
+        write(&seeds);
+        if let Err(error) = Bootstrap::load(&path) {
+            panic!("64 seeds rejected: {error:#}");
+        }
+    }
+
+    #[test]
+    fn seeds_must_be_unique_and_sorted() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bootstrap.json");
+        let write = |peers: &[PublicKey]| {
+            let peers: Vec<String> = peers.iter().map(|peer| format!("\"{peer}\"")).collect();
+            fs::write(
+                &path,
+                format!(r#"{{"version":2,"peers":[{}]}}"#, peers.join(",")),
+            )
+            .unwrap();
+        };
+        let mut sorted = vec![key(1), key(2)];
+        sorted.sort();
+        let mut unsorted = sorted.clone();
+        unsorted.reverse();
+        write(&unsorted);
+        assert!(Bootstrap::load(&path).is_err());
+        write(&sorted);
+        if let Err(error) = Bootstrap::load(&path) {
+            panic!("sorted bootstrap rejected: {error:#}");
+        }
     }
 }

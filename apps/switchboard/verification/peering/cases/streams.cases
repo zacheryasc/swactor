@@ -1,0 +1,65 @@
+# Stream dispatch and target histories.
+case shell_stream
+grant 1 shell
+connect 0 1 none
+expect admitted 1 true
+open 0 0 shell node
+expect stream 0 open
+start 0
+expect stream 0 active
+expect stream_granted 0 true
+effect 0
+expect stream 0 active
+
+case copy_denied_without_copy
+grant 1 shell
+connect 0 1 none
+denyOpen 0 0 copy node
+
+case wrong_target
+grant 1 shell
+connect 0 1 none
+denyOpen 0 0 shell wrong
+
+case sibling_streams
+grant 1 shell,copy
+connect 0 1 none
+open 0 0 shell node
+open 1 0 copy node
+start 0
+expect stream 0 active
+start 1
+expect stream 1 active
+
+case telemetry_connection_gate
+grant 1 telemetry
+connect 0 1 telemetry
+expect admitted 1 true
+grant 1 shell
+disconnect 0
+connect 1 1 shell
+expect admitted 1 true
+
+case machine_denied_without_gate
+grant 1 shell
+denyConnect 0 1 machine
+connect 0 1 none
+expect admitted 1 true
+
+case session_lifecycle
+grant 1 shell
+startSession 0 1 shell node
+expect session 0 live
+expect session_granted 0 true
+effectSession 0
+expect session 0 live
+cancelSession 0
+expect session 0 cancelled
+
+case session_requires_shell
+grant 1 telemetry
+denyStartSession 0 1 telemetry node
+
+case session_wrong_target
+grant 1 shell
+denyStartSession 0 1 shell wrong

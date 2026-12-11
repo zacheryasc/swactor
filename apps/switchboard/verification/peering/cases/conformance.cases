@@ -1,0 +1,145 @@
+# One case per Spec.Event constructor. Replayed by Lean (Replay.lean) and by
+# the Rust adapter (tests/peering_conformance.rs) against the real ACL,
+# PeerRecordStore, NameBindings, and stream/session gate predicates.
+
+case event_grant
+grant 1 shell
+expect allow 1 shell true
+expect admitted 1 true
+
+case event_revoke
+grant 1 shell,copy
+revoke 1 shell
+expect allow 1 shell false
+expect allow 1 copy true
+expect admitted 1 true
+
+case event_drop
+grant 1 shell
+drop 1
+expect allow 1 shell false
+expect admitted 1 false
+
+case event_restart
+grant 1 shell
+restart
+expect allow 1 shell true
+expect admitted 1 true
+
+case event_load_corrupt
+denyLoadCorrupt
+
+case event_connect
+grant 1 telemetry
+connect 0 1 telemetry
+expect conn 0 true
+
+case event_disconnect
+grant 1 shell
+connect 0 1 none
+open 0 0 shell node
+disconnect 0
+expect conn 0 false
+expect stream 0 cancelled
+
+case event_open_stream
+grant 1 copy
+connect 0 1 none
+open 0 0 copy node
+expect stream 0 open
+expect stream_granted 0 false
+
+case event_start_stream
+grant 1 shell
+connect 0 1 none
+open 0 0 shell node
+start 0
+expect stream 0 active
+expect stream_granted 0 true
+
+case event_effect_stream
+grant 1 shell
+connect 0 1 none
+open 0 0 shell node
+start 0
+effect 0
+expect stream 0 active
+
+case event_start_session
+grant 1 shell
+startSession 0 1 shell node
+expect session 0 live
+expect session_granted 0 true
+
+case event_effect_session
+grant 1 shell
+startSession 0 1 shell node
+effectSession 0
+expect session 0 live
+
+case event_control_session
+grant 1 shell
+startSession 0 1 shell node
+controlSession 0
+expect session 0 live
+expect session_granted 0 true
+
+case event_cancel_session
+grant 1 shell
+startSession 0 1 shell node
+cancelSession 0
+expect session 0 cancelled
+
+case event_release_session
+grant 1 shell
+startSession 0 1 shell node
+denyReleaseSession 0
+expect session 0 live
+
+case event_gossip
+gossip 1 2 true
+expect records 2
+expect revision 1 1
+expect rate 1 2
+
+case event_snapshot
+snapshot 2 2 128
+expect records 2
+expect admitted 2 false
+
+case event_announce
+announce 1 3 true
+expect records 1
+expect revision 1 3
+
+case event_resign
+record 9 1 0 true
+resign 1 true
+expect revision 9 2
+
+case event_tick
+gossip 1 1 true
+expect rate 1 1
+tick 1
+expect rate 1 0
+
+case event_acl_change
+grant 1 telemetry
+connect 0 1 telemetry
+aclChange
+expect conn 0 true
+
+case event_name_remember
+nameRemember alice 1
+expect name alice 1
+
+case event_name_forget
+nameRemember alice 1
+nameForget alice
+expect name alice -
+
+case event_describe
+grant 1 shell
+describe 1
+denyDescribe 2
+expect admitted 2 false
