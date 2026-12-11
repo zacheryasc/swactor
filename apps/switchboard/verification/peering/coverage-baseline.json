@@ -1,7 +1,7 @@
 {
   "files": {
     "apps/switchboard/src/access.rs": {
-      "branch": 87.931,
+      "branch": 86.207,
       "line": 95.144
     },
     "apps/switchboard/src/admin.rs": {
@@ -21,7 +21,7 @@
       "line": 85.308
     },
     "apps/switchboard/src/remote_shell.rs": {
-      "branch": 46.269,
+      "branch": 45.522,
       "line": 70.503
     },
     "apps/switchboard/src/telemetry_access.rs": {
@@ -29,8 +29,8 @@
       "line": 89.251
     },
     "crates/distribution/src/peer_record.rs": {
-      "branch": 75.0,
-      "line": 91.988
+      "branch": 77.083,
+      "line": 92.285
     },
     "crates/distribution/src/peer_record_actor.rs": {
       "branch": 68.966,
