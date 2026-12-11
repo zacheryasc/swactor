@@ -8,5 +8,6 @@ pub mod machine;
 #[cfg(feature = "machine")]
 pub mod machine_control;
 pub mod names;
+pub mod peer_store;
 pub mod peering_schema;
 pub mod session;

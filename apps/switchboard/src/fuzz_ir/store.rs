@@ -17,7 +17,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::peer_store::{load, record_at, spawn_observed_persistence};
+use switchboard::peer_store::{load, record_at, spawn_observed_persistence};
 
 use super::support::Random;
 

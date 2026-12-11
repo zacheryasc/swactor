@@ -153,7 +153,6 @@ pub fn spawn_persistence(
 
 /// Test-only variant that reports each committed write on `written`, so the
 /// store language can await persistence without timing primitives.
-#[cfg(test)]
 pub fn spawn_observed_persistence(
     tasks: &TaskSpawner,
     state: PathBuf,

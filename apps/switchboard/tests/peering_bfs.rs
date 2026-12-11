@@ -1,13 +1,12 @@
 //! Every transition admitted by the finite BFS abstraction must replay through
 //! the production-backed Rust adapter with an exact canonical state.
 
-#[path = "peering/table.rs"]
-mod table;
-
 #[path = "peering/bfs.rs"]
 mod bfs;
 
 use std::path::PathBuf;
+
+use switchboard_peering_support::table;
 
 #[test]
 fn bfs_transitions_replay_with_exact_state() {

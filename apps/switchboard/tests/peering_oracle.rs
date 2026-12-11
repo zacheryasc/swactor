@@ -1,10 +1,9 @@
 //! Shared Lean oracle cases replayed through the real ACL, admin predicates,
 //! stream gate adapter, and peer-record store.
 
-#[path = "peering/support.rs"]
-mod support;
-
 use std::path::Path;
+
+use switchboard_peering_support::support;
 
 #[test]
 fn peering_oracle_cases_replay() {

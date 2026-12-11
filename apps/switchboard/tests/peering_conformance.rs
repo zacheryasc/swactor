@@ -2,15 +2,13 @@
 //! replayed through the real ACL, peer-record store, name bindings, and
 //! stream/session gate predicates.
 
-#[path = "peering/support.rs"]
-mod support;
-
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use iroh::{PublicKey, SecretKey};
 use switchboard::access::{Access, Capability};
 use switchboard::authority::revocation_decision;
+use switchboard_peering_support::support;
 
 fn key(byte: u8) -> PublicKey {
     SecretKey::from_bytes(&[byte; 32]).public()

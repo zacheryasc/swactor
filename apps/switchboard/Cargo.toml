@@ -59,6 +59,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 proptest = "1"
+switchboard-peering-support = { path = "peering-support", features = ["fuzz"] }
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

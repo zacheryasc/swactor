@@ -8,9 +8,6 @@
 //! emits the expected canonical state after every command, and the adapter must
 //! reproduce it from the same production object.
 
-#[path = "peering/support.rs"]
-mod support;
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -23,6 +20,7 @@ use switchboard::access::{Access, Capability};
 use switchboard::authority::Authority;
 use switchboard::authority_trace::AuthorityEvent;
 use switchboard::names::NameBindings;
+use switchboard_peering_support::support;
 
 fn caps(items: &[Capability]) -> BTreeSet<Capability> {
     items.iter().copied().collect()

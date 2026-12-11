@@ -5,8 +5,6 @@
 //! one parser means the production-backed replay and the pure-core replay
 //! cannot drift apart.
 
-#![allow(dead_code)]
-
 use std::fs;
 use std::path::Path;
 

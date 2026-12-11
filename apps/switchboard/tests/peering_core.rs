@@ -10,12 +10,11 @@
 //! that this comparator catches it. `core-equivalence.sh` uses that negative
 //! control to prove the gate fails when the core disagrees with Lean.
 
-#[path = "peering/table.rs"]
-mod table;
-
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use switchboard_peering_support::table;
 
 #[derive(Debug)]
 struct Mismatch {

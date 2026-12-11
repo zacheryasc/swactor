@@ -1,9 +1,8 @@
 //! Generated peering histories produced by `verification/peering/Fuzz.lean`.
 
-#[path = "peering/support.rs"]
-mod support;
-
 use std::path::Path;
+
+use switchboard_peering_support::support;
 
 #[test]
 fn peering_generated_corpus_replays() {

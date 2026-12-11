@@ -1,0 +1,20 @@
+[package]
+name = "switchboard-peering-support"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+# Mirrors `switchboard/fuzz`; enables the native commit-failpoint cases.
+fuzz = ["switchboard/fuzz"]
+
+[dependencies]
+anyhow = "1"
+distribution = { path = "../../../crates/distribution" }
+iroh.workspace = true
+switchboard = { path = ".." }
+tempfile = "3"
+
+[lints]
+workspace = true

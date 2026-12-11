@@ -1283,18 +1283,19 @@ mod tests {
         (engine, backend)
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn spawn_watch(
         tasks: &TaskSpawner,
         backend: &SteppingBackend,
-        access: &Access,
-        peer: PublicKey,
-        baseline: Arc<State>,
-        changes: watch::Receiver<Arc<State>>,
+        authorization: ConnectionAuthorization,
         transport_closed: bool,
         closes: Arc<AtomicUsize>,
     ) {
-        let access = access.clone();
+        let ConnectionAuthorization {
+            access,
+            peer,
+            baseline,
+            changes,
+        } = authorization;
         tasks.spawn(async move {
             let closed = async move {
                 if !transport_closed {
@@ -1322,28 +1323,13 @@ mod tests {
         let tasks = engine.task_spawner();
         let closes = Arc::new(AtomicUsize::new(0));
         let authorization = access.authorize_connection(&peer, None).unwrap();
-        let ConnectionAuthorization {
-            access: watched,
-            peer: watched_peer,
-            baseline,
-            changes,
-        } = authorization;
         // A revoke followed by a restoring grant must still close: the
         // connection was authorized under an older generation.
         access.revoke(peer, None).unwrap();
         access
             .grant(peer, Some(BTreeSet::from([Capability::Shell])), None)
             .unwrap();
-        spawn_watch(
-            &tasks,
-            &backend,
-            &watched,
-            watched_peer,
-            baseline,
-            changes,
-            false,
-            Arc::clone(&closes),
-        );
+        spawn_watch(&tasks, &backend, authorization, false, Arc::clone(&closes));
         backend.step();
         assert_eq!(closes.load(Ordering::SeqCst), 1);
     }
@@ -1361,25 +1347,12 @@ mod tests {
         let tasks = engine.task_spawner();
         let closes = Arc::new(AtomicUsize::new(0));
         let authorization = access.authorize_connection(&peer, None).unwrap();
-        let ConnectionAuthorization {
-            access: watched,
-            peer: watched_peer,
-            baseline,
-            changes,
-        } = authorization;
+        let watched = authorization.access.clone();
+        let watched_peer = authorization.peer;
         access
             .grant(key(), Some(BTreeSet::from([Capability::Copy])), None)
             .unwrap();
-        spawn_watch(
-            &tasks,
-            &backend,
-            &watched,
-            watched_peer,
-            baseline,
-            changes,
-            false,
-            Arc::clone(&closes),
-        );
+        spawn_watch(&tasks, &backend, authorization, false, Arc::clone(&closes));
         backend.step();
         assert_eq!(closes.load(Ordering::SeqCst), 0);
 
@@ -1388,10 +1361,12 @@ mod tests {
         spawn_watch(
             &tasks,
             &backend,
-            &watched,
-            watched_peer,
-            baseline,
-            changes,
+            ConnectionAuthorization {
+                access: watched.clone(),
+                peer: watched_peer,
+                baseline,
+                changes,
+            },
             true,
             Arc::clone(&closes),
         );

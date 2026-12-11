@@ -5,15 +5,13 @@
 //! pairs with distinct signatures). Lean prints `Replay.recordMapText`; Rust
 //! projects `PeerRecordStore` through the same node/revision/tie/valid schema.
 
-#[path = "peering/support.rs"]
-mod support;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use distribution::peer_record::{PeerRecord, PeerRecordStore};
+use switchboard_peering_support::support;
 
 fn record(p: u32, revision: u64, label: &str, issued_at: u64) -> PeerRecord {
     PeerRecord::signed(

@@ -63,8 +63,6 @@ mod measurement;
 use switchboard::names;
 mod observability;
 mod observability_view;
-#[cfg_attr(test, expect(dead_code))]
-mod peer_store;
 mod perf;
 mod protocol;
 mod remote_shell;
@@ -236,6 +234,8 @@ use bootstrap::Bootstrap;
 use lifecycle::{Effect, Lifecycle, NodeIn, PeerObservation};
 #[cfg(not(test))]
 use switchboard::access::Access;
+#[cfg(not(test))]
+use switchboard::peer_store;
 #[cfg(not(test))]
 use telemetry::TelemetryPeers;
 
