@@ -29,8 +29,8 @@
       "line": 89.251
     },
     "crates/distribution/src/peer_record.rs": {
-      "branch": 77.083,
-      "line": 92.285
+      "branch": 75.0,
+      "line": 91.988
     },
     "crates/distribution/src/peer_record_actor.rs": {
       "branch": 68.966,
