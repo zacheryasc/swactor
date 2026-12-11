@@ -36,7 +36,10 @@ pub struct PeerAllowList {
 }
 
 impl PeerAllowList {
-    /// Create an open allow-list (no restrictions).
+    /// Create an open allow-list. Available only to tests and dedicated
+    /// test-support builds; production Switchboard always uses `closed()` plus
+    /// the local ACL.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open() -> Self {
         Self {
             peers: None,
@@ -95,6 +98,7 @@ impl PeerAllowList {
     }
 
     /// Whether the allow-list is in open mode.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_open(&self) -> bool {
         self.peers.is_none()
     }

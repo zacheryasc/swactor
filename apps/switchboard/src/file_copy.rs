@@ -8,7 +8,6 @@ use anyhow::{Context, Result, bail, ensure};
 use swactor_engine::{BlockingWorkSender, EngineHandle, EngineInstant, Timer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-#[cfg(not(test))]
 use crate::protocol::write_frame;
 use crate::protocol::{Frame, read_frame};
 use files::Destination;
@@ -16,8 +15,8 @@ use state::{Event, State};
 
 const BUFFER: usize = 128 * 1024;
 #[cfg(not(test))]
-pub(crate) const SLOTS: usize = 8;
 #[cfg(not(test))]
+pub(crate) const SLOTS: usize = 8;
 const COPY_IDLE: Duration = Duration::from_secs(30);
 
 // Progress moves the deadline without re-registering a timer for each block.
@@ -31,7 +30,6 @@ struct Watchdog<'a> {
 }
 
 impl<'a> Idle<'a> {
-    #[cfg(not(test))]
     fn copy(clock: &'a EngineHandle) -> Self {
         Self::new(clock, COPY_IDLE)
     }
@@ -227,7 +225,6 @@ async fn copy_exact(
     Ok(())
 }
 
-#[cfg(not(test))]
 async fn send_body(
     source: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
@@ -359,7 +356,6 @@ async fn response(reader: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
     }
 }
 
-#[cfg(not(test))]
 async fn upload_ack(reader: &mut (impl AsyncRead + Unpin), idle: &mut Idle<'_>) -> Result<()> {
     match idle.wait(read_frame(reader)).await {
         Ok(Some(Frame::CopyDone)) => Ok(()),
@@ -369,7 +365,6 @@ async fn upload_ack(reader: &mut (impl AsyncRead + Unpin), idle: &mut Idle<'_>) 
     }
 }
 
-#[cfg(not(test))]
 pub(crate) async fn serve(
     authorized: bool,
     local_id: &str,
@@ -442,9 +437,8 @@ pub(crate) async fn serve(
     }
 }
 
-#[cfg(not(test))]
 pub(crate) async fn relay(
-    stream: &mut crate::local_control::LocalStream,
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     recv: &mut iroh::endpoint::RecvStream,
     send: &mut iroh::endpoint::SendStream,
     request: Frame,

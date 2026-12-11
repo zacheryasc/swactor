@@ -1,0 +1,41 @@
+{
+  "files": {
+    "apps/switchboard/src/access.rs": {
+      "branch": 87.931,
+      "line": 95.144
+    },
+    "apps/switchboard/src/admin.rs": {
+      "branch": 96.154,
+      "line": 98.007
+    },
+    "apps/switchboard/src/bootstrap.rs": {
+      "branch": 50.0,
+      "line": 91.86
+    },
+    "apps/switchboard/src/file_copy.rs": {
+      "branch": 81.25,
+      "line": 82.133
+    },
+    "apps/switchboard/src/peer_store.rs": {
+      "branch": 80.0,
+      "line": 85.308
+    },
+    "apps/switchboard/src/remote_shell.rs": {
+      "branch": 47.015,
+      "line": 70.503
+    },
+    "apps/switchboard/src/telemetry_access.rs": {
+      "branch": 77.778,
+      "line": 89.251
+    },
+    "crates/distribution/src/peer_record.rs": {
+      "branch": 77.083,
+      "line": 92.285
+    },
+    "crates/distribution/src/peer_record_actor.rs": {
+      "branch": 68.966,
+      "line": 91.77
+    }
+  },
+  "schema": 1
+}

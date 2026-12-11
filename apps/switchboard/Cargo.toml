@@ -8,6 +8,7 @@ default-run = "switchboard"
 
 [features]
 machine = ["dep:http-body-util", "dep:rusqlite", "dep:swactor-machine"]
+fuzz = []
 
 [[test]]
 name = "machine"

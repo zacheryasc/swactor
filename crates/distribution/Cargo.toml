@@ -6,6 +6,8 @@ license = "AGPL-3.0-only"
 
 [features]
 default = []
+# Exposes the legacy unrestricted allow-list to test-only builds.
+test-support = []
 
 [dependencies]
 swactor = { path = "../..", features = ["serde", "transport"] }

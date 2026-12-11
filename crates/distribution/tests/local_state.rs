@@ -136,14 +136,11 @@ mod peer_authorization {
     }
 
     #[test]
-    fn open_mode_allows_every_peer_without_persisted_entries() {
-        // Correctness: open mode is an explicit policy state, not an empty restrictive
-        // allow-list. It accepts unknown peers and has no listed peer entries to save.
-        let allow = PeerAllowList::open();
-
-        assert!(allow.is_open());
-        assert!(allow.is_allowed(&id(1)));
-        assert!(allow.is_allowed(&id(2)));
+    fn closed_mode_denies_every_peer_until_explicitly_added() {
+        // Production Switchboard uses the closed allow-list plus the ACL.
+        let allow = PeerAllowList::closed();
+        assert!(!allow.is_allowed(&id(1)));
+        assert!(!allow.is_allowed(&id(2)));
         assert!(allow.list_peers().is_empty());
     }
 
@@ -156,7 +153,6 @@ mod peer_authorization {
         let other = id(8);
 
         let mut allow = PeerAllowList::from_file(&path).unwrap();
-        assert!(!allow.is_open());
         assert!(!allow.is_allowed(&trusted));
 
         allow.add_peer(trusted, "trusted-peer".into());

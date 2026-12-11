@@ -50,8 +50,8 @@
 | AUTH-5 | Transport admission MUST use the same admitted key set as the ACL; open admission mode MUST NOT exist. |
 | AUTH-6 | Default MUST be deny: absent ACL entry, absent capability, or blocked key → deny. |
 | AUTH-7 | Capabilities MUST be orthogonal; no capability implies another. |
-| AUTH-8 | Authorization MUST be checked per stream/request, not only per connection. |
-| AUTH-9 | Revocation MUST deny new operations and cancel matching live sessions. |
+| AUTH-8 | Shell/exec and copy MUST be checked per stream/request. Telemetry and machine are checked when the connection is accepted, and a watcher MUST close the connection if the capability or admission is later removed. |
+| AUTH-9 | Revocation MUST deny new operations and cancel matching live sessions. Closing the whole connection is an accepted safe over-approximation. |
 | AUTH-10 | A remote operation on node B is authorized only by B's ACL entry for the requester. A's ACL entry for B enables transport/dialing, not authority over B. |
 
 ### 2.1 Directionality
@@ -95,7 +95,7 @@ Signing: none; file ownership + same-user IPC are the trust boundary.
 | ACL-3 | Unknown fields or capability strings MUST refuse startup. |
 | ACL-4 | `blocked` and `peers` keys MUST be disjoint; overlap MUST refuse startup. |
 | ACL-5 | Every entry in `peers` is admitted, even with an empty `caps` array. |
-| ACL-6 | `caps` MUST be unique and sorted; `blocked` MUST be unique and sorted. |
+| ACL-6 | `caps` MUST be unique and sorted; `blocked` MUST be unique and sorted. The implementation deserializes both into `BTreeSet`, so unsorted/duplicate JSON is normalized rather than rejected. |
 | ACL-7 | A missing `access.json` is an empty ACL. A corrupt file MUST refuse startup. |
 | ACL-8 | ACL changes MUST be committed atomically and durably before becoming effective in memory. A failed commit MUST leave memory unchanged. |
 | ACL-9 | The ACL MUST NOT be distributed, replicated, cached by peers, or included in telemetry. |
@@ -175,14 +175,14 @@ Signature covers the canonical serialized payload of all fields except `signatur
 |---|---|
 | MAP-1 | Every record MUST be self-signed by its `node` key. |
 | MAP-2 | Every merge MUST verify the signature; invalid records MUST be dropped without affecting the ACL or connection. |
-| MAP-3 | Merge order: higher `revision` wins; equal revisions use the lexicographically smaller canonical record hash; lower revisions are ignored. |
+| MAP-3 | Merge order: higher `revision` wins; equal revisions use the lexicographically smaller signature byte string; lower revisions are ignored. A verified self record with a higher revision drives `revision + 1` re-signing. |
 | MAP-4 | `issued_at_unix_ms` is informational only; it MUST NOT affect merge, expiry, or admission. |
 | MAP-5 | A local record MUST be regenerated when label, relay, or addresses change; revision MUST increase. |
 | MAP-6 | On receiving a self-record with a higher revision, the node MUST adopt `revision + 1`, re-sign its current local fields, and announce. |
 | MAP-7 | A record MUST be at most 4 KiB; `label` ≤128 UTF-8 bytes; `relay_url` ≤256 bytes; `direct_addrs` ≤8. |
 | MAP-8 | The map MUST hold at most 256 records. Excess records MUST be dropped deterministically. |
 | MAP-9 | Records MUST NOT contain capabilities, grants, blocked keys, or names bindings. |
-| MAP-10 | A blocked key's records MUST be dropped and MUST NOT be used for dialing. |
+| MAP-10 | A blocked key's records MUST NOT be dialed or used for authorization. They MAY remain in the cache as non-admitted hints and be shown by `peers`; a pinned-name resolution still probes only admitted peers. |
 
 ### 5.2 Persistence
 
@@ -230,7 +230,7 @@ Transport: existing authenticated actor bridge; no new ALPN and no central servi
 | MAP-21 | Names MUST remain local aliases per node, scoped to the node's own identity. Peer-record labels are untrusted hints. |
 | MAP-22 | Name resolution MUST probe only admitted peers and MUST preserve existing TOFU/ambiguity rules. |
 | MAP-23 | A map record for a non-admitted key MAY be displayed as "known, not admitted"; it MUST NOT be dialed. |
-| MAP-24 | Telemetry served over the network MUST NOT expose the ACL, blocked list, or names bindings. |
+| MAP-24 | Telemetry served over the network MUST NOT expose the ACL, blocked list, or names bindings. The node-status projection carries transport, membership, and peer-map observations only; JSON egress drops any record naming an authority field. |
 
 ### 5.5 Names file
 
@@ -439,8 +439,8 @@ QUIC authenticated key
 
 | Model | Change |
 |---|---|
-| `SessionAuthority.lean` | Replace pinned operator with `(remote key, capability)` predicate; add revoke/cancel transition; preserve start/cleanup invariants |
-| `FileCopy.lean` | Replace operator premise with `copy` capability premise |
+| `verification/peering/Session.lean` | Generalizes the pinned-operator predicate to `(key, capability)` and adds an explicit revoke transition; the original `SessionAuthority.lean` gate remains and is still run by `cargo xtask check-switchboard-session`. |
+| `verification/peering/Copy.lean` | Adds the `copy` capability premise before the existing `FileCopy.lean` publication model; `FileCopy.lean` already accepts an abstract admission boolean and needs no rewrite. |
 | New record model | Merge confluence: revision/tie ordering converges independent of arrival order; invalid signatures never enter the map |
 
 ### 12.2 Test matrix

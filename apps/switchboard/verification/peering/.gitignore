@@ -1,0 +1,17 @@
+*.olean
+*.ilean
+coverage/
+cases/generated.cases
+cases/model.cases
+cases/model-retained.cases
+cases/runtime-retained.cases
+cases/record-diff.cases
+cases/production-trace.cases
+cases/*.trace
+cases/bfs-transitions.txt
+cases/bfs-metrics.json
+cases/bfs-attempt-*.json
+cases/acl-model.cases
+cases/acl-runtime.cases
+cases/acl-model-retained.cases
+cases/acl-runtime-retained.cases

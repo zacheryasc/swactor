@@ -59,6 +59,16 @@ impl NameBindings {
         self.document.lock().names.get(name).copied()
     }
 
+    /// All persisted aliases, sorted for canonical state projection.
+    pub fn entries(&self) -> Vec<(String, PublicKey)> {
+        self.document
+            .lock()
+            .names
+            .iter()
+            .map(|(name, key)| (name.clone(), *key))
+            .collect()
+    }
+
     /// Snapshot persisted bindings, including offline identities. Discovery labels
     /// are not included and cannot change these keys.
     #[cfg(all(not(test), feature = "machine"))]

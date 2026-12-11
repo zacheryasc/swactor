@@ -8,7 +8,7 @@ use crate::observability::Observability;
 use dashboard::DashboardConfig;
 use dashboard::view::DashboardView;
 use iroh::RelayMode;
-use iroh_driver::telemetry_transport::write_available_subscription;
+use iroh_driver::telemetry_transport::{read_next_events, write_available_subscription};
 use parking_lot::Mutex;
 use telemetry::frame::{Frame, FrameDelivery};
 use telemetry::{ChannelContent, Lifetime, NodeId};
@@ -383,6 +383,134 @@ fn legacy_member_echoing_the_offer_is_collected_without_a_control_stream() {
             }
         );
         assert!(result.is_err(), "client closed the live telemetry pull");
+        operator.close().await;
+        member.close().await;
+    });
+}
+
+#[test]
+fn node_status_payload_excludes_local_authority() {
+    run!(|tasks: TaskSpawner,
+          clock: EngineHandle,
+          operator_key: iroh::SecretKey,
+          observability: Observability| async move {
+        let member = endpoint(None).await;
+        let operator = endpoint(Some(operator_key)).await;
+        let stranger = iroh::SecretKey::generate().public();
+        let blocked = iroh::SecretKey::generate().public();
+        let state = tempfile::tempdir().unwrap();
+        let access = Access::load(state.path(), member.id(), BTreeSet::new()).unwrap();
+        access
+            .grant(
+                operator.id(),
+                Some(BTreeSet::from([Capability::Telemetry])),
+                Some("acl-label-canary".to_owned()),
+            )
+            .unwrap();
+        access
+            .grant(stranger, Some(BTreeSet::from([Capability::Shell])), None)
+            .unwrap();
+        access.drop_peer(blocked).unwrap();
+        let names = crate::names::NameBindings::load(state.path(), member.id()).unwrap();
+        names.remember("names-canary".to_owned(), stranger).unwrap();
+        assert_eq!(names.lookup("names-canary"), Some(stranger));
+
+        let telemetry = source(member.id());
+        let producer = telemetry.producer();
+        let channel = producer.register_channel(
+            "switchboard.node",
+            ChannelContent::JsonRecord { schema: None },
+        );
+        let status = crate::telemetry_egress::node_status(&crate::telemetry_egress::NodeStatus {
+            name: "member".to_owned(),
+            version: "test",
+            git_commit: "commit",
+            git_dirty: false,
+            node_id: "listen".to_owned(),
+            relay_url: None,
+            uptime_secs: 1,
+            directory_routes: 0,
+            peers: vec![crate::telemetry_egress::PeerStatus {
+                node_id: operator.id().to_string(),
+                known: true,
+                label: Some("gossip-label".to_owned()),
+                revision: Some(7),
+                relay_url: None,
+                connected: true,
+                membership_alive: true,
+                join_phase: "Sent".to_owned(),
+            }],
+        });
+        let bytes = crate::telemetry_egress::encode_json(&status).expect("status is network-safe");
+        producer.submit_bytes(channel, bytes);
+        telemetry.tick();
+
+        let (client, incoming) =
+            tokio::join!(operator.connect(address(&member), TELEMETRY_ALPN), async {
+                member.accept().await.unwrap().await.unwrap()
+            });
+        let client = client.unwrap();
+        let pulls = MemberPulls::new(1, SamplingDemand::new());
+        serve(
+            &tasks,
+            &clock,
+            incoming,
+            telemetry.clone(),
+            access.clone(),
+            &pulls,
+            observability.clone(),
+        );
+        let mut send = client.open_uni().await.unwrap();
+        write_pull_request(&mut send, [0; 16], &[], &SubscriptionRequest::all())
+            .await
+            .unwrap();
+        let mut recv = client.accept_uni().await.unwrap();
+        let header = read_stream_header(&mut recv).await.unwrap();
+        assert_eq!(header.stream.stream, *telemetry.stream_id());
+        let mut payloads = Vec::new();
+        while payloads.is_empty() {
+            let events = read_next_events(&mut recv, &header.stream)
+                .await
+                .unwrap()
+                .expect("telemetry stream ended before the node status");
+            for event in events {
+                if let TelemetryEvent::Frame(frame) = event {
+                    payloads.push(frame.payload);
+                }
+            }
+        }
+        assert_eq!(payloads.len(), 1, "one node status frame");
+        let text = std::str::from_utf8(&payloads[0]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
+        assert_eq!(crate::telemetry_egress::leaked_key(&parsed), None);
+        for field in [
+            "\"admitted\"",
+            "\"blocked\"",
+            "\"caps\"",
+            "\"names\"",
+            "\"acl\"",
+        ] {
+            assert!(
+                !text.contains(field),
+                "payload field {field} leaked: {text}"
+            );
+        }
+        for canary in [
+            "acl-label-canary",
+            "names-canary",
+            blocked.to_string().as_str(),
+        ] {
+            assert!(
+                !text.contains(canary),
+                "local authority {canary} leaked: {text}"
+            );
+        }
+        assert!(
+            text.contains("gossip-label"),
+            "map label is allowed: {text}"
+        );
+        assert_eq!(parsed["name"], serde_json::json!("member"));
+        client.close(0u32.into(), b"test done");
         operator.close().await;
         member.close().await;
     });

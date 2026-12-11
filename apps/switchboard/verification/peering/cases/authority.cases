@@ -1,0 +1,69 @@
+# ACL authority histories.
+case default_deny
+expect allow 1 shell false
+expect allow 1 copy false
+expect admitted 1 false
+
+case grant_exact
+grant 1 shell
+expect allow 1 shell true
+expect allow 1 copy false
+expect allow 1 telemetry false
+expect allow 1 machine false
+expect admitted 1 true
+
+case grant_orthogonal
+grant 1 copy
+expect allow 1 copy true
+expect allow 1 shell false
+revoke 1 copy
+expect allow 1 copy false
+expect admitted 1 true
+
+case blocked_wins
+grant 1 shell
+drop 1
+expect allow 1 shell false
+expect admitted 1 false
+grant 1 copy
+expect allow 1 shell false
+expect allow 1 copy true
+expect admitted 1 true
+
+case revoke_durable_view
+grant 1 shell,telemetry
+expect allow 1 shell true
+expect allow 1 telemetry true
+revoke 1 shell
+expect allow 1 shell false
+expect allow 1 telemetry true
+
+case self_refused
+expect admitted 0 false
+expect allow 0 shell false
+
+case narrowing_grant_closes_baseline
+grant 1 shell,telemetry
+connect 0 1 none
+grant 1 telemetry
+expect conn 0 false
+
+case gated_connection_closes_on_baseline_loss
+grant 1 shell,telemetry
+connect 0 1 telemetry
+revoke 1 shell
+expect conn 0 false
+
+case grant_preserving_baseline_keeps_connection
+grant 1 shell
+connect 0 1 none
+grant 1 shell,copy
+expect conn 0 true
+
+case refreshed_baseline_closes_on_later_loss
+grant 1 shell
+connect 0 1 none
+grant 1 shell,copy
+expect conn 0 true
+revoke 1 copy
+expect conn 0 false

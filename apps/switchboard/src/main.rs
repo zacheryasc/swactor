@@ -30,18 +30,20 @@ mod test_support {
         tasks: swactor_engine::TaskSpawner,
         test: impl Future<Output = ()> + Send + 'static,
     ) {
+        use futures_util::FutureExt as _;
         let (done, receive) = std::sync::mpsc::channel();
         tasks.spawn(async move {
-            test.await;
-            let _ = done.send(());
+            let result = std::panic::AssertUnwindSafe(test).catch_unwind().await;
+            let _ = done.send(result);
         });
-        receive
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("shell/IPC test task failed or stalled");
+        match receive.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(Ok(())) => {}
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(_) => panic!("shell/IPC test task failed or stalled: Timeout"),
+        }
     }
 }
 
-#[cfg(not(test))]
 mod admin;
 mod bootstrap;
 mod cli_terminal;
@@ -58,10 +60,10 @@ mod local_control;
 #[cfg(all(not(test), feature = "machine", target_os = "linux"))]
 mod machine_member;
 mod measurement;
-mod names;
+use switchboard::names;
 mod observability;
 mod observability_view;
-#[cfg(not(test))]
+#[cfg_attr(test, expect(dead_code))]
 mod peer_store;
 mod perf;
 mod protocol;
@@ -71,6 +73,7 @@ mod shell_cli;
 #[cfg(not(test))]
 mod telemetry;
 mod telemetry_access;
+mod telemetry_egress;
 mod trace;
 mod trace_cli;
 #[cfg(all(not(test), windows))]
@@ -159,7 +162,10 @@ mod acl_tests {
             },
             async { server.accept().await.unwrap().await.unwrap() },
         );
-        access.spawn_revocation_watch(&tasks, server_conn);
+        access
+            .authorize_connection(&client_id, None)
+            .expect("granted peer is authorized")
+            .spawn(&tasks, server_conn);
         match change {
             Revocation::Capabilities => access.revoke(client_id, None).unwrap(),
             Revocation::Admission => access.drop_peer(client_id).unwrap(),
@@ -1107,7 +1113,7 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         peer_store::spawn_persistence(&map_tasks, options.state.clone(), node, peer_view.clone());
     let self_record = peer_store::self_record(
         &signing,
-        loaded_map.self_revision.wrapping_add(1),
+        loaded_map.self_revision.saturating_add(1),
         &driver,
         &options.name,
     );

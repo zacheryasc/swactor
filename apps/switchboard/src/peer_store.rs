@@ -80,12 +80,23 @@ pub fn load(state: &Path, node: PublicKey) -> LoadedPeerMap {
     for record in document.records {
         if record.verify() {
             records.insert(record.node, record);
-            if records.len() == MAX_RECORDS {
-                break;
-            }
         }
     }
-    let records: Vec<_> = records.into_values().collect();
+    let mut selected: Vec<_> = records.into_iter().collect();
+    if selected.len() > MAX_RECORDS {
+        // Deterministic excess drop: keep the self record first, then the
+        // highest revisions, then the lowest node IDs.
+        selected.sort_by(|(a, left), (b, right)| {
+            let left_self = left.node.0 != *node.as_bytes();
+            let right_self = right.node.0 != *node.as_bytes();
+            left_self
+                .cmp(&right_self)
+                .then_with(|| right.revision.cmp(&left.revision))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        selected.truncate(MAX_RECORDS);
+    }
+    let records: Vec<_> = selected.into_iter().map(|(_, record)| record).collect();
     let self_revision = records
         .iter()
         .find(|record| record.node.0 == *node.as_bytes())
@@ -137,6 +148,29 @@ pub fn spawn_persistence(
     node: PublicKey,
     view: PeerMapView,
 ) -> PeerMapNotify {
+    spawn_persistence_inner(tasks, state, node, view, None)
+}
+
+/// Test-only variant that reports each committed write on `written`, so the
+/// store language can await persistence without timing primitives.
+#[cfg(test)]
+pub fn spawn_observed_persistence(
+    tasks: &TaskSpawner,
+    state: PathBuf,
+    node: PublicKey,
+    view: PeerMapView,
+    written: mpsc::UnboundedSender<()>,
+) -> PeerMapNotify {
+    spawn_persistence_inner(tasks, state, node, view, Some(written))
+}
+
+fn spawn_persistence_inner(
+    tasks: &TaskSpawner,
+    state: PathBuf,
+    node: PublicKey,
+    view: PeerMapView,
+    written: Option<mpsc::UnboundedSender<()>>,
+) -> PeerMapNotify {
     let (notify, mut notifications) = mpsc::unbounded_channel::<()>();
     tasks.spawn(async move {
         while notifications.recv().await.is_some() {
@@ -155,6 +189,9 @@ pub fn spawn_persistence(
             };
             if let Err(error) = commit(&state.join("peer-records.json"), &document) {
                 eprintln!("Peer map cache not persisted: {error:#}");
+            }
+            if let Some(written) = &written {
+                let _ = written.send(());
             }
         }
     });
@@ -188,4 +225,55 @@ fn commit(path: &Path, document: &Document) -> Result<()> {
         .sync_all()
         .context("sync peer map cache directory")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excess_cache_records_are_dropped_deterministically_and_keep_self() {
+        let directory = tempfile::tempdir().unwrap();
+        let self_key = distribution::crypto::Keypair::from_bytes(&[9; 32]);
+        let node = iroh::PublicKey::from_bytes(&self_key.node_id().0).unwrap();
+        let mut records = Vec::new();
+        let own = record_at(&self_key, 5, None, "self");
+        records.push(own.clone());
+        for index in 0u8..=255 {
+            if index == 9 {
+                continue;
+            }
+            let key = distribution::crypto::Keypair::from_bytes(&[index; 32]);
+            records.push(record_at(&key, u64::from(index), None, "peer"));
+        }
+        let document = Document {
+            version: 1,
+            node,
+            self_revision: 5,
+            records,
+        };
+        let path = directory.path().join("peer-records.json");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let loaded = load(directory.path(), node);
+        assert_eq!(loaded.records.len(), MAX_RECORDS);
+        assert!(
+            loaded
+                .records
+                .iter()
+                .any(|record| record.node.0 == *node.as_bytes())
+        );
+        let loaded_again = load(directory.path(), node);
+        assert_eq!(
+            loaded
+                .records
+                .iter()
+                .map(|record| record.node.0)
+                .collect::<Vec<_>>(),
+            loaded_again
+                .records
+                .iter()
+                .map(|record| record.node.0)
+                .collect::<Vec<_>>()
+        );
+    }
 }

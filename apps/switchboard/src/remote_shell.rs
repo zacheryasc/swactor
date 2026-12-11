@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail, ensure};
 use distribution::types::MemberState;
 #[cfg(not(test))]
 use iroh::PublicKey;
+#[cfg(test)]
+use iroh::PublicKey;
 #[cfg(not(test))]
 use iroh::endpoint::{ConnectOptions, Connection, RecvStream, SendStream};
 #[cfg(not(test))]
@@ -33,8 +35,8 @@ use crate::protocol::{
     Frame, MAX_DATA, SessionKind, SessionReader, ShellWire, read_frame, read_frame_reusing,
     session_reader, write_frame, write_wire,
 };
-#[cfg(not(test))]
 use switchboard::access::{Access, Capability};
+use switchboard::authority;
 
 #[cfg(not(test))]
 use timing::{Role, StartupSpan, Timings, selected_path};
@@ -70,7 +72,6 @@ pub struct Service {
     pub driver: Arc<IrohDriver>,
     #[cfg(not(test))]
     pub membership: Membership,
-    #[cfg(not(test))]
     pub access: Access,
     #[cfg(not(test))]
     pub peer_map: distribution::peer_record_actor::PeerMap,
@@ -106,12 +107,14 @@ impl Service {
                 .flat_map(|alpn| self.driver.drain_accepted_for_alpn(alpn));
             for (peer, connection) in accepted {
                 // Transport admission is a prerequisite, never a capability.
-                if !self.access.is_admitted(&PublicKey::from_bytes(&peer.0)?) {
+                let Some(authorization) = self
+                    .access
+                    .authorize_connection(&PublicKey::from_bytes(&peer.0)?, None)
+                else {
                     connection.close(1u32.into(), b"admission denied");
                     continue;
-                }
-                self.access
-                    .spawn_revocation_watch(&self.tasks, connection.clone());
+                };
+                authorization.spawn(&self.tasks, connection.clone());
                 let service = self.clone();
                 let registration = self.driver.transport_observer().register(&connection);
                 self.tasks.spawn(async move {
@@ -158,7 +161,12 @@ impl Service {
         #[cfg(not(test))] send: &mut SendStream,
         #[cfg(test)] recv: &mut (impl AsyncRead + Unpin),
         #[cfg(test)] send: &mut impl ShellWire,
+        #[cfg(test)] peer: &PublicKey,
     ) -> Result<()> {
+        #[cfg(not(test))]
+        let peer = connection.remote_id();
+        #[cfg(test)]
+        let peer = *peer;
         let mut request = self
             .clock
             .timeout(Duration::from_secs(10), read_frame(recv))
@@ -168,17 +176,15 @@ impl Service {
         #[cfg(not(test))]
         let mut session_id = None;
         if let Frame::SessionId(id) = request {
+            // Check before echoing anything: an unauthorized peer must not
+            // receive an application response on a denied stream.
+            if !authority::stream_allowed(&self.access, &peer, Capability::Shell, true) {
+                #[cfg(not(test))]
+                connection.close(1u32.into(), b"unauthorized: shell capability required");
+                return Ok(());
+            }
             #[cfg(not(test))]
             {
-                // Check before echoing anything: an unauthorized peer must not
-                // receive an application response on a denied stream.
-                if !self
-                    .access
-                    .allows(&connection.remote_id(), Capability::Shell)
-                {
-                    connection.close(1u32.into(), b"unauthorized: shell capability required");
-                    return Ok(());
-                }
                 session_id = Some(id);
             }
             write_frame(send, &Frame::SessionId(id)).await?;
@@ -189,13 +195,17 @@ impl Service {
                 .map_err(|_| anyhow::anyhow!("session request timed out"))??
                 .context("session request closed")?;
         }
+        if matches!(&request, Frame::CopyPut { .. } | Frame::CopyGet { .. })
+            && !authority::stream_allowed(&self.access, &peer, Capability::Copy, true)
+        {
+            #[cfg(not(test))]
+            connection.close(1u32.into(), b"unauthorized: copy capability required");
+            return Ok(());
+        }
         let (target, size, exec) = match request {
             request @ (Frame::Echo(_) | Frame::Sample { .. }) => {
-                #[cfg(not(test))]
-                if !self
-                    .access
-                    .allows(&connection.remote_id(), Capability::Telemetry)
-                {
+                if !authority::stream_allowed(&self.access, &peer, Capability::Telemetry, true) {
+                    #[cfg(not(test))]
                     connection.close(1u32.into(), b"unauthorized: telemetry capability required");
                     return Ok(());
                 }
@@ -211,13 +221,6 @@ impl Service {
                     .copy_slots
                     .try_acquire()
                     .context("file copy capacity exhausted")?;
-                if !self
-                    .access
-                    .allows(&connection.remote_id(), Capability::Copy)
-                {
-                    connection.close(1u32.into(), b"unauthorized: copy capability required");
-                    return Ok(());
-                }
                 return crate::file_copy::serve(
                     true,
                     &self.driver.listen_addr(),
@@ -241,11 +244,8 @@ impl Service {
             target == self.driver.listen_addr(),
             "shell request targets another node"
         );
-        #[cfg(not(test))]
-        if !self
-            .access
-            .allows(&connection.remote_id(), Capability::Shell)
-        {
+        if !authority::session_allowed(&self.access, &peer, Capability::Shell, true) {
+            #[cfg(not(test))]
             connection.close(1u32.into(), b"unauthorized: shell capability required");
             return Ok(());
         }
@@ -1119,13 +1119,20 @@ fn error_frame(error: anyhow::Error) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::io::{Read, Write};
     use swactor::runtime::Runtime;
     use swactor::runtime::RuntimeParts;
     use swactor_engine::{Engine, TokioBackend, TokioConfig};
+    use switchboard::access::Capability;
     use tokio::io::AsyncWriteExt;
 
     const CHILD: &str = "SWITCHBOARD_SHELL_TEST_CHILD";
+    const CALLER: [u8; 32] = [7; 32];
+
+    fn caller() -> iroh::PublicKey {
+        iroh::SecretKey::from_bytes(&CALLER).public()
+    }
 
     // Mint task capability at each compiler-identified test composition root.
     macro_rules! run {
@@ -1167,15 +1174,23 @@ mod tests {
             .unwrap(),
         );
         let node = iroh::PublicKey::from_bytes(&driver.node_id().0).unwrap();
+        let access = switchboard::access::Access::in_memory(
+            node,
+            [(
+                caller(),
+                std::collections::BTreeSet::from([switchboard::access::Capability::Shell]),
+            )],
+        );
         let service = Arc::new(Service {
             clock: engine.handle(),
             observability: Observability::new(
                 driver.clone(),
                 engine.handle(),
                 tasks.clone(),
-                switchboard::access::Access::in_memory(node, []),
+                access.clone(),
             ),
             driver,
+            access,
             name: "test".to_owned(),
             shell: String::new(),
         });
@@ -1361,6 +1376,37 @@ mod tests {
     }
 
     #[test]
+    fn revoked_capability_denies_a_new_shell_request() {
+        run!(|service| async move {
+            service
+                .access
+                .revoke(caller(), Some(BTreeSet::from([Capability::Shell])))
+                .unwrap();
+            assert!(!service.access.allows(&caller(), Capability::Shell));
+            let mut request = Vec::new();
+            write_frame(
+                &mut request,
+                &Frame::Open {
+                    target: service.driver.listen_addr(),
+                },
+            )
+            .await
+            .unwrap();
+            let mut output = Vec::new();
+            service
+                .request(&mut request.as_slice(), &mut output, &caller())
+                .await
+                .unwrap();
+            assert!(output.is_empty(), "denied request produced a response");
+            service
+                .access
+                .grant(caller(), Some(BTreeSet::from([Capability::Shell])), None)
+                .unwrap();
+            assert!(service.access.allows(&caller(), Capability::Shell));
+        });
+    }
+
+    #[test]
     fn invalid_opening_order_and_target_never_start_a_shell() {
         run!(|service| async move {
             for frame in [
@@ -1383,7 +1429,7 @@ mod tests {
                 let mut output = Vec::new();
                 assert!(
                     service
-                        .request(&mut bytes.as_slice(), &mut output)
+                        .request(&mut bytes.as_slice(), &mut output, &caller())
                         .await
                         .is_err()
                 );
@@ -1661,6 +1707,9 @@ mod tests {
                 session.events.process.recv().await.unwrap(),
                 ProcessOutput::Started { .. }
             ));
+            // The start gate already granted this session; revoking the
+            // capability must not re-check or cancel the in-flight effect.
+            service.access.revoke(caller(), None).unwrap();
             let (mut source, mut reader) = tokio::io::duplex(64);
             let (mut writer, mut destination) = tokio::io::duplex(64);
             let pump = async {

@@ -394,9 +394,16 @@ fn decode_sequence(bytes: &[u8]) -> (Vec<Value>, bool) {
     (frames, true)
 }
 
-fn test_service(
+pub(super) const CALLER: [u8; 32] = [7; 32];
+
+pub(super) fn caller() -> iroh::PublicKey {
+    iroh::SecretKey::from_bytes(&CALLER).public()
+}
+
+pub(super) fn fixture_service(
     engine: &Engine,
     tasks: swactor_engine::TaskSpawner,
+    access: impl FnOnce(iroh::PublicKey) -> switchboard::access::Access,
 ) -> Result<Arc<Service>, Failure> {
     let driver = Arc::new(
         IrohDriver::with_engine(
@@ -415,19 +422,36 @@ fn test_service(
     );
     let operator =
         iroh::PublicKey::from_bytes(&driver.node_id().0).expect("fixture driver identity");
-    let access = switchboard::access::Access::in_memory(
-        operator,
-        [(operator, std::collections::BTreeSet::new())],
+    let access = access(operator);
+    let observability = crate::observability::Observability::new(
+        driver.clone(),
+        engine.handle(),
+        tasks,
+        access.clone(),
     );
-    let observability =
-        crate::observability::Observability::new(driver.clone(), engine.handle(), tasks, access);
     Ok(Arc::new(Service {
         clock: engine.handle(),
         driver,
+        access,
         name: "switchboard-fuzz-ir".to_owned(),
         shell: "/bin/sh".to_owned(),
         observability,
     }))
+}
+
+fn test_service(
+    engine: &Engine,
+    tasks: swactor_engine::TaskSpawner,
+) -> Result<Arc<Service>, Failure> {
+    fixture_service(engine, tasks, |operator| {
+        switchboard::access::Access::in_memory(
+            operator,
+            [(
+                caller(),
+                std::collections::BTreeSet::from([switchboard::access::Capability::Shell]),
+            )],
+        )
+    })
 }
 
 async fn run(
@@ -958,7 +982,7 @@ async fn observe_real_startup(service: Option<&Service>) -> Result<StepObs, Fail
     let request = async move {
         let mut response_writer = response_writer;
         let result = service
-            .request(&mut request_reader, &mut response_writer)
+            .request(&mut request_reader, &mut response_writer, &caller())
             .await;
         drop(response_writer);
         result
@@ -1039,7 +1063,7 @@ async fn observe_exec(
     let (mut response_reader, mut response_writer) = tokio::io::duplex(256);
     let request = async move {
         let result = service
-            .request(&mut request_reader, &mut response_writer)
+            .request(&mut request_reader, &mut response_writer, &caller())
             .await;
         drop(response_writer);
         result
@@ -1113,7 +1137,7 @@ async fn observe_exec_cancel(service: Option<&Service>) -> Result<StepObs, Failu
     let (mut response_reader, mut response_writer) = tokio::io::duplex(256);
     let request = async move {
         let result = service
-            .request(&mut request_reader, &mut response_writer)
+            .request(&mut request_reader, &mut response_writer, &caller())
             .await;
         drop(response_writer);
         result
@@ -1191,7 +1215,7 @@ async fn observe_open_order(service: Option<&Service>) -> Result<StepObs, Failur
             encode_model(&value).map_err(|()| Failure::new("invalid_case", "open-order frame"))?;
         let mut output = Vec::new();
         if service
-            .request(&mut bytes.as_slice(), &mut output)
+            .request(&mut bytes.as_slice(), &mut output, &caller())
             .await
             .is_ok()
         {

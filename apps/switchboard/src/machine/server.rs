@@ -66,15 +66,14 @@ impl Server {
         loop {
             for (_, connection) in self.driver.drain_accepted_for_alpn(wire::ALPN) {
                 // TLS identity, not enrollment or the request's claimed key.
-                if !self
+                let Some(authorization) = self
                     .access
-                    .allows(&connection.remote_id(), Capability::Machine)
-                {
+                    .authorize_connection(&connection.remote_id(), Some(Capability::Machine))
+                else {
                     connection.close(DENIED.into(), b"machine access required");
                     continue;
-                }
-                self.access
-                    .spawn_revocation_watch(&self.tasks, connection.clone());
+                };
+                authorization.spawn(&self.tasks, connection.clone());
                 let Ok(permit) = self.headers.clone().try_acquire_owned() else {
                     connection.close(BUSY.into(), b"machine headers busy");
                     continue;
@@ -198,5 +197,204 @@ impl Server {
             }
             result => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use iroh::endpoint::presets;
+    use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey};
+    use iroh_driver::{IrohDriver, IrohDriverConfig};
+    use swactor_engine::{Engine, TokioBackend, TokioConfig};
+
+    use super::*;
+    use crate::access::{Access, Capability};
+    use crate::machine::wire::{self, Code, Key, Operation, Outcome, Request};
+    use crate::machine::{Call, Client};
+
+    fn address(endpoint: &Endpoint) -> EndpointAddr {
+        let mut address = EndpointAddr::new(endpoint.id());
+        for mut socket in endpoint.bound_sockets() {
+            if socket.ip().is_unspecified() {
+                socket.set_ip(if socket.is_ipv4() {
+                    Ipv4Addr::LOCALHOST.into()
+                } else {
+                    Ipv6Addr::LOCALHOST.into()
+                });
+            }
+            address = address.with_ip_addr(socket);
+        }
+        address
+    }
+
+    fn run<F: Future<Output = ()> + Send + 'static>(tasks: TaskSpawner, test: F) {
+        use futures_util::FutureExt as _;
+        let (done, wait) = mpsc::channel();
+        tasks.spawn(async move {
+            let result = std::panic::AssertUnwindSafe(test).catch_unwind().await;
+            let _ = done.send(result);
+        });
+        // The engine's worker threads drive the test; this thread only waits for
+        // completion. Poll instead of blocking on a timer so the actor control
+        // flow lint stays satisfied.
+        loop {
+            match wait.try_recv() {
+                Ok(Ok(())) => return,
+                Ok(Err(payload)) => std::panic::resume_unwind(payload),
+                Err(mpsc::TryRecvError::Empty) => std::thread::yield_now(),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("machine test task vanished"),
+            }
+        }
+    }
+
+    #[test]
+    fn machine_gate_and_dispatch_use_the_live_acl() {
+        let engine = Engine::new(
+            swactor::runtime::RuntimeParts::new(Default::default()),
+            TokioBackend::new(TokioConfig {
+                worker_threads: 2,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let tasks = engine.task_spawner();
+        let clock = engine.handle();
+        let driver = Arc::new(
+            IrohDriver::with_engine(
+                tasks.clone(),
+                clock.clone(),
+                IrohDriverConfig {
+                    secret_key: None,
+                    relay_mode: RelayMode::Disabled,
+                    bind_port: None,
+                    node: Default::default(),
+                    peer_auth: None,
+                    additional_alpns: vec![wire::ALPN.to_vec()],
+                },
+            )
+            .unwrap(),
+        );
+        let member = PublicKey::from_bytes(&driver.node_id().0).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let access = Access::load(state.path(), member, BTreeSet::new()).unwrap();
+        let server = Arc::new(Server::new(
+            driver.clone(),
+            access.clone(),
+            clock.clone(),
+            tasks.clone(),
+        ));
+        let target = address(&driver.endpoint());
+        let client_key = SecretKey::generate();
+        let client_id = client_key.public();
+        run(tasks.clone(), async move {
+            let server = Arc::clone(&server);
+            let tasks = tasks.clone();
+            tasks.spawn(async move { server.run().await });
+            let client = Endpoint::builder(presets::Minimal)
+                .secret_key(client_key)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![wire::ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let api = Client::new(client.clone(), clock.clone()).unwrap();
+            let denied = api
+                .call(target.clone(), Operation::Refresh, Duration::from_secs(2))
+                .await;
+            assert!(
+                matches!(
+                    denied,
+                    Err(Failure {
+                        code: Code::Unauthorized,
+                        ..
+                    })
+                ),
+                "ungranted machine call was not denied"
+            );
+            access
+                .grant(client_id, Some(BTreeSet::from([Capability::Machine])), None)
+                .unwrap();
+            let allowed = api
+                .call(target.clone(), Operation::Refresh, Duration::from_secs(2))
+                .await;
+            assert!(
+                matches!(
+                    allowed,
+                    Err(Failure {
+                        code: Code::Unsupported,
+                        ..
+                    }) | Ok(Call::Response(Outcome::Error(Failure {
+                        code: Code::Unsupported,
+                        ..
+                    })))
+                ),
+                "unconfigured machine backend did not report unsupported"
+            );
+            access.revoke(client_id, None).unwrap();
+            let revoked = api
+                .call(target.clone(), Operation::Refresh, Duration::from_secs(2))
+                .await;
+            assert!(
+                matches!(
+                    revoked,
+                    Err(Failure {
+                        code: Code::Unauthorized,
+                        ..
+                    })
+                ),
+                "revoked machine call was not denied"
+            );
+            access
+                .grant(client_id, Some(BTreeSet::from([Capability::Machine])), None)
+                .unwrap();
+            // Malformed bytes reach the server's request reader and close the
+            // dedicated connection without dispatch.
+            let malformed = client.connect(target.clone(), wire::ALPN).await.unwrap();
+            let (mut send, _recv) = malformed.open_bi().await.unwrap();
+            send.write_all(b"not a machine frame").await.unwrap();
+            send.finish().unwrap();
+            let closed = malformed.closed().await;
+            assert!(
+                matches!(
+                    &closed,
+                    iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                        if u64::from(close.error_code) == 0
+                ),
+                "malformed machine request did not close cleanly: {closed}"
+            );
+            // A well-formed request for another member is rejected before any
+            // operation is dispatched.
+            let wrong = client.connect(target.clone(), wire::ALPN).await.unwrap();
+            let (mut send, _recv) = wrong.open_bi().await.unwrap();
+            let request = Request {
+                key: Key {
+                    member: [0; 32],
+                    request: [1; 16],
+                },
+                remaining_ms: 1_000,
+                operation: Operation::Refresh,
+            };
+            wire::write_request(&mut send, &request).await.unwrap();
+            send.finish().unwrap();
+            let closed = wrong.closed().await;
+            assert!(
+                matches!(
+                    &closed,
+                    iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                        if u64::from(close.error_code) == 0
+                ),
+                "wrong-member request did not close cleanly: {closed}"
+            );
+            client.close().await;
+            driver.close().await;
+        });
+        drop(engine);
     }
 }
