@@ -136,9 +136,18 @@ mod tests {
 
     use super::*;
 
+    /// `tempfile` leaves its directory at `0o777 & !umask`; the host requires
+    /// the share root to be private, so pin the mode explicitly.
+    fn private_tempdir() -> Result<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+        Ok(temp)
+    }
+
     #[test]
     fn listing_and_download_do_not_follow_symlinks_or_open_fifos() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = private_tempdir()?;
         let share = Share::open(temp.path())?;
         let outgoing = temp.path().join("To phone");
         fs::write(outgoing.join("z.txt"), b"abc")?;
@@ -174,7 +183,7 @@ mod tests {
     fn incomplete_upload_is_removed_and_racing_upload_does_not_overwrite() -> Result<()> {
         let engine = file_engine()?;
         let clock = engine.handle();
-        let temp = tempfile::tempdir()?;
+        let temp = private_tempdir()?;
         let share = Share::open(temp.path())?;
         let incoming = temp.path().join("From phone");
         run_file_task(&engine.task_spawner(), async move {
