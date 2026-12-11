@@ -14,14 +14,18 @@ Three complementary lanes; none replaces the Lean model checking.
 
 ## Coverage limits
 
-- The generator starts 12 action branches; the retained corpus covers 9 action
-  kinds and omits records, restart, names, describe, and tick.
-- Retention is novelty-only (new action or state signature), not transition
-  coverage; there is no shrinking.
+- The general generator has one branch per `Spec.Event` constructor (24/24).
+  `Fuzz.lean` prepends a directed case that drives every constructor, and
+  `oracle-metrics.sh --check` gates both the 24 generator branches and the
+  24 constructor kinds actually present in the retained Rust corpus.
+- Retention keeps a case when it adds an action, a state signature, or a
+  `(command, resulting-state)` transition. The ACL lane also has a self-tested
+  minimizer; general retained cases are not minimized.
 - The mutation lane checks panic/non-panic invariants, not model-oracle
   mismatches. A surviving authority mutant is not a finding in this lane.
 - `oracle-metrics.sh --check` enforces the target/ratchet rows and reports the
-  pending/nightly-only rows; see `COVERAGE.md`.
+  pending/nightly-only rows; see `COVERAGE.md`. The retained-constructor row
+  reads the generated corpus, so run `fuzz.sh` first (as `ci.sh` does).
 
 ## Mutation and splice (PR default, nightly long)
 

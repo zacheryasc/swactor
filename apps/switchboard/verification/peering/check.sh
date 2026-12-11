@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export LEAN_PATH=.
 lean --version
-for file in Basic Acl Document Store Admission Authority Merge Bounds Session Copy Spec Invariants Reachability History Liveness Abstract Check CheckBFS AclQuotient CheckAclBFS Represent Revocation Replay Conformance Schema Labels Boundary Audit; do
+# Dependencies precede dependents: `Boundary` imports `Labels`.
+for file in Basic Acl Document Store Admission Authority Merge Bounds Session Copy Spec Invariants Reachability History Liveness Abstract Check CheckBFS AclQuotient CheckAclBFS Represent Revocation Replay Fuzz Conformance Schema Labels Boundary Audit; do
     lean -DwarningAsError=true -o "$file.olean" -i "$file.ilean" "$file.lean"
 done
 if grep -RIn --include='*.lean' -E '(^|[^A-Za-z])sorry([^A-Za-z]|$)|^[[:space:]]*(axiom|constant)[[:space:]]' .; then

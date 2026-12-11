@@ -1,3 +1,4 @@
 {
-  "fuzz.action_kinds": 12
+  "bfs.transitions": 3198,
+  "fuzz.action_kinds": 24
 }

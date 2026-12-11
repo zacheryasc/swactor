@@ -368,9 +368,17 @@ theorem tick_step {s : State} (p : Node) {next : State}
 theorem nameRemember_step {s : State} (name : String) (p : Node) {next : State}
     (h : WF s) (step : step? s (.nameRemember name p) = some next) : WF next := by
   simp only [step?] at step
-  cases step
-  exact ⟨h.acl_wf, h.disk_wf, h.admission_exact, h.records_bound, h.records_valid,
-    h.conns_admitted, h.conns_gate, h.streams_target, h.sessions_target⟩
+  split at step
+  · injection step with hnext
+    subst next
+    exact ⟨h.acl_wf, h.disk_wf, h.admission_exact, h.records_bound, h.records_valid,
+      h.conns_admitted, h.conns_gate, h.streams_target, h.sessions_target⟩
+  · split at step
+    · injection step with hnext
+      subst next
+      exact ⟨h.acl_wf, h.disk_wf, h.admission_exact, h.records_bound, h.records_valid,
+        h.conns_admitted, h.conns_gate, h.streams_target, h.sessions_target⟩
+    · cases step
 
 theorem nameForget_step {s : State} (name : String) {next : State}
     (h : WF s) (step : step? s (.nameForget name) = some next) : WF next := by

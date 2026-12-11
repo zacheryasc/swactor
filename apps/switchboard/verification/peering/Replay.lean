@@ -499,7 +499,9 @@ def step (w : World) (line : String) : Except String World :=
     let p ← nat? p
     let revision ← nat? revision
     let valid ← bool? valid
-    apply w (.announce p { node := p, revision, tie := 0, valid })
+    -- Production's `PeerRecord::verify` rejects revision zero; normalize the
+    -- command's abstract validity flag so the model and store agree.
+    apply w (.announce p { node := p, revision, tie := 0, valid := valid && decide (revision > 0) })
   | ["denyAnnounce", p, revision] => do
     let p ← nat? p
     let revision ← nat? revision
@@ -536,8 +538,10 @@ def step (w : World) (line : String) : Except String World :=
     let revision ← nat? revision
     let tie ← nat? tie
     let valid ← bool? valid
+    -- Match `PeerRecord::verify`: a zero revision cannot enter the store.
     .ok { state := { w.state with
-      records := RecordMap.insert w.state.records { node := p, revision, tie, valid } } }
+      records := RecordMap.insert w.state.records
+        { node := p, revision, tie, valid := valid && decide (revision > 0) } } }
   | "expect" :: rest => expect w (String.intercalate " " rest)
   | _ => .error s!"invalid command: {line}"
 

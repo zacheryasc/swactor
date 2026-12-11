@@ -154,7 +154,7 @@ are never dialed or authorized.
 | connection/stream/session lifecycle table | `Authority`, driven by the conformance harness; not the production service object |
 | canonical state | full projection after every command (`cases/trace.tsv`) |
 | BFS | finite closure and exported transition corpus; each edge replayed with exact state |
-| fuzz | seeded generator; retained subset, novelty retention |
+| fuzz | seeded generator, 24/24 constructors; directed seed plus novelty retention; retained constructor kinds gated |
 | mutation | `cargo-mutants` nightly gate over `Access`, the six authority gates, and record merge; scoped campaign 50 killed, 0 survived, 0 timeout |
 | production traces | real `Access` authority decisions replayed through Lean; service scheduling remains outside |
 

@@ -592,8 +592,13 @@ theorem step {s : State} {event : Event} {next : State} {ws : List StartWitness}
     exact h.aclChange
   | nameRemember name p =>
     simp only [step?, startWitnesses] at heq ⊢
-    cases heq
-    simpa [startWitnesses] using h.frame (by rfl) (by rfl)
+    split at heq
+    · cases heq
+      simpa [startWitnesses] using h.frame (by rfl) (by rfl)
+    · split at heq
+      · cases heq
+        simpa [startWitnesses] using h.frame (by rfl) (by rfl)
+      · cases heq
   | nameForget name =>
     simp only [step?, startWitnesses] at heq ⊢
     cases heq

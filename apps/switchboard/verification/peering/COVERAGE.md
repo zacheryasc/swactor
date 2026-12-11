@@ -16,11 +16,11 @@ below.
 | `apps/switchboard/src/access.rs` | modeled | 95.1% (1058/1112) | 94.5% | 87.9% | 95.4% |
 | `apps/switchboard/src/admin.rs` | modeled | 98.0% (295/301) | 97.5% | 96.2% | 85.0% |
 | `apps/switchboard/src/bootstrap.rs` | modeled | 91.9% (79/86) | 91.5% | 50.0% | 92.3% |
-| `apps/switchboard/src/remote_shell.rs` | modeled | 70.5% (1023/1451) | 67.1% | 47.0% | 71.2% |
+| `apps/switchboard/src/remote_shell.rs` | modeled | 70.5% (1023/1451) | 67.1% | 46.3% | 71.2% |
 | `apps/switchboard/src/file_copy.rs` | modeled | 82.1% (308/375) | 74.1% | 81.2% | 94.1% |
 | `apps/switchboard/src/telemetry_access.rs` | modeled | 89.3% (274/307) | 85.7% | 77.8% | 65.0% |
 | `apps/switchboard/src/machine/server.rs` | integration-only | 0.0% (0/144) | 0.0% | 0.0% | 0.0% |
-| `crates/distribution/src/peer_record.rs` | modeled | 92.3% (311/337) | 94.3% | 77.1% | 88.0% |
+| `crates/distribution/src/peer_record.rs` | modeled | 92.0% (310/337) | 94.2% | 75.0% | 88.0% |
 | `crates/distribution/src/peer_record_actor.rs` | modeled | 91.8% (223/243) | 93.8% | 69.0% | 83.9% |
 | `apps/switchboard/src/peer_store.rs` | modeled | 85.3% (180/211) | 87.9% | 80.0% | 78.9% |
 
@@ -28,14 +28,14 @@ below.
 
 | Surface | languages | bin-unit | lib | oracle | generated | distribution |
 |---|---|---|---|---|---|---|
-| `apps/switchboard/src/access.rs` | 89.8/80.4 | 76.1/63.0 | 92.0/77.6 | 56.2/43.2 | 53.6/38.6 | — |
+| `apps/switchboard/src/access.rs` | 89.8/80.4 | 76.1/63.0 | 92.0/79.3 | 61.2/47.7 | 53.6/38.6 | — |
 | `apps/switchboard/src/admin.rs` | 63.8/84.6 | 66.1/42.3 | — | 0.0/0.0 | 0.0/0.0 | — |
 | `apps/switchboard/src/bootstrap.rs` | 37.2/0.0 | 76.7/50.0 | — | 0.0/0.0 | 0.0/0.0 | — |
-| `apps/switchboard/src/remote_shell.rs` | 33.7/38.1 | 85.8/60.7 | — | 0.0/0.0 | 0.0/0.0 | — |
+| `apps/switchboard/src/remote_shell.rs` | 33.7/38.1 | 85.8/61.9 | — | 0.0/0.0 | 0.0/0.0 | — |
 | `apps/switchboard/src/file_copy.rs` | 38.2/40.0 | 87.7/80.0 | — | 0.0/0.0 | 0.0/0.0 | — |
-| `apps/switchboard/src/telemetry_access.rs` | 0.0/0.0 | 89.3/77.8 | — | 0.0/0.0 | 0.0/0.0 | — |
+| `apps/switchboard/src/telemetry_access.rs` | 0.0/0.0 | 88.6/72.2 | — | 0.0/0.0 | 0.0/0.0 | — |
 | `apps/switchboard/src/machine/server.rs` | — | — | — | — | — | — |
-| `crates/distribution/src/peer_record.rs` | — | — | — | — | — | 89.6/70.8 |
+| `crates/distribution/src/peer_record.rs` | — | — | — | — | — | 89.3/68.8 |
 | `crates/distribution/src/peer_record_actor.rs` | — | — | — | — | — | 42.4/12.1 |
 | `apps/switchboard/src/peer_store.rs` | 65.4/70.0 | 42.7/30.0 | — | 0.0/0.0 | 0.0/0.0 | — |
 
@@ -58,7 +58,7 @@ Lane definitions:
 - `apps/switchboard/src/file_copy.rs`: 61, 90, 95, 116-121, 123-125, 127-130, 132-133, 138-140, 143-144, 146-147, 150-152, 154-156, 158, 160-168, 171-172, 175, 184-185, 219, 234, 310-312, 327-328, 343, 364, 387, 389-390, 408-409, 418-420, 423-426, 430, 432, 436, 450, 459-461, 466, 468-469, 475, 478-481, 487, 490
 - `apps/switchboard/src/telemetry_access.rs`: 70-71, 84, 88-89, 98, 102, 106-107, 131-132, 136, 144, 158, 164-165, 167, 205, 209, 225-226, 231, 247, 254-256, 260-261, 267, 276, 295-296, 300, 342-343, 375, 390-392, 395, 397
 - `apps/switchboard/src/machine/server.rs`: 37, 43-51, 56, 59-62, 64-65, 67, 69-71, 73-74, 76-79, 81-84, 86-88, 90, 92-93, 95-108, 111-112, 115-120, 123-131, 133-135, 139-140, 142-144, 146, 148-150, 152-153, 155, 160-161, 163-169, 176-177, 182-184, 187-190, 196, 198, 200
-- `crates/distribution/src/peer_record.rs`: 100, 107-112, 116-117, 121-124, 126-129
+- `crates/distribution/src/peer_record.rs`: 100, 107-112, 116-117, 121-124, 126-129, 392
 - `crates/distribution/src/peer_record_actor.rs`: 110, 113, 127, 131, 153, 180, 202, 216, 220, 274-276, 282-284, 286-288, 331-333, 343
 - `apps/switchboard/src/peer_store.rs`: 45-46, 48, 50, 95, 131, 137-141, 143, 145, 151-152, 190, 195, 197, 217-220, 222, 224, 226
 
@@ -113,7 +113,7 @@ Unclassified ACL uncovered lines: none.
 | `apps/switchboard/src/remote_shell.rs` | +0.0 | -0.0 |
 | `apps/switchboard/src/file_copy.rs` | +0.0 | +0.0 |
 | `apps/switchboard/src/telemetry_access.rs` | -0.0 | -0.0 |
-| `crates/distribution/src/peer_record.rs` | -0.0 | +0.0 |
+| `crates/distribution/src/peer_record.rs` | +0.0 | +0.0 |
 | `crates/distribution/src/peer_record_actor.rs` | -0.0 | -0.0 |
 | `apps/switchboard/src/peer_store.rs` | +0.0 | +0.0 |
 
@@ -131,14 +131,15 @@ are not claimed as met.
 | Rust event constructors | 24 | 24 | target | met |
 | Rust constructor table length | 24 | 24 | target | met |
 | Conformance corpus cases | 24 | 24 | target | met |
-| Random generator action kinds | 12 | 24 | ratchet | ratchet |
+| Random generator action kinds | 24 | 24 | target | met |
+| Retained constructor kinds | 24 | 24 | target | met |
 | ACL generator action kinds | 27 | 27 | external | external |
 | ACL quotient closure at the declared bound | yes | yes | external | external |
 | ACL quotient invariant failures | 0 | 0 | external | external |
 | Larger ACL bound attempt refuses closure | no | no | external | external |
 | Generated corpus produced | yes | yes | target | met |
 | Full canonical state per step | yes | yes | target | met |
-| BFS transition edges replayed in Rust | 3697 | 3697 | target | met |
+| BFS transition edges replayed in Rust | 3198 | 3198 | ratchet | ratchet |
 | Finite BFS closure | yes | yes | external | external |
 | Core gate predicates shared with production | 3 | 3 | target | met |
 | Connection/stream/session table in production | no | yes | pending | not gated |
@@ -155,8 +156,8 @@ are not claimed as met.
 | Model action | Evidence |
 |---|---|
 | `grant` / `revoke` / `drop` | `peering_oracle` authority cases; ACL unit tests; `admin` language |
-| `connect` / `openStream` / `startStream` | `peering_oracle` stream cases; shell dispatch tests |
-| `startSession` / `effectSession` / `cancelSession` | `peering_oracle` session cases; SessionAuthority gate |
+| `connect` / `openStream` / `startStream` | `peering_oracle` stream cases; request, dispatch, and target gates; shell dispatch tests |
+| `startSession` / `effectSession` / `cancelSession` | `peering_oracle` session cases; shell-only session gate |
 | `gossip` / `snapshot` / `announce` / `resign` | record unit tests; record oracle cases; fuzz corpus |
 | `restart` / `aclChange` | ACL restart, cache reload, and revocation tests |
 | `nameRemember` / `nameForget` | names fuzz language; non-authority frame models |

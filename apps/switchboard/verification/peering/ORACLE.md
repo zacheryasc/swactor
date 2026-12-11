@@ -39,6 +39,14 @@ ignored. Commands are whitespace-separated.
 | `denyStartSession ...` | assert session start denial |
 | `effectSession` / `cancelSession` / `releaseSession SLOT` | session transitions |
 | `record P REV TIE VALID` | insert a symbolic record |
+| `gossip P COUNT VALID` | merge `COUNT` records from `P` |
+| `snapshot P COUNT BYTES` | merge a bounded snapshot |
+| `announce P REV VALID` | merge one announced record; production rejects `REV = 0` |
+| `resign OBSERVED VERIFIED` | re-sign the local record from an observation |
+| `restart` / `aclChange` | reload from disk / re-evaluate admission and connections |
+| `nameRemember NAME P` / `nameForget NAME` | first-use alias or explicit removal; a rebound name is rejected |
+| `describe P` / `denyDescribe P` | observe admission before describing a peer |
+| `tick P` | clear the gossip counter for `P` |
 | `expect allow P CAP BOOL` | observe `allows` |
 | `expect admitted P BOOL` | observe admission |
 | `expect stream SLOT PHASE` | observe `open`/`active`/`cancelled`/`done` |
@@ -67,9 +75,12 @@ comparison against `cases/trace.tsv`.
   does not assert which equal-revision signature wins. `peering_record_map`
   asserts the exact equal-revision winner against `MapDiffMain.lean`; confluence
   is also covered by the Lean merge laws.
-- A mismatch is a hard failure. Generated retainers keep only cases that add an
-  action kind or a state signature; this is novelty retention, not exhaustive
-  transition coverage.
+- A mismatch is a hard failure. Generated retainers keep cases that add an
+  action kind, a state signature, or a `(command, resulting-state)` transition.
+  This is novelty retention, not exhaustive history coverage.
+- Record `REV = 0` is rejected by `PeerRecord::verify`; the shared language
+  normalizes `announce` to the same rule. `nameRemember` rejects rebinding a
+  name to a different peer; only `nameForget` then `nameRemember` rebinds.
 - The comparison is a declared projection. It does not cover fields outside
   `Authority::canonical`, production scheduling, or service state not exposed
   through the adapter.
@@ -78,8 +89,8 @@ comparison against `cases/trace.tsv`.
 
 | Area | Limit |
 |---|---|
-| Fuzz | generator starts 12 branches; retained corpus covers 9 action kinds, no records/restart/names/describe/tick |
-| BFS | exported corpus replays exact states, but only at the declared finite bounds |
+| Fuzz | 24/24 generator branches; a directed seed guarantees 24/24 constructors in the retained corpus; retention covers actions, state signatures, and transitions, but general retained cases are not minimized |
+| BFS | exported corpus replays every state transition, including disconnect and accept-baseline loss; still only at the declared finite bounds |
 | Lifecycle | connection/stream/session table is test-local; production shares gate predicates, not the table |
 | Mutation | `mutants.sh` nightly gate; score not yet claimed until the campaign passes |
 | Production traces | real `Access` authority decisions replay; service scheduling is outside |
