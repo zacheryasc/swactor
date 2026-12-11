@@ -51,7 +51,7 @@ lane() {
 # Fuzz languages and program replay from the binary test harness. The filter
 # selects the top-level fuzz_ir tests by their module path.
 lane languages -p switchboard --bin switchboard -- fuzz_ir:: \
-    --skip concurrency_snapshots_stay_consistent_under_churn
+    --skip concurrency_snapshots_stay_consistent_under_churn --test-threads=1
 # Every ordinary unit test in the binary except the fuzz languages.
 lane bin-unit -p switchboard --bin switchboard -- --skip fuzz_ir::
 # Library unit tests.
@@ -66,7 +66,7 @@ lane distribution -p distribution --lib
 cargo llvm-cov --locked -p distribution --lib --branch --no-report >/dev/null
 cargo llvm-cov --locked -p switchboard --features fuzz --lib --bin switchboard \
     --test peering_oracle --test peering_generated --branch --no-report \
-    -- --skip concurrency_snapshots_stay_consistent_under_churn >/dev/null
+    -- --skip concurrency_snapshots_stay_consistent_under_churn --test-threads=1 >/dev/null
 # The machine feature is compiled into the profile, but its integration test is
 # ignored without the supervised VM; machine/server.rs stays integration-only.
 cargo llvm-cov --locked -p switchboard --features machine --test machine \
