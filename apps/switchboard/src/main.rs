@@ -1054,7 +1054,12 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
     seeds.extend(options.peers.iter().copied());
     // A shared bootstrap may list every node, including this one.
     seeds.remove(&node);
-    let access = Access::load(&options.state, node, seeds)?;
+    let authority = Arc::new(switchboard::authority::Authority::new(
+        &options.state,
+        node,
+        seeds,
+    )?);
+    let access = authority.access().clone();
     let admission = Arc::new(Mutex::new(PeerAllowList::closed()));
     access.bind_admission(admission.clone());
     let perf = perf::load()?;
@@ -1073,6 +1078,17 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
     let (engine, tasks) = make_engine(parts, tokio_config)?;
     let metrics = Arc::clone(engine.metrics());
     let clock = engine.handle();
+    // Every ACL update refreshes the shared lifecycle table, including
+    // mutations that bypass `Authority` (embedders and fault-injection tests).
+    {
+        let authority = Arc::clone(&authority);
+        let mut changes = authority.access().subscribe();
+        tasks.with_label(TaskKind::Node).spawn(async move {
+            while changes.changed().await.is_ok() {
+                authority.acl_change();
+            }
+        });
+    }
     #[cfg(all(feature = "machine", target_os = "linux"))]
     let machine = machine_config
         .map(|config| machine_member::Running::open(&runtime, &clock, tasks.clone(), config))
@@ -1154,7 +1170,7 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
     #[cfg(feature = "machine")]
     let machine_transport = switchboard::machine::Server::new(
         driver.clone(),
-        access.clone(),
+        Arc::clone(&authority),
         clock.clone(),
         tasks.with_label(TaskKind::Transport),
     );
@@ -1234,6 +1250,7 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         relay: relay.clone(),
         membership: membership.clone(),
         access: access.clone(),
+        authority: Some(Arc::clone(&authority)),
         peer_map: peer_map.clone(),
         name: options.name.clone(),
         shell: options.shell,
@@ -1253,6 +1270,7 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
             dashboard: dashboard.clone(),
             membership,
             access: access.clone(),
+            authority: Arc::clone(&authority),
             peer_map: peer_map.clone(),
             relay: relay.clone(),
             observability: observability.clone(),

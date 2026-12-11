@@ -411,6 +411,11 @@ def step (w : World) (line : String) : Except String World :=
   | ["effectSession", slot] => do
     let slot ← nat? slot
     apply w (.effectSession slot)
+  | ["denyEffectSession", slot] => do
+    let slot ← nat? slot
+    match step? w.state (.effectSession slot) with
+    | none => .ok w
+    | some _ => .error "session effect unexpectedly accepted"
   | ["cancelSession", slot] => do
     let slot ← nat? slot
     apply w (.cancelSession slot)

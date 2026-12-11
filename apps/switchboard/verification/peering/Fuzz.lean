@@ -202,16 +202,17 @@ def commandKind (line : String) : String :=
 
 def isExpect (line : String) : Bool := commandKind line = "expect"
 
+/-- Replay to a candidate's final signature. Observations are executed, not
+skipped: the minimizer must never drop a command that an intermediate
+expectation depends on while preserving only the final state. -/
 def replaySignature (lines : List String) : Option String :=
   let rec go (w : Replay.World) (rest : List String) : Option String :=
     match rest with
     | [] => some (stateSignature w)
     | line :: tail =>
-      if isExpect line then go w tail
-      else
-        match Replay.step w line with
-        | .ok next => go next tail
-        | .error _ => none
+      match Replay.step w line with
+      | .ok next => go next tail
+      | .error _ => none
   go { state := State.initial 9 [] } lines
 
 /-- Directed seed history: every `Spec.Event` constructor appears in a form the
@@ -423,6 +424,32 @@ structure Candidate where
   actions : List String
 deriving Repr
 
+/-- Reduce a retained random case with the shared delta-debugger. The final
+    state signature is the preservation target, and every retained expectation
+    must still hold because `replaySignature` executes observations. The
+    directed constructor seed is never passed through this path, so it stays
+    verbatim. -/
+def minimizeCandidate (candidate : Candidate) : Candidate :=
+  let commands := (minimizeUnits candidate.signature 16 (splitUnits candidate.commands)).flatten
+  let actions := commands.filterMap (fun line =>
+    match (line.splitOn " ").filter (fun x => !x.isEmpty) with
+    | command :: _ => some command
+    | [] => none)
+  { candidate with commands, actions }
+
+def minimizeCandidateSelfTest : Bool :=
+  let candidate : Candidate := {
+    name := "minimize-fixture"
+    commands := ["grant 1 shell", "grant 1 copy", "grant 1 copy",
+      "expect admitted 1 true", "expect allow 1 copy true"]
+    signature := (replaySignature ["grant 1 shell", "grant 1 copy", "grant 1 copy",
+      "expect admitted 1 true", "expect allow 1 copy true"]).getD ""
+    actions := ["grant", "grant", "grant", "expect", "expect"]
+  }
+  let reduced := minimizeCandidate candidate
+  replaySignature reduced.commands = some reduced.signature &&
+    reduced.commands.length < candidate.commands.length
+
 partial def go (rng : Rng) (w : Replay.World) (n : Nat) (commands : List String) :
     List String × Replay.World × Rng :=
   if n = 0 then (commands, w, rng)
@@ -497,6 +524,8 @@ def writeCase (path : String) (candidate : Candidate) : IO Unit := do
 def fuzzMain : IO Unit := do
   unless coverageCommandsOk do
     throw (IO.userError "fuzz: directed constructor seed does not replay")
+  unless minimizeCandidateSelfTest do
+    throw (IO.userError "fuzz: retained-case minimizer self-test failed")
   let seed ← getSeedEnv "PEERING_FUZZ_SEED" 0
   let count ← getNatEnv "PEERING_FUZZ_CASES" 32
   let steps ← getNatEnv "PEERING_FUZZ_STEPS" 24
@@ -530,6 +559,7 @@ def fuzzMain : IO Unit := do
           pure ({ mutated with name := s!"fuzz_{seed}_{i}" }, next)
         else pure (base, next)
       | none => pure (base, next)
+    let candidate := minimizeCandidate candidate
     last := some candidate
     rng := next
     let candidateTransitions := transitionKeys candidate.commands

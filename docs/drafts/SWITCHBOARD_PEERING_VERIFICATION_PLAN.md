@@ -1,16 +1,17 @@
 # Switchboard Distributed Peering — Formal Verification Plan
 
 > Implementation note: this plan is implemented on `distributed-peering` as
-> model-oracle conformance, not a mechanized refinement proof. Production
-> lifecycle seams and the mutation score remain open (G1, G19–G21); trace and
-> record-map differentials are gated. The evidence ledger is `apps/switchboard/verification/peering/obligations.md`; the
+> model-oracle conformance, not a mechanized refinement proof. The production
+> lifecycle seam is closed (G1a/G19) and the mutation gate remains nightly;
+> trace and record-map differentials are gated. Mechanized refinement (G1b)
+> is outside Track E. The evidence ledger is `apps/switchboard/verification/peering/obligations.md`; the
 > architecture and findings resolutions are in
 > `apps/switchboard/verification/peering/VERIFICATION_SPEC.md`, and the
 > maintained gap register is `apps/switchboard/verification/peering/GAP_REGISTER.md`.
 
 | Field | Value |
 |---|---|
-| Status | Model and bounded evidence implemented on `distributed-peering`; G1/G19–G21 production-conformance work open. Evidence in `apps/switchboard/verification/peering/obligations.md` |
+| Status | Model, bounded evidence, and production-seam conformance implemented on `distributed-peering`; G1b mechanized refinement outside Track E; G20 nightly mutation gate. Evidence in `apps/switchboard/verification/peering/obligations.md` |
 | Target branch | `distributed-peering` |
 | Verified snapshot | `674c3f2` (`test(switchboard): cover local-authority security boundaries`) |
 | Source spec | `apps/switchboard/DISTRIBUTED_PEERING_SPEC.md` at `7cd893c` |

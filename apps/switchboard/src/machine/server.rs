@@ -7,7 +7,8 @@ use iroh_driver::IrohDriver;
 use swactor_engine::{EngineHandle, TaskSpawner};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::access::{Access, Capability};
+use crate::access::Capability;
+use crate::authority::Authority;
 
 use super::wire::{self, Code, Failure, Operation, Outcome, Request, Response};
 use super::{
@@ -23,7 +24,7 @@ pub struct Server {
     clock: EngineHandle,
     tasks: TaskSpawner,
     driver: Arc<IrohDriver>,
-    access: Access,
+    authority: std::sync::Arc<Authority>,
     headers: Arc<Semaphore>,
     status: Semaphore,
     teardown: Semaphore,
@@ -36,13 +37,13 @@ pub struct Server {
 impl Server {
     pub fn new(
         driver: Arc<IrohDriver>,
-        access: Access,
+        authority: std::sync::Arc<Authority>,
         clock: EngineHandle,
         tasks: TaskSpawner,
     ) -> Self {
         Self {
             driver,
-            access,
+            authority,
             clock,
             tasks,
             headers: Arc::new(Semaphore::new(16)),
@@ -67,7 +68,7 @@ impl Server {
             for (_, connection) in self.driver.drain_accepted_for_alpn(wire::ALPN) {
                 // TLS identity, not enrollment or the request's claimed key.
                 let Some(authorization) = self
-                    .access
+                    .authority
                     .authorize_connection(&connection.remote_id(), Some(Capability::Machine))
                 else {
                     connection.close(DENIED.into(), b"machine access required");
@@ -215,6 +216,7 @@ mod tests {
 
     use super::*;
     use crate::access::{Access, Capability};
+    use crate::authority::Authority;
     use crate::machine::wire::{self, Code, Key, Operation, Outcome, Request};
     use crate::machine::{Call, Client};
 
@@ -283,10 +285,11 @@ mod tests {
         );
         let member = PublicKey::from_bytes(&driver.node_id().0).unwrap();
         let state = tempfile::tempdir().unwrap();
-        let access = Access::load(state.path(), member, BTreeSet::new()).unwrap();
+        let access = crate::access::Access::load(state.path(), member, BTreeSet::new()).unwrap();
+        let authority = Arc::new(Authority::from_access(access.clone()));
         let server = Arc::new(Server::new(
             driver.clone(),
-            access.clone(),
+            authority,
             clock.clone(),
             tasks.clone(),
         ));
@@ -396,5 +399,32 @@ mod tests {
             driver.close().await;
         });
         drop(engine);
+    }
+    #[test]
+    fn machine_gate_requires_the_machine_capability_and_admission() {
+        let node = SecretKey::from_bytes(&[7; 32]).public();
+        let peer = SecretKey::from_bytes(&[9; 32]).public();
+        let stranger = SecretKey::from_bytes(&[10; 32]).public();
+        let access = Access::in_memory(node, [(peer, BTreeSet::from([Capability::Machine]))]);
+        let authority = Arc::new(Authority::from_access(access));
+        assert!(
+            authority
+                .authorize_connection(&peer, Some(Capability::Machine))
+                .is_some()
+        );
+        for wrong in [Capability::Shell, Capability::Copy, Capability::Telemetry] {
+            assert!(authority.authorize_connection(&peer, Some(wrong)).is_none());
+        }
+        assert!(
+            authority
+                .authorize_connection(&stranger, Some(Capability::Machine))
+                .is_none()
+        );
+        authority.drop_peer(peer).unwrap();
+        assert!(
+            authority
+                .authorize_connection(&peer, Some(Capability::Machine))
+                .is_none()
+        );
     }
 }

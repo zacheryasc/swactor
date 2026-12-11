@@ -36,6 +36,15 @@ campaign budget and the separate native containment test below.
 `cargo xtask ci --heavy` and the direct fleet test run the full fixed campaign
 and seeded tail.
 
+After a member is SIGKILLed and restarted, its membership frame converges
+quickly, but the operator's first name lookup or shell dial to that member can
+still fail for up to two 10-second transport timeouts while QUIC/relay state
+for the old connection expires (observed: `session correlation timed out`,
+then `remote node connection timed out`, then success at ~21s). The fleet
+fixture retries opens by design; production clients should retry the command
+once the dashboard reports the member alive, not treat the first timeout as a
+permanent rejection.
+
 `session_containment` runs a short Linux production-path check. It checks the
 normal and daemon-death cleanup paths against host process identities,
 checks cancellation under backpressure with a live sibling on the same QUIC

@@ -232,6 +232,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corrupt_foreign_and_unsupported_caches_start_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = distribution::crypto::Keypair::from_bytes(&[9; 32]);
+        let node = iroh::PublicKey::from_bytes(&key.node_id().0).unwrap();
+        let path = directory.path().join("peer-records.json");
+
+        fs::write(&path, b"{not json").unwrap();
+        assert!(load(directory.path(), node).records.is_empty());
+
+        let foreign = iroh::PublicKey::from_bytes(
+            &distribution::crypto::Keypair::from_bytes(&[8; 32])
+                .node_id()
+                .0,
+        )
+        .unwrap();
+        let document = Document {
+            version: 1,
+            node: foreign,
+            self_revision: 0,
+            records: Vec::new(),
+        };
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(load(directory.path(), node).records.is_empty());
+
+        let document = Document {
+            version: 2,
+            node,
+            self_revision: 0,
+            records: Vec::new(),
+        };
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(load(directory.path(), node).records.is_empty());
+    }
+
+    #[test]
+    fn unreadable_cache_starts_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = distribution::crypto::Keypair::from_bytes(&[9; 32]);
+        let node = iroh::PublicKey::from_bytes(&key.node_id().0).unwrap();
+        fs::create_dir(directory.path().join("peer-records.json")).unwrap();
+        assert!(load(directory.path(), node).records.is_empty());
+    }
+
+    #[test]
+    fn invalid_records_are_skipped_and_revision_falls_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let self_key = distribution::crypto::Keypair::from_bytes(&[9; 32]);
+        let node = iroh::PublicKey::from_bytes(&self_key.node_id().0).unwrap();
+        let mut bad = record_at(
+            &distribution::crypto::Keypair::from_bytes(&[8; 32]),
+            2,
+            None,
+            "bad",
+        );
+        bad.revision += 1;
+        let document = Document {
+            version: 1,
+            node,
+            self_revision: 7,
+            records: vec![record_at(&self_key, 1, None, "self"), bad],
+        };
+        let path = directory.path().join("peer-records.json");
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let loaded = load(directory.path(), node);
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.self_revision, 7);
+    }
+
+    #[test]
     fn excess_cache_records_are_dropped_deterministically_and_keep_self() {
         let directory = tempfile::tempdir().unwrap();
         let self_key = distribution::crypto::Keypair::from_bytes(&[9; 32]);

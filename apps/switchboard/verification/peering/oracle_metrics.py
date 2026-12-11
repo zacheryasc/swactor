@@ -218,6 +218,46 @@ def trace_mismatches():
     return report.get("mismatches")
 
 
+def lifecycle_mismatches():
+    path = PEERING / "coverage" / "trace-report.json"
+    if not path.exists():
+        return None
+    try:
+        report = json.loads(read(path))
+    except json.JSONDecodeError:
+        return None
+    return report.get("lifecycle_mismatches")
+
+
+def lifecycle_production():
+    """Production services own and drive the shared lifecycle table."""
+    authority = read(ROOT / "apps" / "switchboard" / "src" / "authority.rs")
+    shell = read(ROOT / "apps" / "switchboard" / "src" / "remote_shell.rs")
+    machine = read(ROOT / "apps" / "switchboard" / "src" / "machine" / "server.rs")
+    telemetry = read(ROOT / "apps" / "switchboard" / "src" / "telemetry_access.rs")
+    return all((
+        "pub struct Lifecycle" in authority,
+        "pub fn authorize_connection" in authority,
+        "fn open_connection" in authority,
+        "authority.authorize_connection" in shell,
+        "authority.authorize_connection" in telemetry,
+        "authorize_connection(" in machine,
+        "authority.begin_stream" in shell,
+        "authority.begin_session" in shell,
+    ))
+
+
+def minimized_regressions():
+    path = PEERING / "coverage" / "shrink-report.json"
+    if not path.exists():
+        return False
+    try:
+        report = json.loads(read(path))
+    except json.JSONDecodeError:
+        return False
+    return bool(report.get("minimized"))
+
+
 def peer_map_mismatches():
     path = PEERING / "coverage" / "peer-map-report.json"
     if not path.exists():
@@ -227,6 +267,16 @@ def peer_map_mismatches():
     except json.JSONDecodeError:
         return None
     return report.get("mismatches")
+
+
+def core_report():
+    path = PEERING / "coverage" / "core-report.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(read(path))
+    except json.JSONDecodeError:
+        return {}
 
 
 def schema_parity():
@@ -277,6 +327,7 @@ def rows():
     model = len(model_kinds())
     declared, rust = rust_kinds()
     bfs = bfs_metrics()
+    core = core_report()
     edge_count = bfs_transition_edges()
     return [
         {
@@ -380,6 +431,20 @@ def rows():
             "gate": "external",
         },
         {
+            "id": "core.equivalence",
+            "label": "Bounded core equivalence (Lean total table)",
+            "current": bool(core.get("checked")) and core.get("mismatches") == 0,
+            "target": True,
+            "gate": "target",
+        },
+        {
+            "id": "core.rows",
+            "label": "Total transition rows replayed through the core",
+            "current": core.get("rows"),
+            "target": 7560,
+            "gate": "ratchet",
+        },
+        {
             "id": "predicates.production",
             "label": "Core gate predicates shared with production",
             "current": production_predicates(),
@@ -389,9 +454,16 @@ def rows():
         {
             "id": "lifecycle.production",
             "label": "Connection/stream/session table in production",
-            "current": False,
+            "current": lifecycle_production(),
             "target": True,
-            "gate": "pending",
+            "gate": "target",
+        },
+        {
+            "id": "fuzz.minimized_regressions",
+            "label": "Failing case minimized with a Lean trace per candidate",
+            "current": minimized_regressions(),
+            "target": True,
+            "gate": "nightly",
         },
         {
             "id": "mutation.kill_score",
@@ -401,9 +473,16 @@ def rows():
             "gate": "nightly",
         },
         {
-            "id": "trace.mismatches",
+            "id": "runtime.trace.mismatches",
             "label": "Production trace mismatches",
             "current": trace_mismatches(),
+            "target": 0,
+            "gate": "target",
+        },
+        {
+            "id": "runtime.lifecycle_mismatches",
+            "label": "Production lifecycle trace mismatches",
+            "current": lifecycle_mismatches(),
             "target": 0,
             "gate": "target",
         },

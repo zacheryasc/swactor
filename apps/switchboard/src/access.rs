@@ -596,6 +596,21 @@ impl ConnectionAuthorization {
         tasks: &swactor_engine::TaskSpawner,
         connection: iroh::endpoint::Connection,
     ) {
+        self.spawn_with(tasks, connection, || {});
+    }
+
+    /// Spawn the watcher and run `closed` after the connection is revoked or
+    /// the transport closes. Production uses this to retire the shared
+    /// lifecycle slot even when the ACL watcher, not the service, observed the
+    /// end of the connection.
+    pub fn spawn_with<F>(
+        self,
+        tasks: &swactor_engine::TaskSpawner,
+        connection: iroh::endpoint::Connection,
+        closed: F,
+    ) where
+        F: FnOnce() + Send + 'static,
+    {
         let Self {
             access,
             peer,
@@ -603,11 +618,12 @@ impl ConnectionAuthorization {
             changes,
         } = self;
         tasks.spawn(async move {
-            let closed = connection.closed();
+            let closed_transport = connection.closed();
             let close = || {
                 connection.close(1u32.into(), b"authorization revoked");
             };
-            watch_revocation(access, peer, changes, baseline, closed, close).await;
+            watch_revocation(access, peer, changes, baseline, closed_transport, close).await;
+            closed();
         });
     }
 }
@@ -1437,7 +1453,7 @@ mod tests {
     }
 
     fn decode_hex(text: &str) -> Vec<u8> {
-        assert!(text.len() % 2 == 0);
+        assert!(text.len().is_multiple_of(2));
         text.as_bytes()
             .chunks_exact(2)
             .map(|pair| {

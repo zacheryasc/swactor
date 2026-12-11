@@ -9,6 +9,7 @@
 // Each integration test compiles this module separately and uses a subset.
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -250,7 +251,7 @@ impl<'a> Token<'a> {
     }
 }
 
-fn parse_cases(path: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
+pub fn parse_cases(path: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut cases: Vec<(String, Vec<String>)> = Vec::new();
     for raw in text.lines() {
@@ -269,19 +270,54 @@ fn parse_cases(path: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
     Ok(cases)
 }
 
+/// Stable key-to-model-ID table for the canonical projection. Production no
+/// longer carries model numbering; the adapter owns it.
+struct KeyIds {
+    ids: BTreeMap<[u8; 32], u32>,
+    next: u32,
+}
+
+impl KeyIds {
+    fn with_self(node: &PublicKey) -> Self {
+        let mut ids = BTreeMap::new();
+        ids.insert(*node.as_bytes(), 9);
+        Self { ids, next: 1 }
+    }
+
+    fn register(&mut self, key: &PublicKey, id: u32) {
+        self.ids.insert(*key.as_bytes(), id);
+        self.next = self.next.max(id.saturating_add(1));
+    }
+
+    fn id_for(&mut self, bytes: &[u8; 32]) -> u32 {
+        if let Some(id) = self.ids.get(bytes) {
+            return *id;
+        }
+        while self.ids.values().any(|id| *id == self.next) || self.next == 9 {
+            self.next += 1;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.ids.insert(*bytes, id);
+        id
+    }
+}
+
 struct Harness {
     authority: Authority,
     records: PeerRecordStore,
     names: NameBindings,
     directory: PathBuf,
+    ids: RefCell<KeyIds>,
 }
 
 impl Harness {
     fn new(directory: &Path) -> Result<Self, String> {
         let authority = Authority::new(directory, self_key(), BTreeSet::new())
             .map_err(|e| format!("load ACL: {e:#}"))?;
-        for p in 1..=300 {
-            authority.register_key(peer_key(p), p);
+        let mut ids = KeyIds::with_self(&self_key());
+        for p in 1..=999 {
+            ids.register(&peer_key(p), p);
         }
         let records = PeerRecordStore::new(peer_node(0), []);
         let names =
@@ -291,6 +327,7 @@ impl Harness {
             records,
             names,
             directory: directory.to_owned(),
+            ids: RefCell::new(ids),
         })
     }
 
@@ -307,9 +344,11 @@ impl Harness {
         let seeds: BTreeSet<PublicKey> = (0..count).map(|i| peer_key(10 + i)).collect();
         self.authority = Authority::new(&self.directory, self_key(), seeds)
             .map_err(|e| format!("load ACL: {e:#}"))?;
-        for p in 1..=300 {
-            self.authority.register_key(peer_key(p), p);
+        let mut ids = KeyIds::with_self(&self_key());
+        for p in 1..=999 {
+            ids.register(&peer_key(p), p);
         }
+        self.ids = RefCell::new(ids);
         self.records = PeerRecordStore::new(peer_node(0), []);
         self.names = NameBindings::load(&self.directory, self_key())
             .map_err(|e| format!("load names: {e:#}"))?;
@@ -444,10 +483,10 @@ impl Harness {
                 let conn = t.number()?;
                 let cap = cap_from(t.next()?)?;
                 let target = match t.next()? {
-                    "node" => self.authority.node_id(),
-                    _ => 999,
+                    "node" => self_key(),
+                    _ => peer_key(999),
                 };
-                if self.authority.open_stream(slot, conn, cap, target) == deny {
+                if self.authority.open_stream(slot, conn, cap, &target) == deny {
                     return Err("stream open expectation mismatch".to_owned());
                 }
             }
@@ -471,17 +510,22 @@ impl Harness {
                 let p = t.number()?;
                 let cap = cap_from(t.next()?)?;
                 let target = match t.next()? {
-                    "node" => self.authority.node_id(),
-                    _ => 999,
+                    "node" => self_key(),
+                    _ => peer_key(999),
                 };
-                if self.authority.start_session(slot, peer_key(p), cap, target) == deny {
+                if self
+                    .authority
+                    .start_session(slot, peer_key(p), cap, &target)
+                    == deny
+                {
                     return Err("session start expectation mismatch".to_owned());
                 }
             }
-            "effectSession" => {
+            "effectSession" | "denyEffectSession" => {
+                let deny = t.command() == "denyEffectSession";
                 let slot = t.number()?;
-                if !self.authority.effect_session(slot) {
-                    return Err("session effect rejected".to_owned());
+                if self.authority.effect_session(slot) == deny {
+                    return Err("session effect expectation mismatch".to_owned());
                 }
             }
             "controlSession" | "denyControlSession" => {
@@ -562,7 +606,7 @@ impl Harness {
                 let p = t.number()?;
                 let count = t.count()?;
                 let valid = if deny { true } else { bool_from(t.next()?)? };
-                let allowed = p != self.authority.node_id() && count as usize <= GOSSIP_RATE;
+                let allowed = p != 9 && count as usize <= GOSSIP_RATE;
                 if allowed == deny {
                     return Err("gossip expectation mismatch".to_owned());
                 }
@@ -581,9 +625,8 @@ impl Harness {
                 let p = t.number()?;
                 let count = t.count()?;
                 let bytes = t.count()?;
-                let allowed = p != self.authority.node_id()
-                    && count as usize <= MAX_RECORDS
-                    && bytes <= MAX_SNAPSHOT_BYTES;
+                let allowed =
+                    p != 9 && count as usize <= MAX_RECORDS && bytes <= MAX_SNAPSHOT_BYTES;
                 if allowed == deny {
                     return Err("snapshot expectation mismatch".to_owned());
                 }
@@ -604,7 +647,7 @@ impl Harness {
                 if deny {
                     return Ok(());
                 }
-                if p == self.authority.node_id() {
+                if p == 9 {
                     return Err("announce from the local node".to_owned());
                 }
                 self.records.merge(signed_record(p, revision, valid));
@@ -665,8 +708,203 @@ impl Harness {
     }
 
     fn canonical(&self) -> String {
-        self.authority.canonical(&self.records, &self.names)
+        canonical_text(
+            &mut self.ids.borrow_mut(),
+            &self.authority,
+            &self.records,
+            &self.names,
+        )
     }
+}
+
+pub fn canonical_state(
+    authority: &Authority,
+    records: &PeerRecordStore,
+    names: &NameBindings,
+) -> String {
+    let mut ids = KeyIds::with_self(&authority.node());
+    for p in 1..=999 {
+        ids.register(&peer_key(p), p);
+    }
+    canonical_text(&mut ids, authority, records, names)
+}
+
+fn canonical_text(
+    ids: &mut KeyIds,
+    authority: &Authority,
+    records: &PeerRecordStore,
+    names: &NameBindings,
+) -> String {
+    let access = authority.access().snapshot();
+    let lifecycle = authority.lifecycle();
+    let node_id = ids.id_for(self_key().as_bytes());
+    let disk = authority
+        .access()
+        .disk_snapshot()
+        .map(|disk| format!("acl({})", acl_state_text(ids, &disk)))
+        .unwrap_or_else(|| "none".to_owned());
+    let mut admission = access
+        .admitted()
+        .into_iter()
+        .map(|key| ids.id_for(key.as_bytes()))
+        .collect::<Vec<_>>();
+    admission.sort_unstable();
+
+    let conns = lifecycle
+        .connections()
+        .into_iter()
+        .map(|conn| {
+            format!(
+                "{}:{}:{}:{}",
+                conn.slot,
+                ids.id_for(conn.peer.as_bytes()),
+                conn.gate.map(cap_name).unwrap_or("-"),
+                conn.open
+            )
+        })
+        .collect::<Vec<_>>();
+    let streams = lifecycle
+        .streams()
+        .into_iter()
+        .map(|stream| {
+            format!(
+                "{}:{}:{}:{}:{}:{}:{}",
+                stream.slot,
+                stream.conn,
+                ids.id_for(stream.peer.as_bytes()),
+                cap_name(stream.cap),
+                ids.id_for(stream.target.as_bytes()),
+                stream.phase.as_str(),
+                stream.granted
+            )
+        })
+        .collect::<Vec<_>>();
+    let sessions = lifecycle
+        .sessions()
+        .into_iter()
+        .map(|session| {
+            format!(
+                "{}:{}:{}:{}:{}:{}:{}:{}",
+                session.slot,
+                ids.id_for(session.peer.as_bytes()),
+                cap_name(session.cap),
+                ids.id_for(session.target.as_bytes()),
+                session.phase.as_str(),
+                session.granted,
+                session.sealed,
+                session.boundary
+            )
+        })
+        .collect::<Vec<_>>();
+    let rate = lifecycle
+        .rate_entries()
+        .into_iter()
+        .map(|(peer, value)| format!("{peer}:{value}"))
+        .collect::<Vec<_>>();
+    let mut records: Vec<(u32, String)> = records
+        .records()
+        .values()
+        .map(|record| {
+            let id = ids.id_for(&record.node.0);
+            (id, format!("{id}:{}:{}", record.revision, record.verify()))
+        })
+        .collect();
+    records.sort_by_key(|(id, _)| *id);
+    let records = records
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>();
+    let names = names
+        .entries()
+        .into_iter()
+        .map(|(name, key)| format!("{}:{}", escape(&name), ids.id_for(key.as_bytes())))
+        .collect::<Vec<_>>();
+
+    format!(
+        "node={node_id};disk={disk};peers={};blocked={};seeds={};admission=[{}];conns=[{}];streams=[{}];sessions=[{}];records=[{}];rate=[{}];names=[{}]",
+        peers_text(ids, &access),
+        list_ids(ids, access.blocked().iter()),
+        list_ids(ids, access.seeds().iter()),
+        admission
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        conns.join(","),
+        streams.join(","),
+        sessions.join(","),
+        records.join(","),
+        rate.join(","),
+        names.join(",")
+    )
+}
+
+fn cap_name(cap: Capability) -> &'static str {
+    match cap {
+        Capability::Shell => "shell",
+        Capability::Copy => "copy",
+        Capability::Telemetry => "telemetry",
+        Capability::Machine => "machine",
+    }
+}
+
+fn escape(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+            text.push(character);
+        } else {
+            text.push('%');
+            text.push_str(&format!("{:x}", u32::from(character)));
+        }
+    }
+    text
+}
+
+fn peers_text(ids: &mut KeyIds, state: &switchboard::access::State) -> String {
+    let mut peers: Vec<(u32, String)> = state
+        .grants()
+        .iter()
+        .map(|(key, grant)| {
+            let id = ids.id_for(key.as_bytes());
+            let caps = caps_text(&grant.caps);
+            (
+                id,
+                format!(
+                    "{id}:{caps}:{}",
+                    escape(grant.label.as_deref().unwrap_or("-"))
+                ),
+            )
+        })
+        .collect();
+    peers.sort_by_key(|(id, _)| *id);
+    peers
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn list_ids<'a>(ids: &mut KeyIds, keys: impl Iterator<Item = &'a PublicKey>) -> String {
+    let mut values = keys
+        .map(|key| ids.id_for(key.as_bytes()))
+        .collect::<Vec<_>>();
+    values.sort_unstable();
+    values
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn acl_state_text(ids: &mut KeyIds, state: &switchboard::access::State) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        ids.id_for(state.node().as_bytes()),
+        peers_text(ids, state),
+        list_ids(ids, state.blocked().iter()),
+        list_ids(ids, state.seeds().iter())
+    )
 }
 
 type Trace = BTreeMap<(String, u32), String>;
@@ -708,7 +946,13 @@ fn run_harness(name: &str, commands: &[String], dir: &Path, trace: &Trace) -> Re
         let expected = trace.get(&(name.to_owned(), index)).ok_or_else(|| {
             format!("{name}: missing canonical state for command {index} ({line})")
         })?;
-        let actual = harness.canonical();
+        let mut actual = harness.canonical();
+        // Shrinker self-test only: corrupt the final observation so a known
+        // failure exists without changing the production adapter.
+        if std::env::var_os("SWITCHBOARD_PEERING_FAULT").is_some() && position + 1 == commands.len()
+        {
+            actual.push_str(":faulted");
+        }
         if &actual != expected {
             return Err(format!(
                 "{name}: canonical state mismatch after {line}\nexpected: {expected}\nactual:   {actual}"
@@ -732,6 +976,15 @@ pub fn run_cases(root: &Path) -> Result<usize, String> {
         }
     }
     Ok(total)
+}
+
+/// Replay one case against a trace produced by `ReplayMain.lean`. Used by the
+/// lifecycle trace gate: production events become commands, Lean emits the
+/// expected canonical state after each one, and the adapter must reproduce it.
+pub fn run_case(name: &str, commands: &[String], trace_path: &Path) -> Result<(), String> {
+    let trace = load_trace(trace_path)?;
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    run_harness(name, commands, dir.path(), &trace)
 }
 
 pub fn run_generated(path: &Path) -> Result<usize, String> {

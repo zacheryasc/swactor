@@ -21,7 +21,8 @@ use telemetry::{
 };
 use tokio::sync::{Semaphore, watch};
 
-use switchboard::access::{Access, Capability};
+use switchboard::access::Capability;
+use switchboard::authority::Authority;
 
 #[cfg(not(test))]
 pub const MAX_COLLECTORS: usize = 32;
@@ -53,14 +54,14 @@ pub fn serve(
     engine: &EngineHandle,
     connection: Connection,
     endpoint: Arc<TelemetryEndpoint>,
-    access: Access,
+    authority: std::sync::Arc<Authority>,
     pulls: &MemberPulls,
     observability: crate::observability::Observability,
 ) {
     // Every node serves telemetry; the authenticated peer must hold the local
     // `telemetry` capability. Admission alone is not enough.
     let Some(authorization) =
-        access.authorize_connection(&connection.remote_id(), Some(Capability::Telemetry))
+        authority.authorize_connection(&connection.remote_id(), Some(Capability::Telemetry))
     else {
         connection.close(1u32.into(), b"telemetry access required");
         return;

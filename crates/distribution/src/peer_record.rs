@@ -227,6 +227,21 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     #[test]
+    fn tie_decimal_spells_the_512_bit_signature() {
+        let key = Keypair::generate();
+        let mut record = PeerRecord::signed(&key, 1, None, Vec::new(), None, 1);
+        record.signature = Signature([0; 64]);
+        assert_eq!(record.tie_decimal(), "0");
+        record.signature.0[63] = 1;
+        assert_eq!(record.tie_decimal(), "1");
+        record.signature = Signature([0xFF; 64]);
+        assert_eq!(
+            record.tie_decimal(),
+            "13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084095"
+        );
+    }
+
+    #[test]
     fn signature_roundtrip_and_tamper_rejection() {
         let key = Keypair::generate();
         let record = PeerRecord::signed(

@@ -3,8 +3,11 @@
 //!
 //! Every exported edge is loaded as a canonical source state, applied through
 //! the same `Access` methods the runtime uses, and compared field-for-field with
-//! the canonical destination state. No reachability trace is trusted: each edge
-//! independently proves that the Rust transition agrees with Lean.
+//! the canonical destination state. Each edge is also applied through the pure
+//! `authority_core` transition so the extracted bounded core and the
+//! production-backed adapter are checked against the same Lean edge. No
+//! reachability trace is trusted: each edge independently proves that the Rust
+//! transition agrees with Lean.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -12,6 +15,9 @@ use std::path::Path;
 
 use iroh::{PublicKey, SecretKey};
 use switchboard::access::{Access, Capability};
+use switchboard::authority_core::{Conn, Event, Lifecycle, Session, Stream};
+
+use crate::table::{parse_event, parse_state, state_key};
 
 const SELF: u8 = 9;
 
@@ -67,222 +73,12 @@ fn caps_from_mask(mask: u32) -> BTreeSet<Capability> {
     caps
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ConnAbs {
-    peer: u32,
-    gate: u32,
-    /// Capabilities observed when the connection was accepted.
-    baseline: u32,
-    is_open: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StreamAbs {
-    conn: u32,
-    cap: u32,
-    target_ok: bool,
-    phase: u32,
-    granted: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SessionAbs {
-    peer: u32,
-    cap: u32,
-    phase: u32,
-    granted: bool,
-    sealed: bool,
-    drained: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct AbsState {
-    peer_caps: Vec<u32>,
-    peer_present: u128,
-    blocked: u128,
-    seeds: u128,
-    conns: Vec<Option<ConnAbs>>,
-    streams: Vec<Option<StreamAbs>>,
-    sessions: Vec<Option<SessionAbs>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Event {
-    Grant(u32, u32),
-    Revoke(u32, u32),
-    Drop(u32),
-    Restart,
-    Connect(u32, u32, u32),
-    Disconnect(u32),
-    Open(u32, u32, u32, bool),
-    Start(u32),
-    Effect(u32),
-    StartSession(u32, u32, u32, bool),
-    EffectSession(u32),
-    ControlSession(u32),
-    CancelSession(u32),
-    ReleaseSession(u32),
-    AclChange,
-}
-
-fn bool_from(text: &str) -> Result<bool, String> {
-    match text {
-        "0" | "false" => Ok(false),
-        "1" | "true" => Ok(true),
-        _ => Err(format!("invalid boolean {text}")),
-    }
-}
-
-fn parse_list<T>(text: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<Vec<T>, String> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    text.split(',').map(parse).collect()
-}
-
-fn parse_state(line: &str) -> Result<AbsState, String> {
-    let parts: Vec<&str> = line.split('|').collect();
-    if parts.len() != 7 {
-        return Err(format!("state must have 7 fields: {line}"));
-    }
-    let peer_caps = parse_list(parts[0], |value| {
-        value
-            .parse::<u32>()
-            .map_err(|_| format!("invalid cap mask {value}"))
-    })?;
-    let peer_present = parts[1]
-        .parse::<u128>()
-        .map_err(|_| format!("invalid peer present mask {}", parts[1]))?;
-    let blocked = parts[2]
-        .parse::<u128>()
-        .map_err(|_| format!("invalid blocked mask {}", parts[2]))?;
-    let seeds = parts[3]
-        .parse::<u128>()
-        .map_err(|_| format!("invalid seeds mask {}", parts[3]))?;
-    let conns = parse_list(parts[4], |value| {
-        if value == "-" {
-            return Ok(None);
-        }
-        let fields: Vec<&str> = value.split('/').collect();
-        if fields.len() != 4 {
-            return Err(format!("invalid connection {value}"));
-        }
-        Ok(Some(ConnAbs {
-            peer: fields[0]
-                .parse()
-                .map_err(|_| format!("invalid conn peer {}", fields[0]))?,
-            gate: fields[1]
-                .parse()
-                .map_err(|_| format!("invalid conn gate {}", fields[1]))?,
-            baseline: fields[2]
-                .parse()
-                .map_err(|_| format!("invalid conn baseline {}", fields[2]))?,
-            is_open: bool_from(fields[3])?,
-        }))
-    })?;
-    let streams = parse_list(parts[5], |value| {
-        if value == "-" {
-            return Ok(None);
-        }
-        let fields: Vec<&str> = value.split('/').collect();
-        if fields.len() != 5 {
-            return Err(format!("invalid stream {value}"));
-        }
-        Ok(Some(StreamAbs {
-            conn: fields[0]
-                .parse()
-                .map_err(|_| format!("invalid stream conn {}", fields[0]))?,
-            cap: fields[1]
-                .parse()
-                .map_err(|_| format!("invalid stream cap {}", fields[1]))?,
-            target_ok: bool_from(fields[2])?,
-            phase: fields[3]
-                .parse()
-                .map_err(|_| format!("invalid stream phase {}", fields[3]))?,
-            granted: bool_from(fields[4])?,
-        }))
-    })?;
-    let sessions = parse_list(parts[6], |value| {
-        if value == "-" {
-            return Ok(None);
-        }
-        let fields: Vec<&str> = value.split('/').collect();
-        if fields.len() != 6 {
-            return Err(format!("invalid session {value}"));
-        }
-        Ok(Some(SessionAbs {
-            peer: fields[0]
-                .parse()
-                .map_err(|_| format!("invalid session peer {}", fields[0]))?,
-            cap: fields[1]
-                .parse()
-                .map_err(|_| format!("invalid session cap {}", fields[1]))?,
-            phase: fields[2]
-                .parse()
-                .map_err(|_| format!("invalid session phase {}", fields[2]))?,
-            granted: bool_from(fields[3])?,
-            sealed: bool_from(fields[4])?,
-            drained: bool_from(fields[5])?,
-        }))
-    })?;
-    Ok(AbsState {
-        peer_caps,
-        peer_present,
-        blocked,
-        seeds,
-        conns,
-        streams,
-        sessions,
-    })
-}
-
-fn parse_event(text: &str) -> Result<Event, String> {
-    let parts: Vec<&str> = text.split_whitespace().collect();
-    let number = |index: usize| -> Result<u32, String> {
-        parts
-            .get(index)
-            .ok_or_else(|| format!("missing argument {index}: {text}"))?
-            .parse()
-            .map_err(|_| format!("invalid number: {text}"))
-    };
-    let target = |index: usize| -> Result<bool, String> {
-        match parts.get(index).copied() {
-            Some("node") => Ok(true),
-            Some("wrong") => Ok(false),
-            other => Err(format!("invalid target {other:?}: {text}")),
-        }
-    };
-    match parts.first().copied() {
-        Some("grant") => Ok(Event::Grant(number(1)?, number(2)?)),
-        Some("revoke") => Ok(Event::Revoke(number(1)?, number(2)?)),
-        Some("drop") => Ok(Event::Drop(number(1)?)),
-        Some("restart") => Ok(Event::Restart),
-        Some("connect") => Ok(Event::Connect(number(1)?, number(2)?, number(3)?)),
-        Some("disconnect") => Ok(Event::Disconnect(number(1)?)),
-        Some("open") => Ok(Event::Open(number(1)?, number(2)?, number(3)?, target(4)?)),
-        Some("start") => Ok(Event::Start(number(1)?)),
-        Some("effect") => Ok(Event::Effect(number(1)?)),
-        Some("startSession") => Ok(Event::StartSession(
-            number(1)?,
-            number(2)?,
-            number(3)?,
-            target(4)?,
-        )),
-        Some("effectSession") => Ok(Event::EffectSession(number(1)?)),
-        Some("controlSession") => Ok(Event::ControlSession(number(1)?)),
-        Some("cancelSession") => Ok(Event::CancelSession(number(1)?)),
-        Some("releaseSession") => Ok(Event::ReleaseSession(number(1)?)),
-        Some("aclChange") => Ok(Event::AclChange),
-        other => Err(format!("unknown event {other:?}: {text}")),
-    }
-}
-
 struct Machine {
     access: Access,
     peers: usize,
-    conns: Vec<Option<ConnAbs>>,
-    streams: Vec<Option<StreamAbs>>,
-    sessions: Vec<Option<SessionAbs>>,
+    conns: Vec<Option<Conn>>,
+    streams: Vec<Option<Stream>>,
+    sessions: Vec<Option<Session>>,
 }
 
 impl Machine {
@@ -300,15 +96,15 @@ impl Machine {
         }
     }
 
-    fn from_state(state: &AbsState) -> Result<Self, String> {
+    fn from_state(state: &Lifecycle) -> Result<Self, String> {
         if state.seeds != 0 {
             return Err("BFS corpus carries seeds that in-memory Access cannot set".into());
         }
         let node = self_key();
         let access = Access::in_memory(node, []);
         for p in 1..state.peer_caps.len() as u32 {
-            let present = state.peer_present & (1u128 << p) != 0;
-            let blocked = state.blocked & (1u128 << p) != 0;
+            let present = state.peer_present & (1u64 << p) != 0;
+            let blocked = state.blocked & (1u64 << p) != 0;
             let caps = state.peer_caps[p as usize];
             if present || blocked || caps != 0 {
                 access
@@ -330,12 +126,12 @@ impl Machine {
         })
     }
 
-    fn state(&self) -> AbsState {
+    fn state(&self) -> Lifecycle {
         let snapshot = self.access.snapshot();
         let mut peer_caps = vec![0; self.peers];
-        let mut peer_present = 0u128;
-        let mut blocked = 0u128;
-        let mut seeds = 0u128;
+        let mut peer_present = 0u64;
+        let mut blocked = 0u64;
+        let mut seeds = 0u64;
         for p in 1..peer_caps.len() as u32 {
             let key = peer_key(p);
             peer_caps[p as usize] = snapshot
@@ -343,16 +139,16 @@ impl Machine {
                 .get(&key)
                 .map_or(0, |grant| cap_mask(&grant.caps));
             if snapshot.grants().contains_key(&key) {
-                peer_present |= 1u128 << p;
+                peer_present |= 1u64 << p;
             }
             if snapshot.blocked().contains(&key) {
-                blocked |= 1u128 << p;
+                blocked |= 1u64 << p;
             }
             if snapshot.seeds().contains(&key) {
-                seeds |= 1u128 << p;
+                seeds |= 1u64 << p;
             }
         }
-        AbsState {
+        Lifecycle {
             peer_caps,
             peer_present,
             blocked,
@@ -480,7 +276,7 @@ impl Machine {
                     return Ok(false);
                 }
                 let baseline = self.cap_mask(*p);
-                self.conns[slot] = Some(ConnAbs {
+                self.conns[slot] = Some(Conn {
                     peer: *p,
                     gate: *gate,
                     baseline,
@@ -501,7 +297,7 @@ impl Machine {
                 self.revoke_peer(peer);
                 Ok(true)
             }
-            Event::Open(slot, conn, cap, target_ok) => {
+            Event::OpenStream(slot, conn, cap, target_ok) => {
                 let slot = *slot as usize;
                 let conn_slot = *conn as usize;
                 if slot >= self.streams.len() || self.streams[slot].is_some() || *cap >= 2 {
@@ -520,7 +316,7 @@ impl Machine {
                 {
                     return Ok(false);
                 }
-                self.streams[slot] = Some(StreamAbs {
+                self.streams[slot] = Some(Stream {
                     conn: *conn,
                     cap: *cap,
                     target_ok: *target_ok,
@@ -529,7 +325,7 @@ impl Machine {
                 });
                 Ok(true)
             }
-            Event::Start(slot) => {
+            Event::StartStream(slot) => {
                 let slot = *slot as usize;
                 let Some(Some(stream)) = self.streams.get(slot) else {
                     return Ok(false);
@@ -551,7 +347,7 @@ impl Machine {
                 self.streams[slot].as_mut().unwrap().granted = true;
                 Ok(true)
             }
-            Event::Effect(slot) => {
+            Event::EffectStream(slot) => {
                 let Some(Some(stream)) = self.streams.get(*slot as usize) else {
                     return Ok(false);
                 };
@@ -571,7 +367,7 @@ impl Machine {
                 if !target_ok || !self.access.allows(&peer_key(*p), capability) {
                     return Ok(false);
                 }
-                self.sessions[slot] = Some(SessionAbs {
+                self.sessions[slot] = Some(Session {
                     peer: *p,
                     cap: *cap,
                     phase: 1,
@@ -621,72 +417,11 @@ impl Machine {
     }
 }
 
-fn state_key(state: &AbsState) -> String {
-    let caps = state
-        .peer_caps
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let conns = state
-        .conns
-        .iter()
-        .map(|conn| match conn {
-            None => "-".to_owned(),
-            Some(conn) => format!(
-                "{}/{}/{}/{}",
-                conn.peer,
-                conn.gate,
-                conn.baseline,
-                if conn.is_open { "1" } else { "0" }
-            ),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let streams = state
-        .streams
-        .iter()
-        .map(|stream| match stream {
-            None => "-".to_owned(),
-            Some(stream) => format!(
-                "{}/{}/{}/{}/{}",
-                stream.conn,
-                stream.cap,
-                if stream.target_ok { "1" } else { "0" },
-                stream.phase,
-                if stream.granted { "1" } else { "0" }
-            ),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let sessions = state
-        .sessions
-        .iter()
-        .map(|session| match session {
-            None => "-".to_owned(),
-            Some(session) => format!(
-                "{}/{}/{}/{}/{}/{}",
-                session.peer,
-                session.cap,
-                session.phase,
-                if session.granted { "1" } else { "0" },
-                if session.sealed { "1" } else { "0" },
-                if session.drained { "1" } else { "0" }
-            ),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        caps, state.peer_present, state.blocked, state.seeds, conns, streams, sessions
-    )
-}
-
 /// Replay every edge in a canonical BFS transition table.
 pub fn run(path: &Path) -> Result<usize, String> {
     let text =
         fs::read_to_string(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    let mut states: Vec<Option<AbsState>> = Vec::new();
+    let mut states: Vec<Option<Lifecycle>> = Vec::new();
     let mut edges: Vec<(usize, Event, usize)> = Vec::new();
     let mut expected_states = None;
     let mut expected_edges = None;
@@ -768,6 +503,22 @@ pub fn run(path: &Path) -> Result<usize, String> {
             let target_state = states
                 .get(target)
                 .ok_or_else(|| format!("edge target {target} has no state"))?;
+            let core_next = source_state.step(event).ok_or_else(|| {
+                format!(
+                    "core: rejected an edge the BFS accepted: {} -> {}",
+                    state_key(source_state),
+                    state_key(target_state)
+                )
+            })?;
+            if &core_next != target_state {
+                return Err(format!(
+                    "core: state mismatch\n  source: {}\n  event:  {:?}\n  expected: {}\n  actual:   {}",
+                    state_key(source_state),
+                    event,
+                    state_key(target_state),
+                    state_key(&core_next)
+                ));
+            }
             let deep_acl = matches!(
                 event,
                 Event::Grant(..) | Event::Revoke(..) | Event::Drop(..)

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use distribution::peer_record_actor::PeerMap;
 use switchboard::access::{Access, Capability};
+use switchboard::authority::Authority;
 
 pub const VERSION: u32 = 1;
 pub(crate) const MAX_LIST: usize = 64;
@@ -79,7 +80,7 @@ impl<'de> Deserialize<'de> for Envelope {
     }
 }
 
-pub fn handle(access: &Access, map: &PeerMap, name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+pub fn handle(authority: &Authority, map: &PeerMap, name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let Envelope(mut fields) = serde_json::from_slice(bytes)?;
     let version = fields
         .remove("version")
@@ -110,7 +111,7 @@ pub fn handle(access: &Access, map: &PeerMap, name: &str, bytes: &[u8]) -> Resul
     let op: Op = serde_json::from_value(Value::Object(fields.into_iter().collect()))?;
     let response = match op {
         Op::Status => {
-            let state = access.snapshot();
+            let state = authority.access().snapshot();
             json!({
                 "ok": true,
                 "version": VERSION,
@@ -124,17 +125,24 @@ pub fn handle(access: &Access, map: &PeerMap, name: &str, bytes: &[u8]) -> Resul
                 "known": map.len(),
             })
         }
-        Op::Peers => peers(access, map),
+        Op::Peers => peers(authority.access(), map),
         Op::Grant { key, caps, label } => {
-            let state = access.grant(key, caps, label)?;
+            if !authority.grant(key, caps, label)? {
+                bail!("a node cannot grant itself access");
+            }
+            let state = authority.access().snapshot();
             json!({"ok": true, "key": key.to_string(), "revision": state.revision()})
         }
         Op::Revoke { key, caps } => {
-            let state = access.revoke(key, caps)?;
+            authority.revoke(key, caps)?;
+            let state = authority.access().snapshot();
             json!({"ok": true, "key": key.to_string(), "revision": state.revision()})
         }
         Op::Drop { key } => {
-            let state = access.drop_peer(key)?;
+            if !authority.drop_peer(key)? {
+                bail!("a node cannot drop itself");
+            }
+            let state = authority.access().snapshot();
             json!({"ok": true, "key": key.to_string(), "revision": state.revision()})
         }
     };
@@ -297,25 +305,25 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    fn fixture() -> (tempfile::TempDir, Access, PeerMap) {
+    fn fixture() -> (tempfile::TempDir, Authority, PeerMap) {
         let directory = tempfile::tempdir().unwrap();
         let node = iroh::SecretKey::from_bytes(&[9; 32]).public();
-        let access = Access::load(directory.path(), node, BTreeSet::new()).unwrap();
+        let authority = Authority::new(directory.path(), node, BTreeSet::new()).unwrap();
         let view = Arc::new(RwLock::new(BTreeMap::new()));
-        (directory, access, PeerMap::new(view))
+        (directory, authority, PeerMap::new(view))
     }
 
     #[test]
     fn protocol_version_self_mutation_and_response_bounds() {
-        let (_directory, access, map) = fixture();
-        let status = handle(&access, &map, "node", br#"{"version":1,"op":"status"}"#).unwrap();
+        let (_directory, authority, map) = fixture();
+        let status = handle(&authority, &map, "node", br#"{"version":1,"op":"status"}"#).unwrap();
         assert!(!status.is_empty());
 
-        assert!(handle(&access, &map, "node", br#"{"version":2,"op":"status"}"#).is_err());
-        assert!(handle(&access, &map, "node", br#"{"version":1,"op":"unknown"}"#).is_err());
+        assert!(handle(&authority, &map, "node", br#"{"version":2,"op":"status"}"#).is_err());
+        assert!(handle(&authority, &map, "node", br#"{"version":1,"op":"unknown"}"#).is_err());
         assert!(
             handle(
-                &access,
+                &authority,
                 &map,
                 "node",
                 br#"{"version":1,"op":"status","extra":true}"#
@@ -324,21 +332,21 @@ mod tests {
         );
         assert!(
             handle(
-                &access,
+                &authority,
                 &map,
                 "node",
                 br#"{"version":1,"version":1,"op":"status"}"#
             )
             .is_err()
         );
-        let key = access.snapshot().node();
+        let key = authority.access().snapshot().node();
         let self_grant = format!(r#"{{"version":1,"op":"grant","key":"{key}","caps":["shell"]}}"#);
-        assert!(handle(&access, &map, "node", self_grant.as_bytes()).is_err());
+        assert!(handle(&authority, &map, "node", self_grant.as_bytes()).is_err());
     }
 
     #[test]
     fn malformed_envelopes_and_oversized_responses_are_rejected() {
-        let (_directory, access, map) = fixture();
+        let (_directory, authority, map) = fixture();
         for request in [
             &br#"{"version":"1","op":"status"}"#[..],
             &br#"{"version":1}"#[..],
@@ -346,14 +354,14 @@ mod tests {
             &br#"[]"#[..],
         ] {
             assert!(
-                handle(&access, &map, "node", request).is_err(),
+                handle(&authority, &map, "node", request).is_err(),
                 "accepted {}",
                 String::from_utf8_lossy(request)
             );
         }
         let name = "n".repeat(crate::protocol::MAX_DATA);
         assert!(
-            handle(&access, &map, &name, br#"{"version":1,"op":"status"}"#).is_err(),
+            handle(&authority, &map, &name, br#"{"version":1,"op":"status"}"#).is_err(),
             "oversized status response was accepted"
         );
     }
@@ -378,8 +386,9 @@ mod tests {
             let peer = iroh::SecretKey::from_bytes(&[byte; 32]).public();
             access.grant(peer, None, None).unwrap();
         }
+        let authority = Authority::from_access(access);
         let map = PeerMap::new(Arc::new(RwLock::new(BTreeMap::new())));
-        let response = handle(&access, &map, "node", br#"{"version":1,"op":"peers"}"#).unwrap();
+        let response = handle(&authority, &map, "node", br#"{"version":1,"op":"peers"}"#).unwrap();
         let response: Value = serde_json::from_slice(&response).unwrap();
         assert_eq!(response["peers"].as_array().unwrap().len(), MAX_LIST);
         assert_eq!(response["omitted"], json!(1));
@@ -404,17 +413,17 @@ mod tests {
 
     #[test]
     fn grant_and_peers_are_reported_without_self_authority() {
-        let (_directory, access, map) = fixture();
+        let (_directory, authority, map) = fixture();
         let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
         let grant = format!(
             r#"{{"version":1,"op":"grant","key":"{peer}","caps":["telemetry"],"label":"edge"}}"#
         );
-        let response = handle(&access, &map, "node", grant.as_bytes()).unwrap();
+        let response = handle(&authority, &map, "node", grant.as_bytes()).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&response).unwrap()["ok"],
             json!(true)
         );
-        let peers = handle(&access, &map, "node", br#"{"version":1,"op":"peers"}"#).unwrap();
+        let peers = handle(&authority, &map, "node", br#"{"version":1,"op":"peers"}"#).unwrap();
         let peers: Value = serde_json::from_slice(&peers).unwrap();
         assert_eq!(peers["peers"][0]["label"], json!("edge"));
         assert_eq!(peers["peers"][0]["admitted"], json!(true));

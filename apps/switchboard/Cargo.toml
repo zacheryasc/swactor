@@ -23,6 +23,7 @@ dashboard = { path = "../../crates/dashboard" }
 distribution = { path = "../../crates/distribution" }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 iroh-driver = { path = "../../crates/iroh-driver", default-features = false }
+peering-core = { path = "../../crates/peering-core" }
 http-body-util = { version = "0.1", optional = true }
 iroh.workspace = true
 # The standalone distribution command sets static levels on these two facades.

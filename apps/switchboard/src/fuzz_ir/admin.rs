@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::admin::{MAX_LIST, MAX_RECORDS, VERSION, handle, parse_args};
 use switchboard::access::{Access, Capability, MAX_BLOCKED, MAX_LABEL, MAX_PEERS};
+use switchboard::authority::Authority;
 
 use super::support::Random;
 
@@ -428,6 +429,15 @@ pub fn generate(seed: u64, count: usize) -> Vec<Case> {
         .collect()
 }
 
+fn handle_access(
+    access: &Access,
+    map: &PeerMap,
+    name: &str,
+    bytes: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    handle(&Authority::from_access(access.clone()), map, name, bytes)
+}
+
 fn decode(bytes: &[u8], context: &str) -> Result<Value, String> {
     serde_json::from_slice(bytes).map_err(|error| format!("{context}: decode response: {error}"))
 }
@@ -440,7 +450,7 @@ fn accepted(
 ) -> Result<Value, String> {
     let bytes =
         serde_json::to_vec(request).map_err(|error| format!("{context}: encode: {error}"))?;
-    let response = handle(access, map, "node", &bytes)
+    let response = handle_access(access, map, "node", &bytes)
         .map_err(|error| format!("{context}: expected success: {error:#}"))?;
     let value = decode(&response, context)?;
     if value["ok"] != json!(true) {
@@ -635,7 +645,7 @@ pub fn run(case: &Case) -> Result<Vec<String>, String> {
             Op::Peers { ok } => {
                 let bytes = serde_json::to_vec(&json!({"version": VERSION, "op": "peers"}))
                     .map_err(|error| error.to_string())?;
-                let result = handle(&access, &map, "node", &bytes);
+                let result = handle_access(&access, &map, "node", &bytes);
                 if *ok {
                     let response = result.map_err(|error| format!("peers: {error:#}"))?;
                     let value = decode(&response, "peers")?;
@@ -664,7 +674,7 @@ pub fn run(case: &Case) -> Result<Vec<String>, String> {
                 });
                 let bytes = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
                 if !expect_ok {
-                    if handle(&access, &map, "node", &bytes).is_ok() {
+                    if handle_access(&access, &map, "node", &bytes).is_ok() {
                         return Err(format!("grant: expected rejection for peer {peer}"));
                     }
                     if revision(&access) != before.revision() {
@@ -673,7 +683,7 @@ pub fn run(case: &Case) -> Result<Vec<String>, String> {
                     observations.push("grant-rejected".into());
                     continue;
                 }
-                let response = handle(&access, &map, "node", &bytes)
+                let response = handle_access(&access, &map, "node", &bytes)
                     .map_err(|error| format!("grant: {error:#}"))?;
                 let response = decode(&response, "grant")?;
                 if response["revision"] != json!(before.revision() + 1) {
@@ -735,7 +745,7 @@ pub fn run(case: &Case) -> Result<Vec<String>, String> {
                 });
                 let bytes = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
                 if !expect_ok {
-                    if handle(&access, &map, "node", &bytes).is_ok() {
+                    if handle_access(&access, &map, "node", &bytes).is_ok() {
                         return Err(format!("drop: expected rejection for peer {peer}"));
                     }
                     if revision(&access) != before.revision() {
@@ -744,7 +754,7 @@ pub fn run(case: &Case) -> Result<Vec<String>, String> {
                     observations.push("drop-rejected".into());
                     continue;
                 }
-                let response = handle(&access, &map, "node", &bytes)
+                let response = handle_access(&access, &map, "node", &bytes)
                     .map_err(|error| format!("drop: {error:#}"))?;
                 let response = decode(&response, "drop")?;
                 if response["revision"] != json!(before.revision() + 1) {
@@ -761,7 +771,7 @@ pub fn run(case: &Case) -> Result<Vec<String>, String> {
             }
             Op::Reject { bytes } => {
                 let before = revision(&access);
-                if handle(&access, &map, "node", bytes).is_ok() {
+                if handle_access(&access, &map, "node", bytes).is_ok() {
                     return Err(format!(
                         "reject: malformed request was accepted: {}",
                         String::from_utf8_lossy(bytes)
@@ -794,7 +804,7 @@ pub fn run(case: &Case) -> Result<Vec<String>, String> {
                 let bytes = serde_json::to_vec(&request)
                     .map_err(|error| format!("args: encode: {error}"))?;
                 let before = revision(&access);
-                let result = handle(&access, &map, "node", &bytes);
+                let result = handle_access(&access, &map, "node", &bytes);
                 match expect {
                     ArgsExpect::Read => {
                         result.map_err(|error| format!("args read: {error:#}"))?;

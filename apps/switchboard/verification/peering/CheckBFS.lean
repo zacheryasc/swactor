@@ -107,7 +107,8 @@ def run (b : Bounds) (maxStates deadlineMs : Nat) : IO Exploration := do
     initials.toArray 0 visited 0 failures 0
   let result := exploration.result
   IO.println s!"bfs: bounds=({b.peers},{b.caps},{b.blocked},{b.conns},{b.sessions}) events={events.length} states={result.states} edges={result.edges} max_depth={result.maxDepth} failures={result.failures} closure={result.closure} elapsed_ms={result.elapsedMs}"
-  IO.FS.writeFile "cases/bfs-metrics.json" (json result ++ "\n")
+  let metricsPath := (← IO.getEnv "PEERING_BFS_METRICS").getD "cases/bfs-metrics.json"
+  IO.FS.writeFile metricsPath (json result ++ "\n")
   pure exploration
 
 /-- Every depth-checker reachable state must already be in the BFS closure. -/

@@ -10,7 +10,7 @@ lean --version | grep -Fq 'version 4.33.1'
 # Regenerate the Lean-derived Rust schema and model checks before compiling.
 ./check.sh
 (cd "$root" && cargo fmt --check)
-(cd "$root" && cargo clippy -p switchboard -p distribution --all-targets -- -D warnings)
+(cd "$root" && cargo clippy -p switchboard -p distribution -p peering-core --all-targets -- -D warnings)
 (cd "$root" && cargo check --locked --manifest-path apps/switchboard/fuzz/Cargo.toml)
 (cd "$root" && cargo xtask check-switchboard-session)
 # PR lane keeps the ACL quotient at the small declared bound; the nightly gate
@@ -26,6 +26,9 @@ PEERING_BFS_BOUNDS="${PEERING_BFS_BOUNDS:-2,2,1,1,1}" \
     PEERING_BFS_CORPUS=cases/bfs-transitions.txt ./bfs-corpus.sh
 (cd "$root" && PEERING_BFS_CORPUS="$root/apps/switchboard/verification/peering/cases/bfs-transitions.txt" \
     cargo test --locked -p switchboard --test peering_bfs)
+# Track E: regenerate the total bounded transition table and replay every row
+# through the pure core, plus the injected-mismatch negative control.
+./core-equivalence.sh
 PEERING_FUZZ_ROUNDS="${PEERING_FUZZ_ROUNDS:-4}" ./fuzz.sh
 # A capped exploration must refuse closure rather than claim it.
 PEERING_BFS_MAX_STATES=8 PEERING_BFS_DIFF_DEPTH=0 PEERING_BFS_SKIP_BUILD=1 \

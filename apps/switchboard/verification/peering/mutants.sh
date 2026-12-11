@@ -103,8 +103,8 @@ fi
 if [[ "$only" == "all" || "$only" == "authority" || "$only" == "acl" ]]; then
     run_target authority switchboard \
         apps/switchboard/src/authority.rs \
-        'connection_allowed|stream_allowed|session_allowed|effect_allowed|control_allowed|revocation_decision' \
-        --lib --test peering_oracle -- \
+        'connection_allowed|stream_allowed|session_allowed|effect_allowed|control_allowed|revocation_decision|Lifecycle::(open_connection|close_peer|connect|disconnect|acl_change|open_stream|start_stream|cancel_stream|begin_session|effect_session|control_session|cancel_session)' \
+        --lib --test peering_oracle --test peering_trace -- \
         --skip runtime_peer_and_blocked_bounds_are_enforced \
         --skip commit_crash_child || status=1
 fi

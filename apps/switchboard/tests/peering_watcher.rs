@@ -1,8 +1,9 @@
 //! Real `Access::authorize_connection` + revocation-watcher closure.
 //!
-//! These are the ACL-3/ACL-4 conformance cases on the production path: a live
-//! iroh connection, the real watcher, and a real ACL mutation. The test-local
-//! `Authority` lifecycle table is not involved.
+//! The first cases are the ACL-3/ACL-4 conformance cases on the raw production
+//! path: a live iroh connection, the real watcher, and a real ACL mutation.
+//! Later cases drive the shared `Authority` lifecycle table through the same
+//! transitions (alive refresh, baseline loss, revocation, transport close).
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -229,17 +230,12 @@ fn preserving_grant_keeps_connection_open() {
 /// open after `copy` is revoked.
 #[test]
 fn alive_refresh_rebases_then_later_capability_loss_closes() {
-    use distribution::peer_record::PeerRecordStore;
-    use distribution::types::NodeId;
     use switchboard::authority::Authority;
-    use switchboard::names::NameBindings;
 
     let directory = tempfile::tempdir().expect("tempdir");
     let node = key(7);
     let peer = key(9);
     let authority = Authority::new(directory.path(), node, BTreeSet::new()).expect("authority");
-    let records = PeerRecordStore::new(NodeId(*node.as_bytes()), []);
-    let names = NameBindings::load(directory.path(), node).expect("names");
 
     authority
         .grant(peer, Some(BTreeSet::from([Capability::Shell])), None)
@@ -253,16 +249,69 @@ fn alive_refresh_rebases_then_later_capability_loss_closes() {
         )
         .expect("widen");
     assert!(
-        authority.canonical(&records, &names).contains("0:1:-:true"),
+        authority
+            .lifecycle()
+            .connection(0)
+            .is_some_and(|conn| conn.open),
         "alive refresh must keep the connection open"
     );
     authority
         .revoke(peer, Some(BTreeSet::from([Capability::Copy])))
         .expect("revoke copy");
     assert!(
-        authority
-            .canonical(&records, &names)
-            .contains("0:1:-:false"),
+        !authority
+            .lifecycle()
+            .connection(0)
+            .is_some_and(|conn| conn.open),
         "revoking a capability added by the refresh must close the connection"
     );
+}
+
+/// Transport close retires the shared lifecycle slot through the same
+/// `AuthorizedConnection::spawn` path every production accept uses.
+#[test]
+fn transport_close_retires_the_authority_slot() {
+    use std::sync::Arc;
+
+    use switchboard::authority::Authority;
+
+    let engine = engine();
+    let tasks = engine.task_spawner();
+    let done = spawn_body(tasks.clone(), async move {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let peer = key(8);
+        let authority =
+            Arc::new(Authority::new(directory.path(), key(7), BTreeSet::new()).expect("authority"));
+        authority
+            .grant(peer, Some(BTreeSet::from([Capability::Shell])), None)
+            .expect("grant");
+        let (server, client, client_conn, server_conn) = connect_pair().await;
+        let authorized = authority
+            .authorize_connection(&peer, None)
+            .expect("connection must be authorized");
+        let slot = authorized.connection_id();
+        authorized.spawn(&tasks, server_conn);
+        assert!(
+            authority
+                .lifecycle()
+                .connection(slot)
+                .is_some_and(|conn| conn.open)
+        );
+        client_conn.close(0u32.into(), b"test close");
+        while authority
+            .lifecycle()
+            .connection(slot)
+            .is_some_and(|conn| conn.open)
+        {
+            tokio::task::yield_now().await;
+        }
+        client.close().await;
+        server.close().await;
+    });
+    assert!(
+        done.wait_deadline(Duration::from_secs(30))
+            .expect("authority transport test did not finish"),
+        "authority transport test body panicked"
+    );
+    drop(engine);
 }

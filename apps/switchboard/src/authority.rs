@@ -1,21 +1,22 @@
-//! Peering authority seams and conformance state.
+//! Peering authority seams: the ACL plus the connection/stream/session
+//! lifecycle table shared by production services and the Lean conformance
+//! harness.
 //!
-//! The ACL remains the only source of authority. This module holds the
-//! connection/stream/session decisions that the shell, telemetry, machine and
-//! copy services share, so the Lean oracle and the runtime exercise the same
-//! predicates. The lifecycle table is deliberately local: production services
-//! call the gate functions; the conformance harness drives the table.
+//! The ACL remains the only source of authority. [`Authority`] owns the real
+//! [`Access`] store and a [`Lifecycle`]; the shell, telemetry, machine and copy
+//! services call the same methods the oracle harness calls. Canonical-state
+//! formatting and model key numbering live in the test adapter, not here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::Result;
-use distribution::peer_record::PeerRecordStore;
+use anyhow::{Result, bail};
 use iroh::PublicKey;
 use parking_lot::Mutex;
 
-use crate::access::{Access, Capability};
-use crate::names::NameBindings;
+use crate::access::{Access, Capability, ConnectionAuthorization};
+use crate::authority_trace::{AuthorityEvent, AuthorityTrace};
 
 /// One connection gate decision: admission plus an optional accept-time
 /// capability. This is the same predicate used by [`Access::authorize_connection`].
@@ -124,7 +125,7 @@ struct Stream {
     conn: u32,
     peer: PublicKey,
     cap: Capability,
-    target: u32,
+    target: PublicKey,
     phase: StreamPhase,
     granted: bool,
 }
@@ -133,7 +134,7 @@ struct Stream {
 struct Session {
     peer: PublicKey,
     cap: Capability,
-    target: u32,
+    target: PublicKey,
     phase: SessionPhase,
     granted: bool,
     sealed: bool,
@@ -146,127 +147,146 @@ struct Inner {
     streams: BTreeMap<u32, Stream>,
     sessions: BTreeMap<u32, Session>,
     rate: BTreeMap<u32, u64>,
+    next_conn: u32,
+    next_stream: u32,
+    next_session: u32,
 }
 
-/// Stable key-to-model-ID table. Production traces replay against the same
-/// numeric IDs; conformance tests register the deterministic corpus keys.
-#[derive(Default)]
-struct KeyIds {
-    ids: BTreeMap<[u8; 32], u32>,
-    next: u32,
-}
-
-impl KeyIds {
-    fn with_self(node: &PublicKey) -> Self {
-        let mut ids = BTreeMap::new();
-        ids.insert(*node.as_bytes(), 9);
-        Self { ids, next: 1 }
+impl Inner {
+    fn alloc_conn(&mut self) -> u32 {
+        loop {
+            self.next_conn = self.next_conn.wrapping_add(1);
+            let slot = self.next_conn;
+            if slot != 0
+                && !self.conns.contains_key(&slot)
+                && !self.streams.contains_key(&slot)
+                && !self.sessions.contains_key(&slot)
+            {
+                return slot;
+            }
+        }
     }
 
-    fn id_for(&mut self, bytes: &[u8; 32]) -> u32 {
-        if let Some(id) = self.ids.get(bytes) {
-            return *id;
+    fn alloc_stream(&mut self) -> u32 {
+        loop {
+            self.next_stream = self.next_stream.wrapping_add(1);
+            let slot = self.next_stream;
+            if slot != 0
+                && !self.conns.contains_key(&slot)
+                && !self.streams.contains_key(&slot)
+                && !self.sessions.contains_key(&slot)
+            {
+                return slot;
+            }
         }
-        while self.ids.values().any(|id| *id == self.next) || self.next == 9 {
-            self.next += 1;
+    }
+
+    fn alloc_session(&mut self) -> u32 {
+        loop {
+            self.next_session = self.next_session.wrapping_add(1);
+            let slot = self.next_session;
+            if slot != 0
+                && !self.conns.contains_key(&slot)
+                && !self.streams.contains_key(&slot)
+                && !self.sessions.contains_key(&slot)
+            {
+                return slot;
+            }
         }
-        let id = self.next;
-        self.next += 1;
-        self.ids.insert(*bytes, id);
-        id
     }
 }
 
-/// Runtime authority state. ACL mutations go through [`Access`]; connection and
-/// stream/session transitions use the same gates the services call.
-pub struct Authority {
-    access: Access,
-    directory: PathBuf,
+/// One connection in the lifecycle table, as the conformance adapter sees it.
+#[derive(Clone, Debug)]
+pub struct ConnView {
+    pub slot: u32,
+    pub peer: PublicKey,
+    pub gate: Option<Capability>,
+    pub open: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamView {
+    pub slot: u32,
+    pub conn: u32,
+    pub peer: PublicKey,
+    pub cap: Capability,
+    pub target: PublicKey,
+    pub phase: StreamPhase,
+    pub granted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionView {
+    pub slot: u32,
+    pub peer: PublicKey,
+    pub cap: Capability,
+    pub target: PublicKey,
+    pub phase: SessionPhase,
+    pub granted: bool,
+    pub sealed: bool,
+    pub boundary: u32,
+}
+
+/// Connection/stream/session transitions. Pure state: every method takes a
+/// short lock, no I/O and no `.await`.
+pub struct Lifecycle {
     node: PublicKey,
     inner: Mutex<Inner>,
-    ids: Mutex<KeyIds>,
 }
 
-impl Authority {
-    pub fn new(directory: &Path, node: PublicKey, seeds: BTreeSet<PublicKey>) -> Result<Self> {
-        let access = Access::load(directory, node, seeds)?;
-        Ok(Self {
-            access,
-            directory: directory.to_owned(),
+impl Lifecycle {
+    pub fn new(node: PublicKey) -> Self {
+        Self {
             node,
             inner: Mutex::new(Inner::default()),
-            ids: Mutex::new(KeyIds::with_self(&node)),
-        })
+        }
     }
 
-    pub fn access(&self) -> &Access {
-        &self.access
+    pub fn node(&self) -> PublicKey {
+        self.node
     }
 
-    /// Register the deterministic conformance key for a model node.
-    pub fn register_key(&self, key: PublicKey, id: u32) {
-        let mut ids = self.ids.lock();
-        ids.ids.insert(*key.as_bytes(), id);
-        ids.next = ids.next.max(id.saturating_add(1));
-    }
-
-    pub fn node_id(&self) -> u32 {
-        self.key_id(&self.node)
-    }
-
-    fn key_id(&self, key: &PublicKey) -> u32 {
-        self.ids.lock().id_for(key.as_bytes())
-    }
-
-    fn bytes_id(&self, bytes: &[u8; 32]) -> u32 {
-        self.ids.lock().id_for(bytes)
-    }
-
-    pub fn grant(
+    /// Allocate a free connection slot and accept `peer`.
+    pub fn open_connection(
         &self,
+        access: &Access,
         peer: PublicKey,
-        caps: Option<BTreeSet<Capability>>,
-        label: Option<String>,
-    ) -> Result<bool> {
-        if peer == self.node {
-            return Ok(false);
-        }
-        self.access.grant(peer, caps, label)?;
-        self.acl_change();
-        Ok(true)
-    }
-
-    pub fn revoke(&self, peer: PublicKey, caps: Option<BTreeSet<Capability>>) -> Result<bool> {
-        self.access.revoke(peer, caps)?;
-        self.close_peer(&peer);
-        Ok(true)
-    }
-
-    pub fn drop_peer(&self, peer: PublicKey) -> Result<bool> {
-        if peer == self.node {
-            return Ok(false);
-        }
-        self.access.drop_peer(peer)?;
-        self.close_peer(&peer);
-        Ok(true)
-    }
-
-    pub fn restart(&mut self) -> Result<()> {
-        let seeds = self.access.snapshot().seeds().clone();
-        self.access = Access::load(&self.directory, self.node, seeds)?;
+        gate: Option<Capability>,
+    ) -> Option<u32> {
         let mut inner = self.inner.lock();
-        inner.conns.clear();
-        inner.streams.clear();
-        inner.sessions.clear();
-        Ok(())
+        let slot = inner.alloc_conn();
+        let baseline = access.snapshot();
+        if !baseline.authorized_for(&peer, gate) {
+            return None;
+        }
+        let baseline_caps = baseline.caps_owned(&peer);
+        let baseline_revocation = baseline.revocation_count(&peer);
+        inner.conns.insert(
+            slot,
+            Conn {
+                peer,
+                gate,
+                baseline_caps,
+                baseline_revocation,
+                open: true,
+            },
+        );
+        Some(slot)
     }
 
-    pub fn connect(&self, slot: u32, peer: PublicKey, gate: Option<Capability>) -> bool {
+    pub fn connect(
+        &self,
+        access: &Access,
+        slot: u32,
+        peer: PublicKey,
+        gate: Option<Capability>,
+    ) -> bool {
         let mut inner = self.inner.lock();
         if inner.conns.contains_key(&slot) {
             return false;
         }
-        let baseline = self.access.snapshot();
+        let baseline = access.snapshot();
         if !baseline.authorized_for(&peer, gate) {
             return false;
         }
@@ -286,18 +306,23 @@ impl Authority {
     }
 
     pub fn disconnect(&self, slot: u32) -> bool {
-        let peer = {
-            let inner = self.inner.lock();
-            let Some(conn) = inner.conns.get(&slot) else {
-                return false;
-            };
-            conn.peer
+        let mut inner = self.inner.lock();
+        let Some(peer) = inner.conns.get(&slot).map(|conn| conn.peer) else {
+            return false;
         };
-        self.close_peer(&peer);
+        let inner = &mut *inner;
+        close_peer(inner, &peer);
         true
     }
 
-    pub fn open_stream(&self, slot: u32, conn: u32, cap: Capability, target: u32) -> bool {
+    pub fn open_stream(
+        &self,
+        access: &Access,
+        slot: u32,
+        conn: u32,
+        cap: Capability,
+        target: &PublicKey,
+    ) -> bool {
         if !matches!(cap, Capability::Shell | Capability::Copy) {
             return false;
         }
@@ -309,8 +334,8 @@ impl Authority {
             return false;
         };
         if !state.open
-            || !stream_allowed(&self.access, &state.peer, cap, target == self.node_id())
-            || !self.access.is_admitted(&state.peer)
+            || !stream_allowed(access, &state.peer, cap, *target == self.node)
+            || !access.is_admitted(&state.peer)
         {
             return false;
         }
@@ -321,7 +346,7 @@ impl Authority {
                 conn,
                 peer,
                 cap,
-                target,
+                target: *target,
                 phase: StreamPhase::Open,
                 granted: false,
             },
@@ -329,7 +354,24 @@ impl Authority {
         true
     }
 
-    pub fn start_stream(&self, slot: u32) -> bool {
+    /// Allocate a free stream slot and open it.
+    /// Allocate a stream slot and open it. The slot is returned even when the
+    /// gate denies, so the caller can trace the denied transition.
+    pub fn begin_stream(
+        &self,
+        access: &Access,
+        conn: u32,
+        cap: Capability,
+        target: &PublicKey,
+    ) -> (u32, bool) {
+        let mut inner = self.inner.lock();
+        let slot = inner.alloc_stream();
+        drop(inner);
+        let accepted = self.open_stream(access, slot, conn, cap, target);
+        (slot, accepted)
+    }
+
+    pub fn start_stream(&self, access: &Access, slot: u32) -> bool {
         let mut inner = self.inner.lock();
         let Some(stream) = inner.streams.get(&slot) else {
             return false;
@@ -337,12 +379,7 @@ impl Authority {
         if stream.phase != StreamPhase::Open {
             return false;
         }
-        if !stream_allowed(
-            &self.access,
-            &stream.peer,
-            stream.cap,
-            stream.target == self.node_id(),
-        ) {
+        if !stream_allowed(access, &stream.peer, stream.cap, stream.target == self.node) {
             return false;
         }
         if let Some(stream) = inner.streams.get_mut(&slot) {
@@ -355,15 +392,30 @@ impl Authority {
     pub fn effect_stream(&self, slot: u32) -> bool {
         let inner = self.inner.lock();
         inner.streams.get(&slot).is_some_and(|stream| {
-            effect_allowed(
-                stream.granted,
-                stream.phase,
-                stream.target == self.node_id(),
-            )
+            effect_allowed(stream.granted, stream.phase, stream.target == self.node)
         })
     }
 
-    pub fn start_session(&self, slot: u32, peer: PublicKey, cap: Capability, target: u32) -> bool {
+    pub fn cancel_stream(&self, slot: u32) -> bool {
+        let mut inner = self.inner.lock();
+        let Some(stream) = inner.streams.get_mut(&slot) else {
+            return false;
+        };
+        if !matches!(stream.phase, StreamPhase::Open | StreamPhase::Active) {
+            return false;
+        }
+        stream.phase = StreamPhase::Cancelled;
+        true
+    }
+
+    pub fn start_session(
+        &self,
+        access: &Access,
+        slot: u32,
+        peer: PublicKey,
+        cap: Capability,
+        target: &PublicKey,
+    ) -> bool {
         if cap != Capability::Shell {
             return false;
         }
@@ -371,7 +423,7 @@ impl Authority {
         if inner.sessions.contains_key(&slot) {
             return false;
         }
-        if !session_allowed(&self.access, &peer, cap, target == self.node_id()) {
+        if !session_allowed(access, &peer, cap, *target == self.node) {
             return false;
         }
         inner.sessions.insert(
@@ -379,7 +431,7 @@ impl Authority {
             Session {
                 peer,
                 cap,
-                target,
+                target: *target,
                 phase: SessionPhase::Live,
                 granted: true,
                 sealed: false,
@@ -389,10 +441,26 @@ impl Authority {
         true
     }
 
+    /// Allocate a session slot and start it. The slot is returned even when
+    /// the gate denies, so the caller can trace the denied transition.
+    pub fn begin_session(
+        &self,
+        access: &Access,
+        peer: PublicKey,
+        cap: Capability,
+        target: &PublicKey,
+    ) -> (u32, bool) {
+        let mut inner = self.inner.lock();
+        let slot = inner.alloc_session();
+        drop(inner);
+        let accepted = self.start_session(access, slot, peer, cap, target);
+        (slot, accepted)
+    }
+
     pub fn effect_session(&self, slot: u32) -> bool {
         let inner = self.inner.lock();
         inner.sessions.get(&slot).is_some_and(|session| {
-            control_allowed(session.granted, session.phase) && session.target == self.node_id()
+            control_allowed(session.granted, session.phase) && session.target == self.node
         })
     }
 
@@ -430,8 +498,8 @@ impl Authority {
 
     /// Re-evaluate live connections with the same decision the production
     /// revocation watcher uses. No ACL predicate is reimplemented here.
-    pub fn acl_change(&self) {
-        let current = self.access.snapshot();
+    pub fn acl_change(&self, access: &Access) {
+        let current = access.snapshot();
         let mut inner = self.inner.lock();
         for conn in inner.conns.values_mut() {
             if !conn.open {
@@ -464,22 +532,76 @@ impl Authority {
         }
     }
 
-    fn close_peer(&self, peer: &PublicKey) {
-        let mut inner = self.inner.lock();
-        for conn in inner.conns.values_mut() {
-            if conn.peer == *peer {
-                conn.open = false;
-            }
-        }
-        for stream in inner.streams.values_mut() {
-            if stream.peer == *peer && stream.phase == StreamPhase::Open {
-                stream.phase = StreamPhase::Cancelled;
-            }
-        }
+    pub fn close_peer(&self, peer: &PublicKey) {
+        close_peer(&mut self.inner.lock(), peer);
     }
 
-    pub fn describe(&self, peer: &PublicKey) -> bool {
-        self.access.is_admitted(peer)
+    pub fn connection(&self, slot: u32) -> Option<ConnView> {
+        self.inner.lock().conns.get(&slot).map(|conn| ConnView {
+            slot,
+            peer: conn.peer,
+            gate: conn.gate,
+            open: conn.open,
+        })
+    }
+
+    pub fn connections(&self) -> Vec<ConnView> {
+        self.inner
+            .lock()
+            .conns
+            .iter()
+            .map(|(slot, conn)| ConnView {
+                slot: *slot,
+                peer: conn.peer,
+                gate: conn.gate,
+                open: conn.open,
+            })
+            .collect()
+    }
+
+    pub fn streams(&self) -> Vec<StreamView> {
+        self.inner
+            .lock()
+            .streams
+            .iter()
+            .map(|(slot, stream)| StreamView {
+                slot: *slot,
+                conn: stream.conn,
+                peer: stream.peer,
+                cap: stream.cap,
+                target: stream.target,
+                phase: stream.phase,
+                granted: stream.granted,
+            })
+            .collect()
+    }
+
+    pub fn sessions(&self) -> Vec<SessionView> {
+        self.inner
+            .lock()
+            .sessions
+            .iter()
+            .map(|(slot, session)| SessionView {
+                slot: *slot,
+                peer: session.peer,
+                cap: session.cap,
+                target: session.target,
+                phase: session.phase,
+                granted: session.granted,
+                sealed: session.sealed,
+                boundary: session.boundary,
+            })
+            .collect()
+    }
+
+    pub fn rate_entries(&self) -> Vec<(u32, u64)> {
+        self.inner
+            .lock()
+            .rate
+            .iter()
+            .filter(|(_, value)| **value != 0)
+            .map(|(peer, value)| (*peer, *value))
+            .collect()
     }
 
     pub fn bump_rate(&self, peer: u32, records: u64) {
@@ -495,182 +617,393 @@ impl Authority {
     }
 }
 
-impl Authority {
-    /// Full canonical authority state for the oracle. Peer-map payloads are
-    /// hints; record entries participate by node, revision, and validity only.
-    /// The dedicated peer-map differential compares the full signature tie.
-    pub fn canonical(&self, records: &PeerRecordStore, names: &NameBindings) -> String {
-        let access = self.access.snapshot();
-        let disk = self
-            .access
-            .disk_snapshot()
-            .map(|disk| format!("acl({})", self.acl_text(&disk)))
-            .unwrap_or_else(|| "none".to_owned());
-        let mut admission = access
-            .admitted()
-            .into_iter()
-            .map(|key| self.key_id(&key))
-            .collect::<Vec<_>>();
-        admission.sort_unstable();
-        let inner = self.inner.lock();
-
-        let conns = inner
-            .conns
-            .iter()
-            .map(|(slot, conn)| {
-                format!(
-                    "{slot}:{}:{}:{}",
-                    self.key_id(&conn.peer),
-                    conn.gate.map(cap_name).unwrap_or("-"),
-                    conn.open
-                )
-            })
-            .collect::<Vec<_>>();
-        let streams = inner
-            .streams
-            .iter()
-            .map(|(slot, stream)| {
-                format!(
-                    "{slot}:{}:{}:{}:{}:{}:{}",
-                    stream.conn,
-                    self.key_id(&stream.peer),
-                    cap_name(stream.cap),
-                    stream.target,
-                    stream.phase.as_str(),
-                    stream.granted
-                )
-            })
-            .collect::<Vec<_>>();
-        let sessions = inner
-            .sessions
-            .iter()
-            .map(|(slot, session)| {
-                format!(
-                    "{slot}:{}:{}:{}:{}:{}:{}:{}",
-                    self.key_id(&session.peer),
-                    cap_name(session.cap),
-                    session.target,
-                    session.phase.as_str(),
-                    session.granted,
-                    session.sealed,
-                    session.boundary
-                )
-            })
-            .collect::<Vec<_>>();
-        let rate = inner
-            .rate
-            .iter()
-            .filter(|(_, value)| **value != 0)
-            .map(|(peer, value)| format!("{peer}:{value}"))
-            .collect::<Vec<_>>();
-        let mut records: Vec<(u32, String)> = records
-            .records()
-            .values()
-            .map(|record| {
-                let id = self.bytes_id(&record.node.0);
-                (id, format!("{id}:{}:{}", record.revision, record.verify()))
-            })
-            .collect();
-        records.sort_by_key(|(id, _)| *id);
-        let records = records
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>();
-        let names = names
-            .entries()
-            .into_iter()
-            .map(|(name, key)| format!("{}:{}", escape(&name), self.key_id(&key)))
-            .collect::<Vec<_>>();
-
-        format!(
-            "node={};disk={};peers={};blocked={};seeds={};admission=[{}];conns=[{}];streams=[{}];sessions=[{}];records=[{}];rate=[{}];names=[{}]",
-            self.key_id(&self.node),
-            disk,
-            self.peers_text(&access),
-            self.list_ids(access.blocked().iter()),
-            self.list_ids(access.seeds().iter()),
-            admission
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-            conns.join(","),
-            streams.join(","),
-            sessions.join(","),
-            records.join(","),
-            rate.join(","),
-            names.join(",")
-        )
-    }
-
-    fn acl_text(&self, state: &crate::access::State) -> String {
-        format!(
-            "{}:{}:{}:{}",
-            self.key_id(&state.node()),
-            self.peers_text(state),
-            self.list_ids(state.blocked().iter()),
-            self.list_ids(state.seeds().iter())
-        )
-    }
-
-    fn peers_text(&self, state: &crate::access::State) -> String {
-        let mut peers: Vec<(u32, String)> = state
-            .grants()
-            .iter()
-            .map(|(key, grant)| {
-                let id = self.key_id(key);
-                (
-                    id,
-                    format!(
-                        "{id}:{}:{}",
-                        caps_text(&grant.caps),
-                        escape(grant.label.as_deref().unwrap_or("-"))
-                    ),
-                )
-            })
-            .collect();
-        peers.sort_by_key(|(id, _)| *id);
-        peers
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-
-    fn list_ids<'a>(&self, keys: impl Iterator<Item = &'a PublicKey>) -> String {
-        let mut ids = keys.map(|key| self.key_id(key)).collect::<Vec<_>>();
-        ids.sort_unstable();
-        ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
-    }
-}
-
-fn caps_text(caps: &BTreeSet<Capability>) -> String {
-    caps.iter()
-        .map(|cap| cap_name(*cap))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn cap_name(cap: Capability) -> &'static str {
-    match cap {
-        Capability::Shell => "shell",
-        Capability::Copy => "copy",
-        Capability::Telemetry => "telemetry",
-        Capability::Machine => "machine",
-    }
-}
-
-fn escape(value: &str) -> String {
-    let mut text = String::with_capacity(value.len());
-    for character in value.chars() {
-        if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-            text.push(character);
-        } else {
-            text.push('%');
-            text.push_str(&format!("{:x}", u32::from(character)));
+fn close_peer(inner: &mut Inner, peer: &PublicKey) {
+    for conn in inner.conns.values_mut() {
+        if conn.peer == *peer {
+            conn.open = false;
         }
     }
-    text
+    for stream in inner.streams.values_mut() {
+        if stream.peer == *peer && stream.phase == StreamPhase::Open {
+            stream.phase = StreamPhase::Cancelled;
+        }
+    }
+}
+
+/// Runtime authority state. ACL mutations go through [`Access`]; connection and
+/// stream/session transitions go through [`Lifecycle`]. Production services
+/// hold `Arc<Authority>` and drive this object directly.
+pub struct Authority {
+    access: Access,
+    directory: Option<PathBuf>,
+    node: PublicKey,
+    lifecycle: Lifecycle,
+}
+
+impl Authority {
+    pub fn new(directory: &Path, node: PublicKey, seeds: BTreeSet<PublicKey>) -> Result<Self> {
+        let access = Access::load(directory, node, seeds)?;
+        Ok(Self {
+            directory: Some(directory.to_owned()),
+            node,
+            lifecycle: Lifecycle::new(node),
+            access,
+        })
+    }
+
+    /// Wrap an existing ACL handle. Used by embedders and tests whose ACL may
+    /// be in-memory; `restart` is unavailable without a backing directory.
+    pub fn from_access(access: Access) -> Self {
+        let node = access.snapshot().node();
+        Self {
+            access,
+            directory: None,
+            node,
+            lifecycle: Lifecycle::new(node),
+        }
+    }
+
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
+    pub fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
+    }
+
+    pub fn node(&self) -> PublicKey {
+        self.node
+    }
+
+    fn trace(&self) -> AuthorityTrace {
+        self.access.authority_trace()
+    }
+
+    pub fn grant(
+        &self,
+        peer: PublicKey,
+        caps: Option<BTreeSet<Capability>>,
+        label: Option<String>,
+    ) -> Result<bool> {
+        if peer == self.node {
+            return Ok(false);
+        }
+        self.access.grant(peer, caps, label)?;
+        self.acl_change();
+        Ok(true)
+    }
+
+    pub fn revoke(&self, peer: PublicKey, caps: Option<BTreeSet<Capability>>) -> Result<bool> {
+        self.access.revoke(peer, caps)?;
+        self.close_peer(&peer);
+        Ok(true)
+    }
+
+    pub fn drop_peer(&self, peer: PublicKey) -> Result<bool> {
+        if peer == self.node {
+            return Ok(false);
+        }
+        self.access.drop_peer(peer)?;
+        self.close_peer(&peer);
+        Ok(true)
+    }
+
+    pub fn restart(&mut self) -> Result<()> {
+        let Some(directory) = self.directory.as_deref() else {
+            bail!("authority has no backing directory");
+        };
+        let seeds = self.access.snapshot().seeds().clone();
+        self.access = Access::load(directory, self.node, seeds)?;
+        let mut inner = self.lifecycle.inner.lock();
+        inner.conns.clear();
+        inner.streams.clear();
+        inner.sessions.clear();
+        // The model preserves `rate` across restart; only the ACL and live
+        // lifecycle state are reloaded.
+        Ok(())
+    }
+
+    pub fn connect(&self, slot: u32, peer: PublicKey, gate: Option<Capability>) -> bool {
+        let accepted = self.lifecycle.connect(&self.access, slot, peer, gate);
+        self.trace().record(AuthorityEvent::Connect {
+            slot,
+            peer: *peer.as_bytes(),
+            gate,
+            accepted,
+        });
+        accepted
+    }
+
+    /// Accept a connection with a fresh lifecycle slot and return the watcher
+    /// guard. Services spawn the guard on the transport connection.
+    pub fn authorize_connection(
+        self: &Arc<Self>,
+        peer: &PublicKey,
+        gate: Option<Capability>,
+    ) -> Option<AuthorizedConnection> {
+        let access = self.access.authorize_connection(peer, gate)?;
+        let slot = self.lifecycle.open_connection(&self.access, *peer, gate)?;
+        self.trace().record(AuthorityEvent::Connect {
+            slot,
+            peer: *peer.as_bytes(),
+            gate,
+            accepted: true,
+        });
+        Some(AuthorizedConnection {
+            authority: Arc::clone(self),
+            slot,
+            access,
+        })
+    }
+
+    pub fn disconnect(&self, slot: u32) -> bool {
+        let accepted = self.lifecycle.disconnect(slot);
+        if accepted {
+            self.trace().record(AuthorityEvent::Disconnect { slot });
+        }
+        accepted
+    }
+
+    pub fn open_stream(&self, slot: u32, conn: u32, cap: Capability, target: &PublicKey) -> bool {
+        let accepted = self
+            .lifecycle
+            .open_stream(&self.access, slot, conn, cap, target);
+        self.trace().record(AuthorityEvent::OpenStream {
+            slot,
+            conn,
+            cap,
+            target: *target.as_bytes(),
+            accepted,
+        });
+        accepted
+    }
+
+    /// Allocate and open a stream; the returned lease cancels it on drop.
+    pub fn begin_stream(
+        self: &Arc<Self>,
+        conn: u32,
+        cap: Capability,
+        target: &PublicKey,
+    ) -> Option<StreamLease> {
+        let (slot, accepted) = self.lifecycle.begin_stream(&self.access, conn, cap, target);
+        self.trace().record(AuthorityEvent::OpenStream {
+            slot,
+            conn,
+            cap,
+            target: *target.as_bytes(),
+            accepted,
+        });
+        accepted.then_some(StreamLease {
+            authority: Arc::clone(self),
+            slot,
+        })
+    }
+
+    pub fn start_stream(&self, slot: u32) -> bool {
+        let accepted = self.lifecycle.start_stream(&self.access, slot);
+        self.trace()
+            .record(AuthorityEvent::StartStream { slot, accepted });
+        accepted
+    }
+
+    pub fn effect_stream(&self, slot: u32) -> bool {
+        let allowed = self.lifecycle.effect_stream(slot);
+        self.trace()
+            .record(AuthorityEvent::EffectStream { slot, allowed });
+        allowed
+    }
+
+    /// End-of-stream cleanup. The model has no cancellation event: reached
+    /// cancelled streams only through disconnect/revoke/aclChange, so this
+    /// transition is a declared abstraction and is not traced; authorization
+    /// evidence is the open/start/effect sequence.
+    pub fn cancel_stream(&self, slot: u32) -> bool {
+        self.lifecycle.cancel_stream(slot)
+    }
+
+    pub fn start_session(
+        &self,
+        slot: u32,
+        peer: PublicKey,
+        cap: Capability,
+        target: &PublicKey,
+    ) -> bool {
+        let accepted = self
+            .lifecycle
+            .start_session(&self.access, slot, peer, cap, target);
+        self.trace().record(AuthorityEvent::StartSession {
+            slot,
+            peer: *peer.as_bytes(),
+            cap,
+            target: *target.as_bytes(),
+            accepted,
+        });
+        accepted
+    }
+
+    /// Allocate and start a session; the returned lease cancels it on drop.
+    pub fn begin_session(
+        self: &Arc<Self>,
+        peer: PublicKey,
+        cap: Capability,
+        target: &PublicKey,
+    ) -> Option<SessionLease> {
+        let (slot, accepted) = self
+            .lifecycle
+            .begin_session(&self.access, peer, cap, target);
+        self.trace().record(AuthorityEvent::StartSession {
+            slot,
+            peer: *peer.as_bytes(),
+            cap,
+            target: *target.as_bytes(),
+            accepted,
+        });
+        accepted.then_some(SessionLease {
+            authority: Arc::clone(self),
+            slot,
+        })
+    }
+
+    pub fn effect_session(&self, slot: u32) -> bool {
+        let allowed = self.lifecycle.effect_session(slot);
+        self.trace()
+            .record(AuthorityEvent::EffectSession { slot, allowed });
+        allowed
+    }
+
+    pub fn control_session(&self, slot: u32) -> bool {
+        let allowed = self.lifecycle.control_session(slot);
+        self.trace()
+            .record(AuthorityEvent::ControlSession { slot, allowed });
+        allowed
+    }
+
+    pub fn cancel_session(&self, slot: u32) -> bool {
+        let accepted = self.lifecycle.cancel_session(slot);
+        if accepted {
+            self.trace().record(AuthorityEvent::CancelSession { slot });
+        }
+        accepted
+    }
+
+    pub fn release_session(&self, slot: u32) -> bool {
+        let accepted = self.lifecycle.release_session(slot);
+        if accepted {
+            self.trace().record(AuthorityEvent::ReleaseSession { slot });
+        }
+        accepted
+    }
+
+    pub fn acl_change(&self) {
+        self.lifecycle.acl_change(&self.access);
+    }
+
+    pub fn close_peer(&self, peer: &PublicKey) {
+        self.lifecycle.close_peer(peer);
+    }
+
+    pub fn describe(&self, peer: &PublicKey) -> bool {
+        self.access.is_admitted(peer)
+    }
+
+    pub fn bump_rate(&self, peer: u32, records: u64) {
+        self.lifecycle.bump_rate(peer, records);
+    }
+
+    pub fn tick(&self, peer: u32) {
+        self.lifecycle.tick(peer);
+    }
+
+    pub fn rate(&self, peer: u32) -> u64 {
+        self.lifecycle.rate(peer)
+    }
+}
+
+/// A production connection guard: the real ACL watcher plus the lifecycle
+/// slot it was accepted under.
+pub struct AuthorizedConnection {
+    authority: Arc<Authority>,
+    slot: u32,
+    access: ConnectionAuthorization,
+}
+
+impl AuthorizedConnection {
+    pub fn connection_id(&self) -> u32 {
+        self.slot
+    }
+
+    pub fn peer(&self) -> PublicKey {
+        self.authority
+            .lifecycle
+            .connection(self.slot)
+            .map_or(self.authority.node, |conn| conn.peer)
+    }
+
+    /// Spawn the revocation watcher and close the lifecycle slot when the
+    /// transport or authorization ends.
+    pub fn spawn(
+        self,
+        tasks: &swactor_engine::TaskSpawner,
+        connection: iroh::endpoint::Connection,
+    ) {
+        let authority = self.authority;
+        let slot = self.slot;
+        self.access.spawn_with(tasks, connection, move || {
+            authority.disconnect(slot);
+        });
+    }
+}
+
+/// A stream's lifecycle slot. Dropping the lease cancels an open/active stream.
+pub struct StreamLease {
+    authority: Arc<Authority>,
+    slot: u32,
+}
+
+impl StreamLease {
+    pub fn stream_id(&self) -> u32 {
+        self.slot
+    }
+
+    pub fn start(&self) -> bool {
+        self.authority.start_stream(self.slot)
+    }
+
+    pub fn effect(&self) -> bool {
+        self.authority.effect_stream(self.slot)
+    }
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        self.authority.cancel_stream(self.slot);
+    }
+}
+
+/// A session's lifecycle slot. Dropping the lease cancels a live session.
+pub struct SessionLease {
+    authority: Arc<Authority>,
+    slot: u32,
+}
+
+impl SessionLease {
+    pub fn session_id(&self) -> u32 {
+        self.slot
+    }
+
+    pub fn effect(&self) -> bool {
+        self.authority.effect_session(self.slot)
+    }
+
+    pub fn control(&self) -> bool {
+        self.authority.control_session(self.slot)
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        self.authority.cancel_session(self.slot);
+    }
 }
 
 #[cfg(test)]

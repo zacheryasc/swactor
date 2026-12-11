@@ -1,0 +1,8 @@
+# Shrinker self-test fixture. Valid model history; `shrink.sh --self-test`
+# injects a test-only adapter fault at the final observation.
+case shrinker_fixture
+grant 1 shell
+connect 0 1 none
+open 0 0 shell node
+start 0
+effect 0
