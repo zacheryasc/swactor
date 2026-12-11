@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use iroh::{RelayUrl, SecretKey};
@@ -86,4 +87,16 @@ pub fn tempdir(prefix: &str) -> tempfile::TempDir {
         .prefix(prefix)
         .tempdir()
         .expect("create fuzz temporary directory")
+}
+
+/// Create the share tree with the ownership and mode invariant `Share::open`
+/// enforces, independently of the process umask.
+pub fn share_fixture(root: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let outgoing = root.join("share").join("To phone");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&outgoing)?;
+    Ok(outgoing)
 }

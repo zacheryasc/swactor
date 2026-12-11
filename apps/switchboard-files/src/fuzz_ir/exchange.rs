@@ -476,8 +476,7 @@ async fn scenario(
 ) -> Result<Observation, Failure> {
     let temp = support::tempdir("switchboard-files-exchange-");
     let root = temp.path().to_path_buf();
-    let outgoing = root.join("share").join("To phone");
-    fs::create_dir_all(&outgoing).map_err(|error| {
+    let outgoing = support::share_fixture(&root).map_err(|error| {
         Failure::fixture("exchange.fixture", format!("create To phone: {error}"))
     })?;
     for (name, bytes) in [
@@ -974,8 +973,7 @@ fn parallel_transfers_preserve_each_file() {
     let scenario_tasks = tasks.clone();
     let root = super::support::tempdir("switchboard-files-parallel-");
     let root_path = root.path().to_path_buf();
-    let outgoing = root_path.join("share").join("To phone");
-    fs::create_dir_all(&outgoing).expect("To phone");
+    let outgoing = super::support::share_fixture(&root_path).expect("To phone");
     fs::write(outgoing.join("photo.png"), [1, 2, 3]).expect("fixture");
     run_file_task(&tasks, async move {
         let host = Host::start(&root_path, None, &clock, &scenario_tasks).await?;
