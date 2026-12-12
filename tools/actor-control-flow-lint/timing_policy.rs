@@ -333,6 +333,13 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
     ),
     timing(
         "switchboard",
+        "remote_shell::Service::local_session::{closure#0}::{closure#0}::{closure#1}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "peer capability probe reply deadline before the local shim selects v1 or v2",
+    ),
+    timing(
+        "switchboard",
         "remote_shell::Service::start_remote::{closure#0}",
         "swactor_engine::EngineHandle::timeout",
         1,
@@ -344,6 +351,34 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "swactor_engine::EngineHandle::timeout",
         2,
         "absolute remote child admission deadline and watchdog of the same pinned read for local IPC liveness",
+    ),
+    timing(
+        "switchboard",
+        "<remote_shell::V2Attempt<'_> as remote_shell::DialAttempt>::run::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "ShellOpenV2 per-attempt dial, correlation, and Ready deadline",
+    ),
+    timing(
+        "switchboard",
+        "sshshim::bridge::peer::serve_session::{closure#0}",
+        "swactor_engine::EngineHandle::timer",
+        1,
+        "bridge handshake deadline before sshd spawn and Ready",
+    ),
+    timing(
+        "switchboard",
+        "sshshim::bridge::peer::tunnel::{closure#0}",
+        "swactor_engine::EngineHandle::timer",
+        1,
+        "bridge session idle teardown, rearmed on SSH byte activity",
+    ),
+    timing(
+        "switchboard",
+        "sshshim::bridge::tests::wait_until_exited::{closure#0}",
+        "swactor_engine::EngineHandle::timer",
+        1,
+        "test observes teardown of the owned fake sshd process",
     ),
     timing(
         "switchboard",
@@ -365,6 +400,20 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "swactor_engine::EngineHandle::timer",
         1,
         "reschedule a copy watchdog only after expiry when progress extended the deadline",
+    ),
+    timing(
+        "switchboard",
+        "sshshim::forward::service::Service::dial_target::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "bounded dial of a forwarded target before its data stream is acknowledged",
+    ),
+    timing(
+        "switchboard",
+        "sshshim::forward::service::Service::serve_control::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "idle expiry for a forwarding control session, reset by control or stream activity",
     ),
     timing(
         "switchboard",
@@ -1476,5 +1525,12 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
         "std::thread::sleep",
         1,
         "aggregate perf sample cadence, never a product timeout",
+    ),
+    timing(
+        "switchboard",
+        "sshshim::native::session_loop::{closure#0}::{closure#5}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "native session keepalive probe deadline and probe-response budget",
     ),
 ];

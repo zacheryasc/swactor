@@ -105,10 +105,12 @@ async fn pump(
     stages: &mut Stages<impl Stage>,
 ) -> Result<StreamOutcome> {
     write_frame(send, &Frame::Ready).await?;
-    // Data still moves directly between the existing ordered I/O streams.
+    // The output pump owns the writer, so keepalive acknowledgements are
+    // queued by the input side and serialized with process output here.
+    let (ack_sender, mut ack_receiver) = unbounded_channel();
     tokio::select! {
-        result = receive_input(recv, &mut shell.input) => result.map(|()| StreamOutcome::Cancelled),
-        result = drain_output(send, &mut shell.events, stages) => result.map(|_| StreamOutcome::Drained),
+        result = receive_input_acked(recv, &mut shell.input, &ack_sender) => result.map(|()| StreamOutcome::Cancelled),
+        result = drain_output_acked(send, &mut shell.events, &mut ack_receiver, stages) => result.map(|_| StreamOutcome::Drained),
     }
 }
 

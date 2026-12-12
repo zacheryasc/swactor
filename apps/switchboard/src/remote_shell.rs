@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +33,7 @@ use crate::cluster::Membership;
 use crate::local_control::{self, Listener, LocalStream};
 use crate::observability::{Observability, SessionGuard};
 use crate::protocol::{
-    Frame, MAX_DATA, SessionKind, SessionReader, ShellWire, read_frame, read_frame_reusing,
+    Family, Frame, MAX_DATA, SessionKind, SessionReader, ShellWire, read_frame, read_frame_reusing,
     session_reader, write_frame, write_wire,
 };
 use switchboard::access::{Access, Capability};
@@ -93,6 +94,222 @@ pub struct Service {
     pub connections: Connections,
     #[cfg(not(test))]
     pub copy_slots: tokio::sync::Semaphore,
+}
+
+enum SessionRequest {
+    Login,
+    Exec {
+        program: String,
+        args: Vec<String>,
+    },
+    Shell {
+        command: Option<String>,
+        env: Vec<(String, String)>,
+        cwd: Option<String>,
+    },
+}
+
+/// Empty answer for a peer that predates the feature query.
+#[cfg(not(test))]
+pub(crate) fn empty_features_reply() -> Frame {
+    use crate::sshshim::features;
+    Frame::FeaturesReply {
+        protocol: features::PROTOCOL_VERSION,
+        features: 0,
+    }
+}
+
+/// Native capabilities this build answers. Copy remains delegated, so
+/// `NATIVE_COPY` is deliberately absent.
+pub(crate) fn features_reply() -> Frame {
+    use crate::sshshim::features;
+    Frame::FeaturesReply {
+        protocol: features::PROTOCOL_VERSION,
+        features: features::NATIVE_V2 | features::SHELL_OPEN_V2 | features::KEEPALIVE,
+    }
+}
+
+/// Dial controls carried by `ShellOpenV2`; v1 requests keep the historical
+/// semantics: one attempt, no deadline, no address-family filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShellDial {
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) attempts: u16,
+    pub(crate) family: Family,
+}
+
+impl ShellDial {
+    pub(crate) fn from_frame(frame: &Frame) -> Self {
+        match frame {
+            Frame::ShellOpenV2 {
+                connect_timeout_ms,
+                connection_attempts,
+                family,
+                ..
+            } => Self {
+                timeout: (*connect_timeout_ms != 0)
+                    .then(|| Duration::from_millis(u64::from(*connect_timeout_ms))),
+                attempts: *connection_attempts,
+                family: *family,
+            },
+            _ => Self {
+                timeout: None,
+                attempts: 1,
+                family: Family::Any,
+            },
+        }
+    }
+}
+
+/// Keep only direct addresses of the requested family. `Any` preserves every
+/// advertised address. A pinned family with no match is a hard failure.
+pub(crate) fn filter_family(
+    addrs: &[std::net::SocketAddr],
+    family: Family,
+) -> Result<Vec<std::net::SocketAddr>> {
+    let selected: Vec<_> = addrs
+        .iter()
+        .copied()
+        .filter(|addr| match family {
+            Family::Any => true,
+            Family::Inet => addr.is_ipv4(),
+            Family::Inet6 => addr.is_ipv6(),
+        })
+        .collect();
+    if family != Family::Any && selected.is_empty() {
+        bail!("peer has no address for the requested family");
+    }
+    Ok(selected)
+}
+
+/// One connection attempt: dial and open the shell stream.
+pub(crate) trait DialAttempt {
+    type Output;
+    fn run(&mut self) -> impl Future<Output = Result<Self::Output>> + Send;
+}
+
+/// Retry the dial `max(1, attempts)` times. The shell request and `Ready`
+/// handshake run after this loop, so a lost `Ready` can never replay a
+/// command. The attempt owns its dial deadline so the audited timer boundary
+/// stays at the concrete network operation.
+pub(crate) async fn run_dial_attempts<A>(attempts: u16, attempt: &mut A) -> Result<A::Output>
+where
+    A: DialAttempt + Send,
+    A::Output: Send,
+{
+    let total = attempts.max(1);
+    let mut last_error = None;
+    for _ in 0..total {
+        match attempt.run().await {
+            Ok(output) => return Ok(output),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("connection attempts exhausted")))
+}
+
+#[cfg(not(test))]
+struct DirectSession {
+    wire: transport::ShellStream,
+    _guard: ConnectionGuard,
+    _registration: iroh_driver::ConnectionRegistration,
+}
+
+#[cfg(not(test))]
+enum OpenedShell {
+    Cached(Arc<transport::ShellConnection>, transport::ShellStream),
+    Direct(DirectSession),
+}
+
+/// One native dial attempt. The correlated v2 open and `Ready` wait run once,
+/// after the retry loop.
+#[cfg(not(test))]
+struct V2Attempt<'a> {
+    service: &'a Service,
+    peer: PublicKey,
+    family: Family,
+    dial: ShellDial,
+}
+
+#[cfg(not(test))]
+impl V2Attempt<'_> {
+    /// Dials and opens the QUIC stream once. Retries cover only this
+    /// connection phase; the shell request is written after the loop so a
+    /// lost `Ready` can never replay a command.
+    async fn attempt_once(&mut self) -> Result<DirectSession> {
+        let address = self.service.dial_address(self.peer, self.family).await?;
+        let connection = self.service.connect_addr(address, false).await?;
+        if !family_path_ok(&connection, self.family) {
+            connection.close(1u32.into(), b"address family mismatch");
+            bail!("peer connected over the wrong address family");
+        }
+        let registration = self
+            .service
+            .driver
+            .transport_observer()
+            .register(&connection);
+        let (send, recv) = connection.open_bi().await?;
+        Ok(DirectSession {
+            wire: transport::ShellStream { send, recv },
+            _guard: ConnectionGuard(connection),
+            _registration: registration,
+        })
+    }
+}
+
+#[cfg(not(test))]
+impl DialAttempt for V2Attempt<'_> {
+    type Output = DirectSession;
+
+    async fn run(&mut self) -> Result<DirectSession> {
+        let clock = self.service.clock.clone();
+        let timeout = self.dial.timeout;
+        match timeout {
+            Some(limit) => clock
+                .timeout(limit, self.attempt_once())
+                .await
+                .map_err(|_| anyhow::anyhow!("remote node connection timed out"))?,
+            None => self.attempt_once().await,
+        }
+    }
+}
+
+/// The selected direct path must match a pinned family. Relay paths are
+/// family-agnostic from the peer's perspective and are accepted.
+#[cfg(not(test))]
+fn family_path_ok(connection: &Connection, family: Family) -> bool {
+    if family == Family::Any {
+        return true;
+    }
+    connection
+        .paths()
+        .iter()
+        .filter(|path| path.is_selected())
+        .all(|path| match path.remote_addr() {
+            iroh::TransportAddr::Ip(addr) => match family {
+                Family::Any => true,
+                Family::Inet => addr.is_ipv4(),
+                Family::Inet6 => addr.is_ipv6(),
+            },
+            _ => true,
+        })
+}
+
+#[cfg(not(test))]
+impl OpenedShell {
+    fn connection(&self) -> Connection {
+        match self {
+            Self::Cached(connection, _) => connection.transport().clone(),
+            Self::Direct(session) => session._guard.0.clone(),
+        }
+    }
+
+    fn wire(&mut self) -> &mut transport::ShellStream {
+        match self {
+            Self::Cached(_, wire) => wire,
+            Self::Direct(session) => &mut session.wire,
+        }
+    }
 }
 
 impl Service {
@@ -190,12 +407,31 @@ impl Service {
         #[cfg(test)]
         let node_authority = self.authority.clone();
         let mut stream_lease: Option<StreamLease> = None;
-        let mut request = self
+        // One deadline covers the whole preamble, including any number of
+        // capability queries before the opening request.
+        let mut features_answered = false;
+        let request = self
             .clock
-            .timeout(Duration::from_secs(10), read_frame(recv))
+            .timeout(Duration::from_secs(10), async {
+                loop {
+                    let Some(request) = read_frame(recv).await? else {
+                        if features_answered {
+                            return Ok::<Option<Frame>, anyhow::Error>(None);
+                        }
+                        bail!("shell request closed");
+                    };
+                    if !matches!(request, Frame::Features) {
+                        return Ok(Some(request));
+                    }
+                    features_answered = true;
+                    write_frame(send, &features_reply()).await?;
+                }
+            })
             .await
-            .map_err(|_| anyhow::anyhow!("shell request timed out"))??
-            .context("shell request closed")?;
+            .map_err(|_| anyhow::anyhow!("shell request timed out"))??;
+        let Some(mut request) = request else {
+            return Ok(());
+        };
         #[cfg(not(test))]
         let mut session_id = None;
         if let Frame::SessionId(id) = request {
@@ -243,7 +479,7 @@ impl Service {
             }
             stream_lease = lease;
         }
-        let (target, size, exec) = match request {
+        let (target, size, session_request) = match request {
             request @ (Frame::Echo(_) | Frame::Sample { .. }) => {
                 // Telemetry frames can ride the reusable shell transport. The
                 // model has no telemetry stream capability: telemetry is a
@@ -283,13 +519,47 @@ impl Service {
                 )
                 .await;
             }
-            Frame::Open { target } => (target, None, None),
-            Frame::OpenTerminal { target, size } => (target, Some(size), None),
+            Frame::Open { target } => (target, None, SessionRequest::Login),
+            Frame::OpenTerminal { target, size } => (target, Some(size), SessionRequest::Login),
             Frame::Exec {
                 target,
                 program,
                 args,
-            } => (target, None, Some((program, args))),
+            } => (target, None, SessionRequest::Exec { program, args }),
+            Frame::ShellOpen {
+                target,
+                command,
+                pty,
+                size,
+                env,
+                cwd,
+            } => {
+                ensure!(
+                    pty == size.is_some(),
+                    "shell open terminal size must match its PTY flag"
+                );
+                (
+                    target,
+                    size,
+                    SessionRequest::Shell {
+                        command: command.map(|parts| parts.join(" ")),
+                        env,
+                        cwd,
+                    },
+                )
+            }
+            Frame::ShellOpenV2 {
+                target,
+                command,
+                terminal,
+                env,
+                cwd,
+                ..
+            } => (
+                target,
+                terminal,
+                SessionRequest::Shell { command, env, cwd },
+            ),
             _ => bail!("expected a shell or exec open request"),
         };
         ensure!(
@@ -340,15 +610,24 @@ impl Service {
         if let Some(stream) = shell_stream.as_ref() {
             let _ = stream.effect();
         }
-        let spec = match exec {
-            Some((command, args)) => ProcessSpec {
-                command,
+        let spec = match session_request {
+            SessionRequest::Exec { program, args } => ProcessSpec {
+                command: program,
                 args,
                 env: Default::default(),
                 working_dir: None,
                 label: Some("remote-exec".to_owned()),
             },
-            None => shell_spec(&self.shell, size.is_some()),
+            SessionRequest::Shell { command, env, cwd } => {
+                let mut spec = match command {
+                    Some(command) => shell_command_spec(&self.shell, &command),
+                    None => shell_spec(&self.shell, size.is_some()),
+                };
+                spec.env.extend(env);
+                spec.working_dir = cwd.map(std::path::PathBuf::from);
+                spec
+            }
+            SessionRequest::Login => shell_spec(&self.shell, size.is_some()),
         };
         #[cfg(not(test))]
         let mut timings = Timings::enabled(Role::Member, session_id);
@@ -429,12 +708,14 @@ impl Service {
             let disconnected = connection.closed();
             #[cfg(test)]
             let disconnected = std::future::pending::<()>();
+            let (ack_sender, mut ack_receiver) = tokio::sync::mpsc::unbounded_channel();
             tokio::select! {
                 _ = disconnected => Ok(()),
-                result = receive_input(recv, &mut session.input) => result,
-                result = session_output(
+                result = receive_input_acked(recv, &mut session.input, &ack_sender) => result,
+                result = session_output_acked(
                     send,
                     &mut session.events,
+                    &mut ack_receiver,
                     #[cfg(not(test))]
                     timings.as_deref_mut(),
                 ) => result,
@@ -454,6 +735,17 @@ impl Service {
         if let Some(relay) = &self.relay {
             address = address.with_relay_url(relay.clone());
         }
+        self.clock
+            .timeout(
+                Duration::from_secs(10),
+                self.connect_addr(address, reusable),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("remote node connection timed out"))?
+    }
+
+    #[cfg(not(test))]
+    async fn connect_addr(&self, address: EndpointAddr, reusable: bool) -> Result<Connection> {
         let (alpn, options) = if reusable {
             (
                 REUSABLE_ALPN,
@@ -462,17 +754,36 @@ impl Service {
         } else {
             (ALPN, ConnectOptions::new())
         };
-        self.clock
-            .timeout(Duration::from_secs(10), async {
-                let connecting = self
-                    .driver
-                    .endpoint()
-                    .connect_with_opts(address, alpn, options)
-                    .await?;
-                Ok::<_, anyhow::Error>(connecting.await?)
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("remote node connection timed out"))?
+        let connecting = self
+            .driver
+            .endpoint()
+            .connect_with_opts(address, alpn, options)
+            .await?;
+        Ok(connecting.await?)
+    }
+
+    /// Resolve the peer's known direct addresses and apply the address-family
+    /// filter before dialing. `remote_info` only returns recently-used
+    /// addresses, so a pinned family with none is a hard failure rather than a
+    /// silent fallback to another family.
+    #[cfg(not(test))]
+    async fn dial_address(&self, peer: PublicKey, family: Family) -> Result<EndpointAddr> {
+        let mut address = EndpointAddr::new(peer);
+        if let Some(relay) = &self.relay {
+            address = address.with_relay_url(relay.clone());
+        }
+        let mut direct = Vec::new();
+        if let Some(info) = self.driver.endpoint().remote_info(peer).await {
+            for entry in info.into_addrs() {
+                if let iroh::TransportAddr::Ip(addr) = entry.into_addr() {
+                    direct.push(addr);
+                }
+            }
+        }
+        for addr in filter_family(&direct, family)? {
+            address = address.with_ip_addr(addr);
+        }
+        Ok(address)
     }
 
     #[cfg(not(test))]
@@ -575,6 +886,32 @@ impl Service {
                             .await?;
                         described = true;
                     }
+                    Frame::Features => {
+                        write_frame(&mut stream, &features_reply()).await?;
+                    }
+                    Frame::FeatureQuery { target } => {
+                        let reply = async {
+                            let peer = self.resolve(&target).await?;
+                            let (_transport, mut wire) = self.open_session(peer).await?;
+                            let reply = self
+                                .clock
+                                .timeout(Duration::from_secs(10), async {
+                                    write_frame(&mut wire.send, &Frame::Features).await?;
+                                    read_frame(&mut wire.recv).await
+                                })
+                                .await
+                                .map_err(|_| anyhow::anyhow!("feature query timed out"))??;
+                            Ok::<Frame, anyhow::Error>(match reply {
+                                Some(reply @ Frame::FeaturesReply { .. }) => reply,
+                                Some(Frame::Error(_)) | None => empty_features_reply(),
+                                Some(_) => bail!("peer sent an invalid feature reply"),
+                            })
+                        }
+                        .await
+                        .unwrap_or_else(|_| empty_features_reply());
+                        write_frame(&mut stream, &reply).await?;
+                        return Ok(());
+                    }
                     Frame::MeasureBegin { run_id, level } => {
                         return crate::measurement::serve(
                             &self.measurement, &self.measurement_lease, described,
@@ -627,50 +964,106 @@ impl Service {
                     }
                     request @ (Frame::Open { .. }
                     | Frame::Exec { .. }
-                    | Frame::OpenTerminal { .. }) => break request,
+                    | Frame::OpenTerminal { .. }
+                    | Frame::ShellOpen { .. }
+                    | Frame::ShellOpenV2 { .. }) => break request,
                     _ => bail!("expected a shell or exec open request"),
                 }
             };
-            let exec = matches!(request, Frame::Exec { .. });
+            let exec = matches!(request, Frame::Exec { .. })
+                || matches!(
+                    &request,
+                    Frame::ShellOpen {
+                        command: Some(_),
+                        ..
+                    }
+                )
+                || matches!(
+                    &request,
+                    Frame::ShellOpenV2 {
+                        command: Some(_),
+                        ..
+                    }
+                );
             let (target, terminal) = match &mut request {
                 Frame::Open { target } | Frame::Exec { target, .. } => (target, false),
                 Frame::OpenTerminal { target, .. } => (target, true),
+                Frame::ShellOpen { target, pty, .. } => (target, *pty),
+                Frame::ShellOpenV2 { target, terminal, .. } => (target, terminal.is_some()),
                 _ => bail!("expected a shell or exec open request"),
             };
             let peer = self.resolve(target).await?;
             *target = peer.to_string();
             let observation = self.observability.session(peer.to_string(), exec);
             let mut timings = Timings::enabled(Role::Operator, Some(observation.id()));
-            let (transport, mut wire) = {
-                let _dial = StartupSpan::start(timings.as_mut().map(|timings| &mut timings.dial_us));
-                self.open_session(peer).await?
+            let v2 = matches!(request, Frame::ShellOpenV2 { .. });
+            let dial = ShellDial::from_frame(&request);
+            let mut opened = if v2 {
+                let mut attempt = V2Attempt {
+                    service: self,
+                    peer,
+                    family: dial.family,
+                    dial,
+                };
+                let direct = {
+                    let _dial =
+                        StartupSpan::start(timings.as_mut().map(|timings| &mut timings.dial_us));
+                    run_dial_attempts(dial.attempts, &mut attempt).await?
+                };
+                OpenedShell::Direct(direct)
+            } else {
+                let (transport, wire) = {
+                    let _dial =
+                        StartupSpan::start(timings.as_mut().map(|timings| &mut timings.dial_us));
+                    self.open_session(peer).await?
+                };
+                OpenedShell::Cached(transport, wire)
             };
-            let connection = transport.transport();
+            let connection = opened.connection();
             if let Some(timings) = timings.as_mut() {
-                timings.path_at_dial = Some(selected_path(connection));
+                timings.path_at_dial = Some(selected_path(&connection));
             }
-            let startup = {
-                let _ready = StartupSpan::start(timings.as_mut().map(|timings| &mut timings.ready_us));
-                self.start_remote(&mut wire, &mut stream, observation.id(), &request).await
-            };
-            if let Err(error) = startup {
-                // A later explicit request can redial. Never replay this request
-                // or close the transport out from under an active sibling.
-                self.connections.forget(&transport);
-                return Err(error);
+            match &mut opened {
+                OpenedShell::Direct(direct) => {
+                    let startup = {
+                        let _ready = StartupSpan::start(
+                            timings.as_mut().map(|timings| &mut timings.ready_us),
+                        );
+                        self.start_remote(&mut direct.wire, &mut stream, observation.id(), &request)
+                            .await
+                    };
+                    startup?;
+                }
+                OpenedShell::Cached(transport, wire) => {
+                    let startup = {
+                        let _ready = StartupSpan::start(
+                            timings.as_mut().map(|timings| &mut timings.ready_us),
+                        );
+                        self.start_remote(wire, &mut stream, observation.id(), &request)
+                            .await
+                    };
+                    if let Err(error) = startup {
+                        // A later explicit request can redial. Never replay
+                        // this request or close the transport out from under
+                        // an active sibling.
+                        self.connections.forget(transport);
+                        return Err(error);
+                    }
+                }
             }
             if let Some(timings) = timings.as_mut() {
-                timings.path_at_ready = Some(selected_path(connection));
+                timings.path_at_ready = Some(selected_path(&connection));
             }
             observation.ready();
             write_frame(&mut stream, &Frame::Ready).await?;
             let (mut local_read, mut local_write) = local_control::split(&mut stream);
+            let wire = opened.wire();
             let result = tokio::select! {
                 result = forward_input(&mut local_read, &mut wire.send, terminal, Some(&observation)) => result,
                 result = self.forward_output(&mut wire.recv, &mut local_write, Some(&observation), timings.as_mut()) => result,
             };
             if let Some(timings) = timings.as_mut() {
-                timings.path_at_end = Some(selected_path(connection));
+                timings.path_at_end = Some(selected_path(&connection));
             }
             result
         }
@@ -809,8 +1202,15 @@ impl Service {
                 packet.kind,
                 SessionKind::Control(Frame::Exit(_) | Frame::Error(_))
             );
+            // A live peer's acquittal travels as control and must not be
+            // mistaken for stdout data.
             ensure!(
-                done || matches!(packet.kind, SessionKind::Stdout | SessionKind::Stderr),
+                done || matches!(
+                    packet.kind,
+                    SessionKind::Stdout
+                        | SessionKind::Stderr
+                        | SessionKind::Control(Frame::KeepaliveAck)
+                ),
                 "invalid remote shell output"
             );
             measure(&mut stages.write, packet.forward(local)).await?;
@@ -822,6 +1222,41 @@ impl Service {
             }
             deadline = self.clock.now() + idle;
         }
+    }
+}
+
+/// The account shell run for one non-interactive session command.
+pub(crate) fn shell_command_spec(shell: &str, command: &str) -> ProcessSpec {
+    let args = shell_command_args(shell, command);
+    ProcessSpec {
+        command: shell.to_owned(),
+        args,
+        env: Default::default(),
+        working_dir: None,
+        label: Some("remote-shell".to_owned()),
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_command_args(_shell: &str, command: &str) -> Vec<String> {
+    vec!["-c".to_owned(), command.to_owned()]
+}
+
+#[cfg(windows)]
+fn shell_command_args(shell: &str, command: &str) -> Vec<String> {
+    let name = std::path::Path::new(shell)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or(shell);
+    if name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe") {
+        vec!["/C".to_owned(), command.to_owned()]
+    } else {
+        vec![
+            "-NoLogo".to_owned(),
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            command.to_owned(),
+        ]
     }
 }
 
@@ -991,21 +1426,51 @@ pub(crate) fn start_session(
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
     reader: &mut R,
     input: &mut ShellInput,
+) -> Result<()> {
+    receive_input_inner(reader, input, None).await
+}
+
+/// Admitted-session input pump: `Keepalive` queues an ack for the output pump,
+/// which owns the only writer. Process stdin is never touched.
+pub(crate) async fn receive_input_acked<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    input: &mut ShellInput,
+    acks: &tokio::sync::mpsc::UnboundedSender<()>,
+) -> Result<()> {
+    receive_input_inner(reader, input, Some(acks)).await
+}
+
+async fn receive_input_inner<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    input: &mut ShellInput,
+    acks: Option<&tokio::sync::mpsc::UnboundedSender<()>>,
 ) -> Result<()> {
     let mut closed = false;
     let mut reader = session_reader(reader);
     let mut storage = Vec::new();
     loop {
-        let result = match read_frame_reusing(&mut reader, &mut storage).await? {
-            Some(Frame::Stdin(mut bytes)) if !closed => {
+        let Some(frame) = read_frame_reusing(&mut reader, &mut storage).await? else {
+            bail!("shell input disconnected");
+        };
+        if matches!(&frame, Frame::Keepalive) {
+            if let Some(acks) = acks {
+                let _ = acks.send(());
+            } else {
+                bail!("invalid shell input frame");
+            }
+            continue;
+        }
+        let result = match frame {
+            Frame::Stdin(mut bytes) if !closed => {
                 let result = input.write_chunk(&mut bytes).await;
                 storage = bytes;
                 result
             }
-            Some(Frame::StdinClosed) if !closed => {
+            Frame::StdinClosed if !closed => {
                 closed = true;
                 match input {
                     #[cfg(target_os = "linux")]
@@ -1020,11 +1485,10 @@ pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
                     ShellInput::Terminal(_) => return Ok(()),
                 }
             }
-            Some(Frame::Resize(size)) if !closed => match input {
+            Frame::Resize(size) if !closed => match input {
                 ShellInput::Terminal(input) => input.resize(size).await,
                 _ => bail!("resize requires a terminal session"),
             },
-            None => bail!("shell input disconnected"),
             _ => bail!("invalid shell input frame"),
         };
         match result {
@@ -1039,6 +1503,7 @@ pub(crate) async fn receive_input<R: AsyncRead + Unpin>(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn session_output<W: ShellWire>(
     writer: &mut W,
     events: &mut ShellOutput,
@@ -1046,23 +1511,61 @@ pub(crate) async fn session_output<W: ShellWire>(
 ) -> Result<()> {
     #[cfg(not(test))]
     if let Some(timings) = timings {
-        return session_output_inner(writer, events, &mut timings.output).await;
+        return session_output_inner(writer, events, None, &mut timings.output).await;
     }
-    session_output_inner(writer, events, &mut Stages::<()>::default()).await
+    session_output_inner(writer, events, None, &mut Stages::<()>::default()).await
+}
+
+/// Owns the session writer and serializes `KeepaliveAck` frames with process
+/// output. Acks are queued by the input pump; stdin/stdout data never changes.
+pub(crate) async fn session_output_acked<W: ShellWire>(
+    writer: &mut W,
+    events: &mut ShellOutput,
+    acks: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    #[cfg(not(test))] timings: Option<&mut Timings>,
+) -> Result<()> {
+    #[cfg(not(test))]
+    if let Some(timings) = timings {
+        return session_output_inner(writer, events, Some(acks), &mut timings.output).await;
+    }
+    session_output_inner(writer, events, Some(acks), &mut Stages::<()>::default()).await
 }
 
 async fn session_output_inner<W: ShellWire>(
     writer: &mut W,
     events: &mut ShellOutput,
+    acks: Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
     stages: &mut Stages<impl Stage>,
 ) -> Result<()> {
-    let code = drain_output(writer, events, stages).await?;
+    let code = drain_output_with_acks(writer, events, acks, stages).await?;
     measure(&mut stages.write, write_frame(writer, &Frame::Exit(code))).await
 }
 
-async fn drain_output<W: ShellWire>(
+async fn keepalive_ack(
+    acks: &mut Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
+) -> Option<()> {
+    match acks.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Contained-session output pump: writes queued `KeepaliveAck` frames between
+/// process-output frames, so the reader side never needs writer access.
+#[cfg(not(test))]
+pub(in crate::remote_shell) async fn drain_output_acked<W: ShellWire>(
     writer: &mut W,
     events: &mut ShellOutput,
+    acks: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    stages: &mut Stages<impl Stage>,
+) -> Result<i32> {
+    drain_output_with_acks(writer, events, Some(acks), stages).await
+}
+
+async fn drain_output_with_acks<W: ShellWire>(
+    writer: &mut W,
+    events: &mut ShellOutput,
+    mut acks: Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
     stages: &mut Stages<impl Stage>,
 ) -> Result<i32> {
     #[cfg(target_os = "linux")]
@@ -1070,11 +1573,23 @@ async fn drain_output<W: ShellWire>(
         // Reaping can race unread pipe bytes; EOF can also precede exit.
         // Require both, while still surfacing a supervisor failure promptly.
         let status = async { exit_code(events.process.recv().await) };
-        let ((), code) = tokio::try_join!(drain_pipes(writer, stdout, stderr, stages), status)?;
+        let ((), code) =
+            tokio::try_join!(drain_pipes(writer, stdout, stderr, acks, stages), status)?;
         return Ok(code);
     }
     loop {
-        let (event, extra) = measure(&mut stages.read, events.process.recv_batch(MAX_DATA)).await;
+        let (event, extra) = if let Some(receiver) = acks.as_mut() {
+            tokio::select! {
+                biased;
+                Some(()) = receiver.recv() => {
+                    measure(&mut stages.write, write_frame(writer, &Frame::KeepaliveAck)).await?;
+                    continue;
+                }
+                result = measure(&mut stages.read, events.process.recv_batch(MAX_DATA)) => result,
+            }
+        } else {
+            measure(&mut stages.read, events.process.recv_batch(MAX_DATA)).await
+        };
         let frame = match event {
             Some(ProcessOutput::Stdout(bytes)) => Frame::Stdout(bytes),
             Some(ProcessOutput::Stderr(bytes)) => Frame::Stderr(bytes),
@@ -1101,26 +1616,39 @@ async fn drain_pipes(
     writer: &mut impl ShellWire,
     stdout: &tokio::net::unix::pipe::Receiver,
     stderr: &tokio::net::unix::pipe::Receiver,
+    mut acks: Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
     stages: &mut Stages<impl Stage>,
 ) -> Result<()> {
+    enum PipeEvent {
+        Ack,
+        Ready(bool, io::Result<()>),
+    }
     let (mut out_open, mut err_open) = (true, true);
     let mut frame = Vec::new();
     while out_open || err_open {
-        let (err, read) = measure(&mut stages.read, async {
-            let (err, ready) = tokio::select! {
-                ready = stdout.readable(), if out_open => (false, ready),
-                ready = stderr.readable(), if err_open => (true, ready),
-            };
-            let pipe = if err { stderr } else { stdout };
-            let read = ready.and_then(|()| {
-                frame.clear();
-                frame.reserve(5 + MAX_DATA);
-                frame.extend_from_slice(&[0; 5]);
-                pipe.try_read_buf(&mut bytes::BufMut::limit(&mut frame, MAX_DATA))
-            });
-            (err, read)
+        let event = measure(&mut stages.read, async {
+            tokio::select! {
+                biased;
+                Some(()) = keepalive_ack(&mut acks) => PipeEvent::Ack,
+                ready = stdout.readable(), if out_open => PipeEvent::Ready(false, ready),
+                ready = stderr.readable(), if err_open => PipeEvent::Ready(true, ready),
+            }
         })
         .await;
+        let (err, read) = match event {
+            PipeEvent::Ack => {
+                measure(&mut stages.write, write_frame(writer, &Frame::KeepaliveAck)).await?;
+                continue;
+            }
+            PipeEvent::Ready(err, ready) => (err, ready),
+        };
+        let read = read.and_then(|()| {
+            let pipe = if err { stderr } else { stdout };
+            frame.clear();
+            frame.reserve(5 + MAX_DATA);
+            frame.extend_from_slice(&[0; 5]);
+            pipe.try_read_buf(&mut bytes::BufMut::limit(&mut frame, MAX_DATA))
+        });
         match read {
             Ok(0) => {
                 if err {
@@ -1165,6 +1693,9 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin, W: ShellWire>(
             SessionKind::Stdin if !closed => {}
             SessionKind::Control(Frame::StdinClosed) if !closed => closed = true,
             SessionKind::Control(Frame::Resize(_)) if terminal && !closed => {}
+            // Liveness probes pass through to the admitting peer; the peer's
+            // ack returns on the output path. Neither touches stdin/stdout.
+            SessionKind::Control(Frame::Keepalive) => {}
             _ => bail!("invalid local shell input"),
         }
         if !stopped {
@@ -1252,10 +1783,37 @@ mod tests {
         }};
     }
 
+    macro_rules! run_shell {
+        ($shell:expr, $test:expr) => {{
+            let parts = RuntimeParts::new(Default::default());
+            let runtime = parts.runtime().clone();
+            let engine = Engine::new(
+                parts,
+                TokioBackend::new(TokioConfig {
+                    worker_threads: 2,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            run_with_shell(&engine, runtime, engine.task_spawner(), $shell, $test);
+        }};
+    }
+
     fn run<F: Future<Output = ()> + Send + 'static>(
         engine: &Engine,
         _runtime: Runtime,
         tasks: TaskSpawner,
+        test: impl FnOnce(Arc<Service>) -> F + Send + 'static,
+    ) {
+        run_with_shell(engine, _runtime, tasks, "", test);
+    }
+
+    fn run_with_shell<F: Future<Output = ()> + Send + 'static>(
+        engine: &Engine,
+        _runtime: Runtime,
+        tasks: TaskSpawner,
+        shell: &str,
         test: impl FnOnce(Arc<Service>) -> F + Send + 'static,
     ) {
         let driver = Arc::new(
@@ -1293,7 +1851,7 @@ mod tests {
             access,
             authority: None,
             name: "test".to_owned(),
-            shell: String::new(),
+            shell: shell.to_owned(),
         });
         crate::test_support::run(tasks, async move {
             test(service.clone()).await;
@@ -1662,6 +2220,139 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn shell_open_applies_environment_and_working_directory() {
+        run_shell!("/bin/sh", |service| async move {
+            let (mut client, mut request) = tokio::io::duplex(512);
+            write_frame(
+                &mut client,
+                &Frame::ShellOpen {
+                    target: service.driver.listen_addr(),
+                    command: Some(vec!["printf %s \"$FOO\"; pwd".to_owned()]),
+                    pty: false,
+                    size: None,
+                    env: vec![("FOO".to_owned(), "bar".to_owned())],
+                    cwd: Some("/".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+            let mut output = Vec::new();
+            service
+                .request(&mut request, &mut output, 0, &caller())
+                .await
+                .unwrap();
+            drop(client);
+            let mut reader = output.as_slice();
+            assert_eq!(read_frame(&mut reader).await.unwrap(), Some(Frame::Ready));
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let status = loop {
+                match read_frame(&mut reader).await.unwrap().unwrap() {
+                    Frame::Stdout(bytes) => stdout.extend(bytes),
+                    Frame::Stderr(bytes) => stderr.extend(bytes),
+                    Frame::Exit(status) => break status,
+                    frame => panic!("unexpected shell frame {frame:?}"),
+                }
+            };
+            assert_eq!(status, 0);
+            assert_eq!(stdout, b"bar/\n");
+            assert!(stderr.is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_open_pty_runs_command_through_the_account_shell() {
+        run_shell!("/bin/sh", |service| async move {
+            let (mut client, mut request) = tokio::io::duplex(512);
+            write_frame(
+                &mut client,
+                &Frame::ShellOpen {
+                    target: service.driver.listen_addr(),
+                    command: Some(vec!["printf 'FOO=%s\\n' \"$FOO\"; stty size".to_owned()]),
+                    pty: true,
+                    size: Some(TerminalSize { rows: 24, cols: 80 }),
+                    env: vec![("FOO".to_owned(), "bar".to_owned())],
+                    cwd: None,
+                },
+            )
+            .await
+            .unwrap();
+            let mut output = Vec::new();
+            service
+                .request(&mut request, &mut output, 0, &caller())
+                .await
+                .unwrap();
+            drop(client);
+            let mut reader = output.as_slice();
+            assert_eq!(read_frame(&mut reader).await.unwrap(), Some(Frame::Ready));
+            let mut stdout = Vec::new();
+            let status = loop {
+                match read_frame(&mut reader).await.unwrap().unwrap() {
+                    Frame::Stdout(bytes) => stdout.extend(bytes),
+                    Frame::Stderr(_) => {}
+                    Frame::Exit(status) => break status,
+                    frame => panic!("unexpected shell frame {frame:?}"),
+                }
+            };
+            assert_eq!(status, 0);
+            assert!(
+                stdout.windows(9).any(|window| window == b"FOO=bar\r\n"),
+                "{stdout:?}"
+            );
+            assert!(
+                stdout.windows(7).any(|window| window == b"24 80\r\n"),
+                "{stdout:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_open_binary_stdio_and_exit_status_are_unchanged() {
+        run_shell!("/bin/sh", |service| async move {
+            let (mut client, mut request) = tokio::io::duplex(512);
+            write_frame(
+                &mut client,
+                &Frame::ShellOpen {
+                    target: service.driver.listen_addr(),
+                    command: Some(vec!["cat; exit 23".to_owned()]),
+                    pty: false,
+                    size: None,
+                    env: Vec::new(),
+                    cwd: None,
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(&mut client, &Frame::Stdin(vec![0, 255, 10]))
+                .await
+                .unwrap();
+            write_frame(&mut client, &Frame::StdinClosed).await.unwrap();
+            let mut output = Vec::new();
+            service
+                .request(&mut request, &mut output, 0, &caller())
+                .await
+                .unwrap();
+            drop(client);
+            let mut reader = output.as_slice();
+            assert_eq!(read_frame(&mut reader).await.unwrap(), Some(Frame::Ready));
+            let mut stdout = Vec::new();
+            let status = loop {
+                match read_frame(&mut reader).await.unwrap().unwrap() {
+                    Frame::Stdout(bytes) => stdout.extend(bytes),
+                    Frame::Stderr(_) => {}
+                    Frame::Exit(status) => break status,
+                    frame => panic!("unexpected shell frame {frame:?}"),
+                }
+            };
+            assert_eq!(stdout, [0, 255, 10]);
+            assert_eq!(status, 23);
+        });
+    }
+
     #[test]
     fn revoked_capability_denies_a_new_shell_request() {
         run!(|service| async move {
@@ -1709,6 +2400,14 @@ mod tests {
                     target: "wrong-node".to_owned(),
                     program: "/bin/sh".to_owned(),
                     args: vec!["-c".to_owned(), "exit 0".to_owned()],
+                },
+                Frame::ShellOpen {
+                    target: "wrong-node".to_owned(),
+                    command: Some(vec!["exit 0".to_owned()]),
+                    pty: false,
+                    size: None,
+                    env: Vec::new(),
+                    cwd: None,
                 },
             ] {
                 let mut bytes = Vec::new();
@@ -2171,6 +2870,305 @@ mod tests {
                     .await
                     .is_err()
             );
+        });
+    }
+    #[test]
+    fn features_reply_advertises_native_v2_surface() {
+        use crate::sshshim::features;
+        let Frame::FeaturesReply {
+            protocol,
+            features: bits,
+        } = features_reply()
+        else {
+            panic!("features reply has the wrong frame type");
+        };
+        assert_eq!(protocol, features::PROTOCOL_VERSION);
+        assert_eq!(
+            bits,
+            features::NATIVE_V2 | features::SHELL_OPEN_V2 | features::KEEPALIVE
+        );
+        assert_eq!(bits & features::NATIVE_COPY, 0);
+    }
+
+    #[test]
+    fn v2_dial_policy_is_parsed_from_the_open_frame() {
+        let dial = ShellDial::from_frame(&Frame::ShellOpenV2 {
+            target: "member".to_owned(),
+            command: None,
+            terminal: None,
+            env: Vec::new(),
+            cwd: None,
+            connect_timeout_ms: 2_500,
+            connection_attempts: 0,
+            family: Family::Inet6,
+        });
+        assert_eq!(dial.timeout, Some(Duration::from_millis(2_500)));
+        assert_eq!(dial.attempts, 0);
+        assert_eq!(dial.family, Family::Inet6);
+
+        let dial = ShellDial::from_frame(&Frame::Open {
+            target: "member".to_owned(),
+        });
+        assert_eq!(dial.timeout, None);
+        assert_eq!(dial.attempts, 1);
+        assert_eq!(dial.family, Family::Any);
+
+        let dial = ShellDial::from_frame(&Frame::ShellOpenV2 {
+            target: "member".to_owned(),
+            command: None,
+            terminal: None,
+            env: Vec::new(),
+            cwd: None,
+            connect_timeout_ms: 0,
+            connection_attempts: 3,
+            family: Family::Inet,
+        });
+        assert_eq!(dial.timeout, None, "zero disables the dial deadline");
+        assert_eq!(dial.attempts, 3);
+        assert_eq!(dial.family, Family::Inet);
+    }
+
+    #[test]
+    fn address_family_filter_is_a_hard_filter() {
+        let v4: std::net::SocketAddr = "192.0.2.1:22".parse().unwrap();
+        let v6: std::net::SocketAddr = "[2001:db8::1]:22".parse().unwrap();
+        assert_eq!(filter_family(&[v4, v6], Family::Any).unwrap(), vec![v4, v6]);
+        assert_eq!(filter_family(&[v4, v6], Family::Inet).unwrap(), vec![v4]);
+        assert_eq!(filter_family(&[v4, v6], Family::Inet6).unwrap(), vec![v6]);
+        assert!(filter_family(&[v6], Family::Inet).is_err());
+        assert!(filter_family(&[], Family::Inet6).is_err());
+    }
+
+    struct ScriptedDial {
+        outcomes: &'static [bool],
+        calls: usize,
+    }
+
+    impl DialAttempt for ScriptedDial {
+        type Output = usize;
+
+        fn run(&mut self) -> impl Future<Output = Result<usize>> + Send {
+            self.calls += 1;
+            let call = self.calls;
+            let ok = self.outcomes.get(call - 1).copied().unwrap_or(false);
+            async move {
+                if ok {
+                    Ok(call)
+                } else {
+                    bail!("attempt {call} failed")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dial_retries_only_before_ready() {
+        run!(|_service| async move {
+            let mut dial = ScriptedDial {
+                outcomes: &[false, false, true],
+                calls: 0,
+            };
+            assert_eq!(run_dial_attempts(3, &mut dial).await.unwrap(), 3);
+            assert_eq!(dial.calls, 3);
+
+            let mut dial = ScriptedDial {
+                outcomes: &[true, true],
+                calls: 0,
+            };
+            assert_eq!(run_dial_attempts(5, &mut dial).await.unwrap(), 1);
+            assert_eq!(dial.calls, 1);
+
+            let mut dial = ScriptedDial {
+                outcomes: &[],
+                calls: 0,
+            };
+            assert!(run_dial_attempts(0, &mut dial).await.is_err());
+            assert_eq!(dial.calls, 1);
+
+            let mut dial = ScriptedDial {
+                outcomes: &[false, false],
+                calls: 0,
+            };
+            assert!(run_dial_attempts(2, &mut dial).await.is_err());
+            assert_eq!(dial.calls, 2);
+        });
+    }
+
+    #[test]
+    fn features_query_precedes_a_v2_open() {
+        run_shell!("/bin/sh", |service| async move {
+            let (mut client, mut request) = tokio::io::duplex(512);
+            write_frame(&mut client, &Frame::Features).await.unwrap();
+            write_frame(
+                &mut client,
+                &Frame::ShellOpenV2 {
+                    target: service.driver.listen_addr(),
+                    command: Some("exit 0".to_owned()),
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(&mut client, &Frame::StdinClosed).await.unwrap();
+            let mut output = Vec::new();
+            service
+                .request(&mut request, &mut output, 0, &caller())
+                .await
+                .unwrap();
+            drop(client);
+            let mut reader = output.as_slice();
+            assert_eq!(
+                read_frame(&mut reader).await.unwrap(),
+                Some(features_reply())
+            );
+            assert_eq!(read_frame(&mut reader).await.unwrap(), Some(Frame::Ready));
+            loop {
+                match read_frame(&mut reader).await.unwrap().unwrap() {
+                    Frame::Stdout(bytes) | Frame::Stderr(bytes) => {
+                        assert!(bytes.is_empty(), "unexpected shell output");
+                    }
+                    Frame::Exit(0) => break,
+                    frame => panic!("unexpected shell frame {frame:?}"),
+                }
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keepalive_is_acked_without_touching_shell_io() {
+        run_shell!("/bin/sh", |service| async move {
+            let (mut client, mut request) = tokio::io::duplex(512);
+            write_frame(
+                &mut client,
+                &Frame::ShellOpenV2 {
+                    target: service.driver.listen_addr(),
+                    command: Some("cat; exit 0".to_owned()),
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(&mut client, &Frame::Keepalive).await.unwrap();
+            write_frame(&mut client, &Frame::StdinClosed).await.unwrap();
+            let mut output = Vec::new();
+            service
+                .request(&mut request, &mut output, 0, &caller())
+                .await
+                .unwrap();
+            drop(client);
+            let mut reader = output.as_slice();
+            assert_eq!(read_frame(&mut reader).await.unwrap(), Some(Frame::Ready));
+            let mut acked = false;
+            let mut stdout = Vec::new();
+            loop {
+                match read_frame(&mut reader).await.unwrap().unwrap() {
+                    Frame::KeepaliveAck => {
+                        assert!(!acked, "duplicate keepalive ack");
+                        acked = true;
+                    }
+                    Frame::Stdout(bytes) => stdout.extend(bytes),
+                    Frame::Stderr(_) => {}
+                    Frame::Exit(0) => break,
+                    frame => panic!("unexpected shell frame {frame:?}"),
+                }
+            }
+            assert!(acked, "keepalive was not acknowledged");
+            assert!(
+                stdout.is_empty(),
+                "keepalive leaked into shell stdin/stdout: {stdout:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_terminal_is_a_pty() {
+        run_shell!("/bin/sh", |service| async move {
+            let (mut client, mut request) = tokio::io::duplex(512);
+            write_frame(
+                &mut client,
+                &Frame::ShellOpenV2 {
+                    target: service.driver.listen_addr(),
+                    command: Some("stty size".to_owned()),
+                    terminal: Some(TerminalSize { rows: 24, cols: 80 }),
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+            )
+            .await
+            .unwrap();
+            let mut output = Vec::new();
+            service
+                .request(&mut request, &mut output, 0, &caller())
+                .await
+                .unwrap();
+            drop(client);
+            let mut reader = output.as_slice();
+            assert_eq!(read_frame(&mut reader).await.unwrap(), Some(Frame::Ready));
+            let mut stdout = Vec::new();
+            loop {
+                match read_frame(&mut reader).await.unwrap().unwrap() {
+                    Frame::Stdout(bytes) => stdout.extend(bytes),
+                    Frame::Stderr(_) => {}
+                    Frame::Exit(0) => break,
+                    frame => panic!("unexpected shell frame {frame:?}"),
+                }
+            }
+            assert!(
+                stdout.windows(7).any(|window| window == b"24 80\r\n"),
+                "{stdout:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn peer_closing_after_features_is_a_clean_probe() {
+        run!(|service| async move {
+            let mut input = Vec::new();
+            write_frame(&mut input, &Frame::Features).await.unwrap();
+            let mut output = Vec::new();
+            service
+                .request(&mut input.as_slice(), &mut output, 0, &caller())
+                .await
+                .unwrap();
+            let mut output = output.as_slice();
+            assert_eq!(
+                read_frame(&mut output).await.unwrap(),
+                Some(features_reply())
+            );
+            assert_eq!(read_frame(&mut output).await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn unknown_frame_is_a_protocol_error() {
+        run!(|service| async move {
+            let bytes = [40u8, 0, 0, 0, 0];
+            let mut input = bytes.as_slice();
+            let mut output = Vec::new();
+            let error = service
+                .request(&mut input, &mut output, 0, &caller())
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("unknown shell frame 40"),
+                "{error:#}"
+            );
+            assert!(output.is_empty());
         });
     }
 }

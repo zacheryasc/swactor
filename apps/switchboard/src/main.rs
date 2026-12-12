@@ -68,6 +68,7 @@ mod protocol;
 mod remote_shell;
 mod runtime_pressure;
 mod shell_cli;
+mod sshshim;
 #[cfg(not(test))]
 mod telemetry;
 mod telemetry_access;
@@ -642,6 +643,22 @@ fn client_engine() -> Result<(Engine, Runtime)> {
 }
 
 #[cfg(not(test))]
+fn wait_for_client_value<T: Send + 'static>(
+    engine: Engine,
+    tasks: TaskSpawner,
+    task: impl Future<Output = T> + Send + 'static,
+) -> T {
+    let completion = ActorCompletion::new();
+    let done = completion.clone();
+    tasks.spawn(async move {
+        let _ = done.complete(task.await);
+    });
+    let value = completion.wait();
+    drop(engine);
+    value
+}
+
+#[cfg(not(test))]
 fn wait_for_client(
     engine: Engine,
     tasks: TaskSpawner,
@@ -855,6 +872,94 @@ type NodeEngine = fn(swactor::runtime::RuntimeParts, TokioConfig) -> Result<(Eng
 
 #[cfg(not(test))]
 fn main() -> Result<()> {
+    let argv0 = std::env::args_os().next().unwrap_or_default();
+    if let Some(role) = std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(sshshim::Role::from_argv0)
+    {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let targets = match sshshim::dispatch::preflight(role, &argv) {
+            Ok(targets) => targets,
+            Err(error) => {
+                eprintln!("{}: {error}", role.program());
+                std::process::exit(error.exit_code());
+            }
+        };
+        let features = match targets.features.clone() {
+            Some(target) => {
+                let (engine, _runtime) = client_engine()?;
+                let tasks = engine.task_spawner().with_label(TaskKind::Client);
+                Some(wait_for_client_value(engine, tasks, async move {
+                    sshshim::native::peer_features(&target).await
+                }))
+            }
+            None => None,
+        };
+        let bridge = match targets.bridge_after_features(features).cloned() {
+            Some(target) => match sshshim::openssh::bridge_support_current(role) {
+                Ok(sshshim::openssh::BridgeSupport::Ready { .. }) => {
+                    let (engine, _runtime) = client_engine()?;
+                    let tasks = engine.task_spawner().with_label(TaskKind::Client);
+                    Some(wait_for_client_value(engine, tasks, async move {
+                        sshshim::plan::peer_bridge_status(&target).await
+                    }))
+                }
+                Ok(sshshim::openssh::BridgeSupport::Unavailable(
+                    sshshim::openssh::BridgeUnavailable::Platform,
+                )) => Some(sshshim::plan::BridgeStatus::Disabled),
+                Ok(sshshim::openssh::BridgeSupport::Unavailable(_)) => {
+                    Some(sshshim::plan::BridgeStatus::VersionUnsupported)
+                }
+                Err(error) => {
+                    eprintln!("{}: {error}", role.program());
+                    std::process::exit(error.exit_code());
+                }
+            },
+            None => None,
+        };
+        let plan = match sshshim::dispatch::prepare_with_features(role, argv, bridge, features)? {
+            sshshim::dispatch::Dispatch::Exit(code) => std::process::exit(code),
+            sshshim::dispatch::Dispatch::Execute(plan) => plan,
+        };
+        // A child spawned for a native `-f` must finish native setup. Falling
+        // back to another tier here would let the parent exit 0 without the
+        // session the plan promised.
+        if sshshim::detach::is_child() && plan.tier != sshshim::Tier::Native {
+            eprintln!(
+                "{}: native -f cannot fall back to another tier after detaching",
+                role.program()
+            );
+            std::process::exit(sshshim::HARD_FAILURE_EXIT);
+        }
+        let result = match plan.tier {
+            sshshim::Tier::Native => {
+                match sshshim::detach::spawn_if_requested(&plan) {
+                    Ok(Some(status)) => std::process::exit(status),
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("{}: {error}", role.program());
+                        std::process::exit(error.exit_code());
+                    }
+                }
+                let (engine, _runtime) = client_engine()?;
+                let blocking = engine.handle().blocking_work_sender();
+                let clock = engine.handle();
+                let tasks = engine.task_spawner().with_label(TaskKind::Client);
+                let plan = plan.clone();
+                wait_for_client(engine, tasks, async move {
+                    sshshim::native::drive(&plan, blocking, clock).await
+                })
+            }
+            sshshim::Tier::Bridged => sshshim::delegate::run_bridged(&plan),
+            sshshim::Tier::Direct => sshshim::exec::run_direct(&plan),
+        };
+        std::process::exit(sshshim::dispatch::finish(role, result));
+    }
+    if let Some(result) =
+        sshshim::install::try_cli(&std::env::args_os().skip(1).collect::<Vec<_>>())
+    {
+        std::process::exit(result?);
+    }
     let make_engine: NodeEngine = |parts, config| {
         let engine = Engine::new(parts, TokioBackend::new(config)?)?;
         let tasks = engine.task_spawner();
@@ -1006,6 +1111,14 @@ fn main() -> Result<()> {
         };
         std::process::exit(code);
     }
+    if first.as_deref() == Some("proxy") {
+        let (engine, _runtime) = client_engine()?;
+        let tasks = engine.task_spawner().with_label(TaskKind::Client);
+        let code = wait_for_client(engine, tasks, async move {
+            sshshim::bridge::run_proxy(std::env::args_os().skip(2).collect()).await
+        })?;
+        std::process::exit(code);
+    }
     let Some(options) = Options::parse(first.into_iter().chain(args))? else {
         return Ok(());
     };
@@ -1099,6 +1212,9 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         remote_shell::REUSABLE_ALPN.to_vec(),
         iroh_driver::TELEMETRY_ALPN.to_vec(),
         remote_shell::ALPN.to_vec(),
+        sshshim::forward::ALPN.to_vec(),
+        sshshim::bridge::ALPN.to_vec(),
+        sshshim::bridge::INFO_ALPN.to_vec(),
     ];
     #[cfg(feature = "machine")]
     let alpns = {
@@ -1261,6 +1377,94 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
         connections: remote_shell::Connections::default(),
         copy_slots: tokio::sync::Semaphore::new(file_copy::SLOTS),
     });
+    let bridge_config = Arc::new(
+        sshshim::bridge::from_environment(&options.state).unwrap_or_else(|| {
+            sshshim::bridge::PeerConfig::new(options.state.clone(), Vec::new(), None)
+        }),
+    );
+    let bridge_sessions = Arc::new(sshshim::bridge::Sessions::new(
+        sshshim::bridge::Limits::default(),
+    ));
+    {
+        let config = Arc::clone(&bridge_config);
+        let driver = driver.clone();
+        let authority = Arc::clone(&authority);
+        let clock = clock.clone();
+        let accept_tasks = tasks.with_label(TaskKind::ShellSession);
+        let connection_tasks = accept_tasks.clone();
+        accept_tasks.spawn(async move {
+            let mut ingress = driver.ingress_changed();
+            loop {
+                for alpn in [sshshim::bridge::ALPN, sshshim::bridge::INFO_ALPN] {
+                    for (peer, connection) in driver.drain_accepted_for_alpn(alpn) {
+                        let Ok(peer_key) = PublicKey::from_bytes(&peer.0) else {
+                            connection.close(1u32.into(), b"invalid peer");
+                            continue;
+                        };
+                        let Some(authorization) = authority.authorize_connection(&peer_key, None)
+                        else {
+                            connection.close(1u32.into(), b"admission denied");
+                            continue;
+                        };
+                        let conn_slot = authorization.connection_id();
+                        authorization.spawn(&connection_tasks, connection.clone());
+                        let config = Arc::clone(&config);
+                        let sessions = Arc::clone(&bridge_sessions);
+                        let authority = Arc::clone(&authority);
+                        let clock = clock.clone();
+                        connection_tasks.spawn(async move {
+                            let info = connection.alpn() == sshshim::bridge::INFO_ALPN;
+                            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                                let result = if info {
+                                    sshshim::bridge::serve_probe_stream(
+                                        &config, &sessions, &authority, conn_slot, peer_key,
+                                        &mut recv, &mut send,
+                                    )
+                                    .await
+                                } else {
+                                    sshshim::bridge::serve_stream(
+                                        &config, &sessions, &authority, &clock, conn_slot,
+                                        peer_key, &mut recv, &mut send,
+                                    )
+                                    .await
+                                };
+                                match result {
+                                    Ok(()) => {
+                                        let _ = send.finish();
+                                    }
+                                    Err(error) => {
+                                        eprintln!("Bridge: {error}");
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                if ingress.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    {
+        let forwarding = Arc::new(sshshim::forward::Service {
+            tasks: tasks.with_label(TaskKind::ShellSession),
+            clock: clock.clone(),
+            driver: driver.clone(),
+            access: access.clone(),
+            authority: Some(Arc::clone(&authority)),
+            resolver: None,
+            relay: relay.clone(),
+            limits: sshshim::forward::Limits::default(),
+            counters: Arc::new(sshshim::forward::Counters::default()),
+        });
+        tasks.with_label(TaskKind::ShellSession).spawn(async move {
+            if let Err(error) = forwarding.run().await {
+                eprintln!("Forwarding: {error:#}");
+            }
+        });
+    }
     let telemetry_tasks = tasks.with_label(TaskKind::Telemetry);
     let telemetry_wake = telemetry.spawn(
         &telemetry_tasks,

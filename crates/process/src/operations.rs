@@ -4,6 +4,7 @@
 //! actual process creation, waiting, and signaling stays behind this substrate
 //! boundary.
 
+use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 use std::fs::File;
 #[cfg(target_os = "linux")]
@@ -27,6 +28,18 @@ use swactor::runtime::ExternalSender;
 use swactor_engine::{BlockingWorkHandle, BlockingWorkSender, OwnedIoThread};
 
 pub fn command_output(command: &mut Command) -> io::Result<Output> {
+    command.output()
+}
+
+/// Capture a command without exposing process construction to callers that
+/// are forbidden from creating processes directly.
+pub fn command_output_args<I, S>(program: impl AsRef<OsStr>, args: I) -> io::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new(program);
+    command.args(args);
     command.output()
 }
 
