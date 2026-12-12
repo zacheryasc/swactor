@@ -17,28 +17,33 @@
 //! never emulates detach for them. A rejected native request (a terminal or
 //! `-W`) is a usage failure, not a silent fallback.
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(test)))]
 use std::io;
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 use std::io::{self, Write};
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 use std::process::{Command, Stdio};
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(all(unix, not(test)))]
+use std::os::fd::FromRawFd;
 #[cfg(unix)]
-use std::os::fd::{FromRawFd, RawFd};
-#[cfg(unix)]
+use std::os::fd::RawFd;
+#[cfg(all(unix, not(test)))]
 use std::os::unix::process::CommandExt;
 
-use super::{HARD_FAILURE_EXIT, Plan, PlanError, Role, TtyMode};
+#[cfg(not(test))]
+use super::HARD_FAILURE_EXIT;
+use super::{Plan, PlanError, Role, TtyMode};
 
 /// Parent exit when the child did not complete detached setup.
+#[cfg(not(test))]
 pub const SETUP_FAILURE_EXIT: i32 = HARD_FAILURE_EXIT;
 
 const CHILD_ENV: &str = "SWITCHBOARD_DETACH_CHILD";
 const STATUS_ENV: &str = "SWITCHBOARD_DETACH_STATUS_FD";
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 const SETUP_OK: u8 = 1;
 
 /// Resolve the native `-f` request. Returns `false` when detach was not asked
@@ -120,7 +125,7 @@ fn status_descriptor() -> Option<RawFd> {
 /// The parent blocks until the child reports `Ready` (or exits) and returns
 /// `Some(exit_status)`; the caller must exit with it. Returns `None` when this
 /// process should keep running: no `-f`, or this is already the child.
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 pub fn spawn_if_requested(plan: &Plan) -> Result<Option<i32>, PlanError> {
     if is_child() {
         return Ok(None);
@@ -133,7 +138,7 @@ pub fn spawn_if_requested(plan: &Plan) -> Result<Option<i32>, PlanError> {
         .map_err(|error| PlanError::Other(format!("-f could not detach: {error}")))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 fn spawn_child(plan: &Plan) -> io::Result<i32> {
     let mut command = child_command(plan)?;
     spawn_command(&mut command).map(|(status, _)| status)
@@ -141,7 +146,7 @@ fn spawn_child(plan: &Plan) -> io::Result<i32> {
 
 /// Build the re-executed shim. The status descriptor is added by
 /// [`spawn_command`], after the pipe exists.
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 fn child_command(plan: &Plan) -> io::Result<Command> {
     let program = std::env::current_exe()?;
     let mut command = Command::new(program);
@@ -167,7 +172,7 @@ fn child_command(plan: &Plan) -> io::Result<Command> {
 
 /// Spawn `command` and block until it reports setup. Returns its exit status
 /// (`0` or [`SETUP_FAILURE_EXIT`]) and process id.
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 #[doc(hidden)]
 pub fn spawn_command(command: &mut Command) -> io::Result<(i32, i32)> {
     let (mut reader, writer) = super::exec::process::status_pipe()?;
@@ -185,7 +190,7 @@ pub fn spawn_command(command: &mut Command) -> io::Result<(i32, i32)> {
 }
 
 /// Non-Unix delegate: native detach is a Unix process operation.
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(test)))]
 pub fn spawn_if_requested(plan: &Plan) -> Result<Option<i32>, PlanError> {
     if is_child() {
         return Ok(None);
@@ -200,7 +205,7 @@ pub fn spawn_if_requested(plan: &Plan) -> Result<Option<i32>, PlanError> {
 
 /// Report detached setup from the child. Idempotent and a no-op outside the
 /// re-executed child.
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 pub fn report_ready() {
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if REPORTED.swap(true, Ordering::Relaxed) {
@@ -212,7 +217,7 @@ pub fn report_ready() {
     write_status(fd);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 #[doc(hidden)]
 pub fn write_status(fd: RawFd) {
     // SAFETY: the caller passes the open write descriptor from spawn.
@@ -220,5 +225,5 @@ pub fn write_status(fd: RawFd) {
     let _ = status.write_all(&[SETUP_OK]);
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(test)))]
 pub fn report_ready() {}

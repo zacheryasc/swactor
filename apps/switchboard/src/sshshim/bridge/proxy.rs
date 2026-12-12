@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(test))]
 use iroh::{EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
+#[cfg(not(test))]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::key;
@@ -14,6 +15,7 @@ use super::wire::{self, BridgeReply};
 #[cfg(not(test))]
 use super::wire::{BridgeHello, InfoReply, InfoRequest};
 
+#[cfg(not(test))]
 const BUFFER: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,8 +146,6 @@ pub enum Failure {
     Denied(String),
     /// Static or proxy-time unavailability. At proxy time this is hard.
     Unavailable(String),
-    /// Peer protocol version outside this build's range.
-    UnsupportedVersion(u16),
     /// The managed known_hosts already pins a different key.
     HostKeyMismatch,
     /// Malformed handshake or local state.
@@ -160,11 +160,11 @@ impl Failure {
 
     /// Stable stderr marker: denial and SSH failure both exit 255, so the log
     /// must say which side failed.
+    #[cfg(not(test))]
     pub fn marker(&self) -> &'static str {
         match self {
             Self::Denied(_) => "switchboard bridge: denied",
             Self::Unavailable(_) => "switchboard bridge: unavailable",
-            Self::UnsupportedVersion(_) => "switchboard bridge: unsupported version",
             Self::HostKeyMismatch => "switchboard bridge: host key mismatch",
             Self::Protocol(_) => "switchboard bridge: protocol error",
             Self::Io(_) => "switchboard bridge: transport error",
@@ -177,9 +177,6 @@ impl std::fmt::Display for Failure {
         match self {
             Self::Denied(reason) => write!(f, "denied: {reason}"),
             Self::Unavailable(reason) => write!(f, "unavailable: {reason}"),
-            Self::UnsupportedVersion(version) => {
-                write!(f, "unsupported peer bridge version {version}")
-            }
             Self::HostKeyMismatch => f.write_str("managed host key mismatch"),
             Self::Protocol(reason) => write!(f, "protocol error: {reason}"),
             Self::Io(error) => write!(f, "transport error: {error}"),
@@ -199,7 +196,6 @@ impl From<wire::WireError> for Failure {
     fn from(error: wire::WireError) -> Self {
         match error {
             wire::WireError::Io(error) => Self::Io(error),
-            wire::WireError::UnsupportedVersion(version) => Self::UnsupportedVersion(version),
             wire::WireError::Closed => Self::Unavailable("peer closed the bridge".to_owned()),
             wire::WireError::Protocol => Self::Protocol("malformed handshake".to_owned()),
         }
@@ -317,8 +313,10 @@ pub async fn fetch_info(target: PublicKey) -> Result<InfoReply, Failure> {
     Ok(reply)
 }
 
+#[cfg(not(test))]
 struct SessionKeyCleanup(PathBuf);
 
+#[cfg(not(test))]
 impl Drop for SessionKeyCleanup {
     fn drop(&mut self) {
         key::remove_session_key(&self.0);
@@ -401,6 +399,7 @@ impl ClientContext {
 
 /// Bidirectional opaque splice with independent EOF. Backpressure is the
 /// transport's: each direction awaits the destination before reading more.
+#[cfg(not(test))]
 pub async fn pump(
     input: &mut (impl AsyncRead + Unpin),
     output: &mut (impl AsyncWrite + Unpin),

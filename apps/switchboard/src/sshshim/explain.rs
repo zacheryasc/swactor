@@ -5,8 +5,11 @@
 
 use std::io::{self, Write};
 
-use super::{Plan, PlanError};
+use super::Plan;
+#[cfg(not(test))]
+use super::PlanError;
 
+#[cfg(not(test))]
 pub fn emit(plan: &Plan) -> Result<(), PlanError> {
     let stdout = io::stdout();
     let mut out = stdout.lock();

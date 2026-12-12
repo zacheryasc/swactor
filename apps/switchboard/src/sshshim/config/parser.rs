@@ -1789,6 +1789,7 @@ pub(crate) fn merge(
             .unwrap_or(super::super::Family::Any),
         log_level,
         known_hosts_files,
+        #[cfg(test)]
         strict_host_key: Some(
             cli.strict_host_key
                 .clone()

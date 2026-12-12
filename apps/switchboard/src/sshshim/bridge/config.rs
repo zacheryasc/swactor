@@ -55,6 +55,7 @@ impl PeerConfig {
 /// Peer bridge configuration from the deployment switch. The bridge ships
 /// dark: `SWITCHBOARD_SSH_BRIDGE` must be set to a value other than `0`, and
 /// the host must pass `sshd`/account discovery.
+#[cfg(not(test))]
 pub fn from_environment(state: &Path) -> Option<PeerConfig> {
     let enabled = std::env::var_os("SWITCHBOARD_SSH_BRIDGE")
         .is_some_and(|value| !value.is_empty() && value != "0");
@@ -83,6 +84,7 @@ fn normalize_accounts(accounts: Vec<String>) -> Vec<String> {
 
 /// Environment-provided login account for this process. Peer deployments pass
 /// their explicit served-account list; this is the conservative default.
+#[cfg(not(test))]
 pub fn local_accounts() -> Vec<String> {
     let mut accounts = Vec::new();
     for key in ["USER", "LOGNAME"] {

@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use swactor_process::TerminalSize;
 
+#[cfg(not(test))]
+use super::HARD_FAILURE_EXIT;
 use super::features::{self, FeatureSet};
 use super::keepalive::{Action, Keepalive};
 #[cfg(not(test))]
 use super::log::Logger;
-use super::{Family, HARD_FAILURE_EXIT, Plan, PlanError, Target, TtyMode};
+use super::{Family, Plan, PlanError, Target, TtyMode};
 use crate::protocol::Frame;
 
 /// Everything the protocol session needs, derived from the plan without I/O.
@@ -656,6 +658,7 @@ async fn forward_terminal(
     }
 }
 
+#[cfg(not(test))]
 fn hard_failure(role: super::Role, error: &PlanError) -> i32 {
     eprintln!("{}: {error}", role.program());
     HARD_FAILURE_EXIT

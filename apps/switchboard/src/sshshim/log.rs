@@ -54,10 +54,12 @@ impl Logger {
         self.log(LogLevel::Errors, role, message);
     }
 
+    #[cfg(not(test))]
     pub fn debug(&self, role: Role, message: impl fmt::Display) {
         self.log(LogLevel::Debug, role, message);
     }
 
+    #[cfg(not(test))]
     pub fn trace(&self, role: Role, message: impl fmt::Display) {
         self.log(LogLevel::Trace, role, message);
     }

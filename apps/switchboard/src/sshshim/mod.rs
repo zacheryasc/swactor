@@ -1,8 +1,6 @@
 //! `ssh`/`scp`/`sftp` compatibility layer.
 //!
 //! Lanes own disjoint files; module roots and `types.rs` are integration-owned.
-// Scaffolding only: lanes remove this once the implementation is live.
-#![allow(dead_code)]
 
 pub mod argv;
 pub mod bridge;
@@ -10,6 +8,7 @@ pub mod capability;
 pub mod config;
 pub mod delegate;
 pub mod detach;
+#[cfg(not(test))]
 pub mod dispatch;
 pub mod exec;
 pub mod explain;

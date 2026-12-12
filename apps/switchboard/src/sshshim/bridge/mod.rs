@@ -29,6 +29,7 @@ mod wire;
 
 #[cfg(not(test))]
 pub use config::{PeerConfig, from_environment};
+#[cfg(not(test))]
 pub use key::{KeyError, SessionKey};
 #[cfg(not(test))]
 pub use peer::Handoff;
@@ -36,11 +37,14 @@ pub use proxy::Failure;
 pub use wire::{BridgeReply, InfoReply, version_supported};
 
 /// Environment variable carrying the per-session identity key to the proxy.
+#[cfg(not(test))]
 pub const SESSION_KEY_ENV: &str = "SWITCHBOARD_BRIDGE_KEY";
 
 /// Session ALPN: one handshake, then raw SSH protocol bytes.
+#[cfg(not(test))]
 pub const ALPN: &[u8] = b"swactor/bridge/1";
 /// Enablement probe ALPN: host key + advertised accounts, no session.
+#[cfg(not(test))]
 pub const INFO_ALPN: &[u8] = b"swactor/bridge-info/1";
 
 /// §6 bridge limits. One peer daemon enforces these across every connection.
@@ -70,19 +74,6 @@ impl Default for Limits {
             sessions_total: MAX_SESSIONS,
             handshake: HANDSHAKE_TIMEOUT,
             idle: SESSION_IDLE_TIMEOUT,
-        }
-    }
-}
-
-#[cfg(test)]
-impl Limits {
-    /// Small budgets for tests and constrained embedders.
-    pub fn tiny() -> Self {
-        Self {
-            sessions_per_peer: 2,
-            sessions_total: 3,
-            handshake: Duration::from_secs(1),
-            idle: Duration::from_millis(100),
         }
     }
 }
@@ -292,6 +283,7 @@ pub fn proxy_command_for(shim: &Path, plan: &super::Plan) -> Result<String, supe
 /// Create the ephemeral SSH identity for one tier-2 invocation. The caller
 /// passes `-i <key.path>` to OpenSSH and sets [`SESSION_KEY_ENV`] for the proxy;
 /// the proxy removes the file when the connection ends.
+#[cfg(not(test))]
 pub fn prepare_session_key(state: &Path) -> Result<SessionKey, KeyError> {
     key::create_session_key(state)
 }

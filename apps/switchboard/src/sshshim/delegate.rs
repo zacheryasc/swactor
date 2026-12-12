@@ -11,8 +11,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use super::{HARD_FAILURE_EXIT, Plan, PlanError, Role, bridge, exec, openssh};
+#[cfg(not(test))]
+use super::{HARD_FAILURE_EXIT, exec};
+use super::{Plan, PlanError, Role, bridge, openssh};
 
+#[cfg(not(test))]
 pub fn run_bridged(plan: &mut Plan, offer: bridge::Offer) -> Result<i32> {
     let ssh = match openssh::bridge_client(plan.role) {
         Ok(ssh) => ssh,
@@ -73,25 +76,10 @@ fn prepare_session_key() -> Result<Option<bridge::SessionKey>, PlanError> {
         .map_err(|error| PlanError::Other(format!("session key: {error}")))
 }
 
-#[cfg(test)]
-fn prepare_session_key() -> Result<Option<bridge::SessionKey>, PlanError> {
-    // Tests exercise `rewrite_argv_with*`; the real entrypoint creates the key
-    // next to the daemon state.
-    Ok(None)
-}
-
-/// Exact original invocation with bridge overrides prepended where OpenSSH
-/// expects them. Never reorders operands or the remote command.
-#[cfg(test)]
-pub fn rewrite_argv(plan: &Plan, ssh: &Path) -> Result<Vec<OsString>, PlanError> {
-    let shim = proxy_shim()?;
-    let managed = managed_known_hosts()?;
-    rewrite_argv_with(plan, ssh, &shim, &managed)
-}
-
 /// `proxy` is a `switchboard` subcommand. Role links (`bin/ssh`) are hardlinks
 /// to the same image but dispatch by `argv[0]`, so the proxy command must name
 /// the sibling `switchboard` image rather than the role link that invoked us.
+#[cfg(not(test))]
 fn proxy_shim() -> Result<PathBuf, PlanError> {
     let current = std::env::current_exe().map_err(|_| PlanError::Recursion)?;
     proxy_shim_from(&current)
@@ -170,13 +158,6 @@ pub fn rewrite_argv_with_identity(
 fn managed_known_hosts() -> Result<PathBuf, PlanError> {
     bridge::managed_known_hosts()
         .map_err(|error| PlanError::Other(format!("managed known hosts: {error:#}")))
-}
-
-#[cfg(test)]
-fn managed_known_hosts() -> Result<PathBuf, PlanError> {
-    // Tests call `rewrite_argv_with` with explicit paths; this keeps the
-    // production wrapper type-checked without touching application data.
-    Ok(PathBuf::from("/managed/ssh/known_hosts.managed"))
 }
 
 /// Quote one ProxyCommand word for the shell OpenSSH uses to run it.
@@ -388,6 +369,7 @@ fn command_invokes_self(command: &str) -> bool {
     resolves_to_self(program)
 }
 
+#[cfg(not(test))]
 fn hard_failure(role: Role, error: &PlanError) -> i32 {
     eprintln!("{}: {error}", role.program());
     HARD_FAILURE_EXIT

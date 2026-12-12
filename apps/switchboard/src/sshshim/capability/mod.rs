@@ -10,6 +10,7 @@ use std::str::FromStr;
 
 use iroh::PublicKey;
 
+#[cfg(test)]
 use super::Surface;
 use super::{
     BindSpec, Capability, CapabilityId, DialSpec, EffectiveHost, Family, ForwardSpec, NativeImpl,
@@ -26,9 +27,11 @@ macro_rules! row {
     ($id:literal, [$($surface:ident),+], $native:ident, $phase:ident, $notes:literal) => {
         Capability {
             id: $id,
+            #[cfg(test)]
             surfaces: &[$(Surface::$surface),+],
             native: NativeImpl::$native,
             phase: Phase::$phase,
+            #[cfg(test)]
             notes: $notes,
         }
     };
@@ -438,6 +441,7 @@ pub fn registry() -> &'static [Capability] {
         ),
         Capability {
             id: UNKNOWN,
+            #[cfg(test)]
             surfaces: &[
                 Surface::Destination,
                 Surface::Session,
@@ -447,6 +451,7 @@ pub fn registry() -> &'static [Capability] {
             ],
             native: NativeImpl::None,
             phase: Phase::Never,
+            #[cfg(test)]
             notes: "unknown or unparsed form; never native",
         },
     ]

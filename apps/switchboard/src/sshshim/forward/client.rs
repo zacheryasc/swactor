@@ -31,11 +31,14 @@ use super::mux::{self, MuxFrame, StreamEvent, StreamReceiver, Streams};
 use super::net::{self, NetRead, NetStream, NetWrite};
 use super::socks;
 use super::wire::{self, Dial, Direction, ErrorCode, Family, ForwardOpen, Listener, MAX_DATA};
-use crate::sshshim::{BindSpec, DialSpec, ForwardSpec, HARD_FAILURE_EXIT, Plan, Target};
+#[cfg(not(test))]
+use crate::sshshim::HARD_FAILURE_EXIT;
+use crate::sshshim::{BindSpec, DialSpec, ForwardSpec, Plan, Target};
 
 type BoxTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub struct BoundReport {
+    #[cfg(not(test))]
     pub open: ForwardOpen,
     pub bound: Option<SocketAddr>,
     pub allocated: bool,
@@ -454,6 +457,7 @@ async fn start_opens(
         };
         let allocated = op.requested_zero && bound.is_some_and(|address| address.port() != 0);
         reports.push(BoundReport {
+            #[cfg(not(test))]
             open: op.open.clone(),
             bound,
             allocated,
@@ -820,6 +824,7 @@ pub async fn start_forwards(plan: &Plan, path: &Path) -> Result<Option<Forwardin
 /// rendezvous. The returned handle owns every local listener and peer forward;
 /// dropping it tears them down. Poll [`Forwarding::wait`] beside the shell or
 /// call [`Forwarding::shutdown`] for an ordered close.
+#[cfg(not(test))]
 pub async fn attach(plan: &Plan) -> Result<Option<Forwarding>> {
     #[cfg(all(unix, not(test)))]
     {
@@ -838,6 +843,7 @@ pub async fn attach(plan: &Plan) -> Result<Option<Forwarding>> {
     }
 }
 
+#[cfg(not(test))]
 pub(crate) async fn run_at(plan: &Plan, path: &Path) -> Result<i32> {
     let Prepared {
         target,
@@ -892,6 +898,7 @@ pub(crate) async fn run_at(plan: &Plan, path: &Path) -> Result<i32> {
     }
 }
 
+#[cfg(not(test))]
 fn print_allocations(forwarding: Option<&Forwarding>) {
     let Some(forwarding) = forwarding else {
         return;
@@ -915,6 +922,7 @@ fn print_allocations(forwarding: Option<&Forwarding>) {
     }
 }
 
+#[cfg(not(test))]
 pub async fn run_plan(plan: &Plan) -> Result<i32> {
     #[cfg(not(test))]
     let path = mux::default_path()?;

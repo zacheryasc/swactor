@@ -119,6 +119,7 @@ pub struct EffectiveHost {
     pub address_family: Family,
     pub log_level: Option<LogLevel>,
     pub known_hosts_files: Vec<PathBuf>,
+    #[cfg(test)]
     pub strict_host_key: Option<String>,
     pub source: ConfigSource,
 }
@@ -148,6 +149,7 @@ impl EffectiveHost {
             address_family: Family::Any,
             log_level: None,
             known_hosts_files: Vec::new(),
+            #[cfg(test)]
             strict_host_key: None,
             source: ConfigSource::Parsed,
         }
@@ -224,6 +226,7 @@ impl ParsedInvocation {
 
 pub type CapabilityId = &'static str;
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
     Destination,
@@ -254,9 +257,11 @@ pub enum Phase {
 
 pub struct Capability {
     pub id: CapabilityId,
+    #[cfg(test)]
     pub surfaces: &'static [Surface],
     pub native: NativeImpl,
     pub phase: Phase,
+    #[cfg(test)]
     pub notes: &'static str,
 }
 
@@ -279,6 +284,7 @@ pub struct Plan {
 }
 
 impl Plan {
+    #[cfg(not(test))]
     pub fn requested_forwards(&self) -> bool {
         !self.host.local_forwards.is_empty()
             || !self.host.remote_forwards.is_empty()

@@ -12,11 +12,14 @@
 //! disabled on Windows until `sshd -i` is qualified; native and direct tiers
 //! remain available.
 
+#[cfg(not(test))]
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
 use std::sync::{LazyLock, Mutex};
+#[cfg(not(test))]
 use std::time::SystemTime;
 
 use super::{PlanError, Role};
@@ -42,10 +45,6 @@ pub struct OpenSshVersion {
 }
 
 impl OpenSshVersion {
-    pub const fn new(major: u16, minor: u16) -> Self {
-        Self { major, minor }
-    }
-
     /// Parse `major.minor` from an `ssh -V` banner. Handles the common forms:
     ///
     /// * `OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13`
@@ -113,22 +112,16 @@ fn parse_component(bytes: &[u8], index: &mut usize) -> Option<u32> {
 /// Result of one cached `ssh -V` probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probe {
+    #[cfg(not(test))]
     Version(OpenSshVersion),
     Unparsable,
 }
 
 impl Probe {
     #[cfg(test)]
-    pub const fn version(self) -> Option<OpenSshVersion> {
-        match self {
-            Self::Version(version) => Some(version),
-            Self::Unparsable => None,
-        }
-    }
-
-    #[cfg(test)]
     pub const fn supports_bridge(self) -> bool {
         match self {
+            #[cfg(not(test))]
             Self::Version(version) => version.supports_bridge(),
             Self::Unparsable => false,
         }
@@ -136,6 +129,7 @@ impl Probe {
 }
 
 /// Why tier 2 is unavailable even though discovery may have found a client.
+#[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BridgeUnavailable {
     /// `sshd -i` is not qualified on this platform (Windows).
@@ -148,6 +142,7 @@ pub enum BridgeUnavailable {
     Unparsable,
 }
 
+#[cfg(not(test))]
 impl BridgeUnavailable {
     pub const fn reason(self) -> &'static str {
         match self {
@@ -162,6 +157,7 @@ impl BridgeUnavailable {
 /// The §7 bridge decision. `Ready` names the exact executable the bridged
 /// invocation must use; the bundled client wins when the system client is too
 /// old or unparsable.
+#[cfg(not(test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeSupport {
     Ready {
@@ -175,6 +171,7 @@ pub enum BridgeSupport {
     Unavailable(BridgeUnavailable),
 }
 
+#[cfg(not(test))]
 impl BridgeSupport {
     #[cfg(test)]
     pub fn client(&self) -> Option<&Path> {
@@ -238,6 +235,7 @@ pub const fn bridge_platform_supported() -> bool {
 ///
 /// The cache is process-wide. A changed executable is probed again. Failed
 /// spawns are cached as unparsable; a missing file is not cached.
+#[cfg(not(test))]
 pub fn probe(path: &Path) -> Probe {
     let metadata = std::fs::metadata(path).ok();
     let modified = metadata
@@ -268,6 +266,7 @@ pub fn probe(path: &Path) -> Probe {
     result
 }
 
+#[cfg(not(test))]
 fn run_probe(path: &Path) -> Probe {
     // Process creation stays behind the workspace substrate boundary.
     let output = match swactor_process::command_output_args(path, ["-V"]) {
@@ -279,11 +278,13 @@ fn run_probe(path: &Path) -> Probe {
         .unwrap_or(Probe::Unparsable)
 }
 
+#[cfg(not(test))]
 fn parse_probe_output(output: &[u8]) -> Option<Probe> {
     let text = std::str::from_utf8(output).ok()?;
     OpenSshVersion::parse(text).map(Probe::Version)
 }
 
+#[cfg(not(test))]
 #[derive(Clone, Copy)]
 struct CachedProbe {
     modified: Option<SystemTime>,
@@ -291,6 +292,7 @@ struct CachedProbe {
     probe: Probe,
 }
 
+#[cfg(not(test))]
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedProbe>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -436,6 +438,7 @@ fn find_client(search: &Search<'_>) -> Result<FoundClient, PlanError> {
 /// The parent must call this only after planning has established that a
 /// delegated client is required. Native sessions and key-shaped destinations
 /// that cannot use a client never reach the probe.
+#[cfg(not(test))]
 pub fn bridge_support_current(role: Role) -> Result<BridgeSupport, PlanError> {
     let environment = Environment::capture(role)?;
     bridge_support(&environment.search(role))
@@ -444,6 +447,7 @@ pub fn bridge_support_current(role: Role) -> Result<BridgeSupport, PlanError> {
 /// The exact role executable a tier-2 invocation must use. The bundled client
 /// may win over the discovered one; callers must not fall back to
 /// [`discover_for`] after this returns.
+#[cfg(not(test))]
 pub fn bridge_client(role: Role) -> Result<PathBuf, PlanError> {
     match bridge_support_current(role)? {
         BridgeSupport::Ready { client, .. } => Ok(client),
@@ -459,6 +463,7 @@ pub fn bridge_client(role: Role) -> Result<PathBuf, PlanError> {
 ///
 /// An explicitly invalid [`OPENSSH_ENV`] override is a hard failure (never a
 /// bundled fallback). A missing client with no override is simply unavailable.
+#[cfg(not(test))]
 pub fn bridge_support(search: &Search<'_>) -> Result<BridgeSupport, PlanError> {
     bridge_support_on(search, BridgePlatform::CURRENT)
 }
@@ -466,6 +471,7 @@ pub fn bridge_support(search: &Search<'_>) -> Result<BridgeSupport, PlanError> {
 /// Same decision with an explicit platform gate. Tests pass
 /// [`BridgePlatform::Windows`] to exercise the Windows qualification gate on
 /// any host.
+#[cfg(not(test))]
 pub fn bridge_support_on(
     search: &Search<'_>,
     platform: BridgePlatform,
@@ -498,6 +504,7 @@ pub fn bridge_support_on(
     }
 }
 
+#[cfg(not(test))]
 fn support_for(
     search: &Search<'_>,
     client: &Path,
@@ -516,6 +523,7 @@ fn support_for(
 
 /// The probe is `ssh -V` even for `scp`/`sftp`, so use the `ssh` beside the
 /// discovered role executable. An `ssh` executable is probed directly.
+#[cfg(not(test))]
 fn probe_for_client(search: &Search<'_>, client: &Path) -> Probe {
     if search.role == Role::Ssh {
         return probe(client);
@@ -529,6 +537,7 @@ fn probe_for_client(search: &Search<'_>, client: &Path) -> Probe {
 }
 
 /// A usable bundled client, excluding the one discovery already selected.
+#[cfg(not(test))]
 fn bundled_client(search: &Search<'_>, found: &Path) -> Option<PathBuf> {
     for name in candidate_names(search.role) {
         let candidate = search.bundled_dir.join(name);
@@ -857,23 +866,32 @@ mod tests {
         let cases = [
             (
                 "OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13 30 Jan 2024",
-                OpenSshVersion::new(9, 6),
+                OpenSshVersion { major: 9, minor: 6 },
             ),
             (
                 "OpenSSH_7.2p2, OpenSSL 1.0.2g  1 Mar 2016",
-                OpenSshVersion::new(7, 2),
+                OpenSshVersion { major: 7, minor: 2 },
             ),
-            ("OpenSSH_7.3", OpenSshVersion::new(7, 3)),
-            ("OpenSSH_6.6.1p1, OpenSSL 1.0.1f", OpenSshVersion::new(6, 6)),
+            ("OpenSSH_7.3", OpenSshVersion { major: 7, minor: 3 }),
+            (
+                "OpenSSH_6.6.1p1, OpenSSL 1.0.1f",
+                OpenSshVersion { major: 6, minor: 6 },
+            ),
             (
                 "OpenSSH_for_Windows_8.6p1, LibreSSL 3.4.3",
-                OpenSshVersion::new(8, 6),
+                OpenSshVersion { major: 8, minor: 6 },
             ),
-            ("SSH-2.0-OpenSSH_9.9", OpenSshVersion::new(9, 9)),
-            ("OpenSSH_10.0p1, OpenSSL 3.5.0", OpenSshVersion::new(10, 0)),
+            ("SSH-2.0-OpenSSH_9.9", OpenSshVersion { major: 9, minor: 9 }),
+            (
+                "OpenSSH_10.0p1, OpenSSL 3.5.0",
+                OpenSshVersion {
+                    major: 10,
+                    minor: 0,
+                },
+            ),
             (
                 "note: OpenSSH_4.4 then OpenSSH_9.1",
-                OpenSshVersion::new(4, 4),
+                OpenSshVersion { major: 4, minor: 4 },
             ),
         ];
         for (banner, expected) in cases {
@@ -900,11 +918,17 @@ mod tests {
 
     #[test]
     fn bridge_floor_is_7_3() {
-        assert!(!OpenSshVersion::new(7, 2).supports_bridge());
-        assert!(OpenSshVersion::new(7, 3).supports_bridge());
-        assert!(OpenSshVersion::new(7, 4).supports_bridge());
-        assert!(OpenSshVersion::new(8, 0).supports_bridge());
-        assert!(OpenSshVersion::new(10, 0).supports_bridge());
+        assert!(!OpenSshVersion { major: 7, minor: 2 }.supports_bridge());
+        assert!(OpenSshVersion { major: 7, minor: 3 }.supports_bridge());
+        assert!(OpenSshVersion { major: 7, minor: 4 }.supports_bridge());
+        assert!(OpenSshVersion { major: 8, minor: 0 }.supports_bridge());
+        assert!(
+            OpenSshVersion {
+                major: 10,
+                minor: 0
+            }
+            .supports_bridge()
+        );
         assert!(!Probe::Unparsable.supports_bridge());
     }
 
