@@ -20,11 +20,10 @@ pub fn run_direct(plan: &Plan) -> Result<i32> {
         Ok(program) => program,
         Err(error) => return Ok(hard_failure(plan.role, &error)),
     };
+    if let Some(warning) = plan.explain.iter().find(|line| line.key == "warning") {
+        eprintln!("{}: warning: {}", plan.role.program(), warning.value);
+    }
     exec_program_as(&program, Some(OsStr::new(plan.role.program())), &plan.argv)
-}
-
-pub fn exec_program(program: &Path, argv: &[OsString]) -> Result<i32> {
-    exec_program_as(program, None, argv)
 }
 
 /// Replace this process with `program` when the platform allows it. `argv0`
@@ -74,10 +73,12 @@ pub fn exec_program_as_with_env(
 
 /// Spawn with inherited stdio and propagate the child's status. Exposed so the
 /// non-Unix executor and tests exercise the same status mapping.
+#[cfg(any(not(unix), test))]
 pub fn spawn_wait(program: &Path, argv0: Option<&OsStr>, argv: &[OsString]) -> Result<i32> {
     spawn_wait_with_env(program, argv0, argv, &[])
 }
 
+#[cfg(any(not(unix), test))]
 pub fn spawn_wait_with_env(
     program: &Path,
     argv0: Option<&OsStr>,
@@ -113,6 +114,7 @@ fn command(
     command
 }
 
+#[cfg(any(not(unix), test))]
 pub fn status_code(status: std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;

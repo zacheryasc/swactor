@@ -160,6 +160,7 @@ pub fn ensure_host_key(state: &Path) -> Result<HostKey, KeyError> {
 
 /// Read the persistent host key's public line, if a host key already exists.
 /// Never creates key material.
+#[cfg(test)]
 pub fn existing_host_key(state: &Path) -> Result<Option<HostKey>, KeyError> {
     let directory = ssh_dir(state);
     let path = directory.join("host_ed25519");
@@ -245,12 +246,24 @@ pub fn known_hosts_line(host: &str, blob: &[u8]) -> String {
 /// Pin a host key. Re-pinning the same key is idempotent; a different key for
 /// the same host is a hard mismatch and leaves the file untouched.
 pub fn pin_host_key(path: &Path, host: &str, blob: &[u8]) -> Result<(), KnownHostsError> {
-    if host.is_empty() || host.bytes().any(|byte| byte.is_ascii_whitespace()) {
+    // A managed entry is a single literal host, never a pattern or marker.
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b",*?!@#|".contains(&b))
+    {
         return Err(KnownHostsError::Malformed);
     }
-    if let Some(parent) = path.parent() {
-        create_dir(parent).map_err(KnownHostsError::Io)?;
-    }
+    let parent = path.parent().ok_or(KnownHostsError::Malformed)?;
+    create_dir(parent)?;
+    // Serialize read/compare/rename across simultaneous first connections.
+    // Lock the directory, since the file itself is atomically replaced.
+    #[cfg(unix)]
+    let _lock = {
+        let directory = fs::File::open(parent)?;
+        directory.lock()?;
+        directory
+    };
     let existing = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
@@ -276,7 +289,10 @@ pub fn pin_host_key(path: &Path, host: &str, blob: &[u8]) -> Result<(), KnownHos
         let Some(encoded) = fields.next() else {
             return Err(KnownHostsError::Malformed);
         };
-        if !hosts.split(',').any(|candidate| candidate == host) {
+        if !hosts
+            .split(',')
+            .any(|candidate| candidate.eq_ignore_ascii_case(host))
+        {
             continue;
         }
         found = true;
@@ -298,6 +314,7 @@ pub fn pin_host_key(path: &Path, host: &str, blob: &[u8]) -> Result<(), KnownHos
 }
 
 /// The key currently pinned for `host`, if any.
+#[cfg(test)]
 pub fn pinned_host_key(path: &Path, host: &str) -> Result<Option<Vec<u8>>, KnownHostsError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -678,6 +695,7 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, ()> {
 
 /// File mode, for tests and callers that validate state permissions.
 #[cfg(unix)]
+#[cfg(test)]
 pub fn file_mode(path: &Path) -> io::Result<u32> {
     use std::os::unix::fs::MetadataExt;
     Ok(fs::metadata(path)?.mode() & 0o777)

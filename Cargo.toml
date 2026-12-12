@@ -16,6 +16,7 @@ members = [
     "apps/myelin",
     "apps/switchboard",
     "apps/switchboard/peering-support",
+    "apps/switchboard/ssh-shim-support",
     "apps/switchboard-files",
     "xtask",
     "tools/vastai",

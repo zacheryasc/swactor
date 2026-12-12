@@ -900,27 +900,28 @@ fn main() -> Result<()> {
                 Ok(sshshim::openssh::BridgeSupport::Ready { .. }) => {
                     let (engine, _runtime) = client_engine()?;
                     let tasks = engine.task_spawner().with_label(TaskKind::Client);
-                    Some(wait_for_client_value(engine, tasks, async move {
+                    wait_for_client_value(engine, tasks, async move {
                         sshshim::plan::peer_bridge_status(&target).await
-                    }))
+                    })
                 }
                 Ok(sshshim::openssh::BridgeSupport::Unavailable(
                     sshshim::openssh::BridgeUnavailable::Platform,
-                )) => Some(sshshim::plan::BridgeStatus::Disabled),
+                )) => Err(sshshim::plan::BridgeStatus::Disabled),
                 Ok(sshshim::openssh::BridgeSupport::Unavailable(_)) => {
-                    Some(sshshim::plan::BridgeStatus::VersionUnsupported)
+                    Err(sshshim::plan::BridgeStatus::VersionUnsupported)
                 }
                 Err(error) => {
                     eprintln!("{}: {error}", role.program());
                     std::process::exit(error.exit_code());
                 }
             },
-            None => None,
+            None => Err(sshshim::plan::BridgeStatus::ProtocolError),
         };
-        let plan = match sshshim::dispatch::prepare_with_features(role, argv, bridge, features)? {
-            sshshim::dispatch::Dispatch::Exit(code) => std::process::exit(code),
-            sshshim::dispatch::Dispatch::Execute(plan) => plan,
-        };
+        let mut plan =
+            match sshshim::dispatch::prepare_with_features(role, argv, &bridge, features)? {
+                sshshim::dispatch::Dispatch::Exit(code) => std::process::exit(code),
+                sshshim::dispatch::Dispatch::Execute(plan) => plan,
+            };
         // A child spawned for a native `-f` must finish native setup. Falling
         // back to another tier here would let the parent exit 0 without the
         // session the plan promised.
@@ -950,7 +951,10 @@ fn main() -> Result<()> {
                     sshshim::native::drive(&plan, blocking, clock).await
                 })
             }
-            sshshim::Tier::Bridged => sshshim::delegate::run_bridged(&plan),
+            sshshim::Tier::Bridged => sshshim::delegate::run_bridged(
+                &mut plan,
+                bridge.expect("tier two requires an authenticated bridge offer"),
+            ),
             sshshim::Tier::Direct => sshshim::exec::run_direct(&plan),
         };
         std::process::exit(sshshim::dispatch::finish(role, result));
@@ -1423,8 +1427,16 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
                                     .await
                                 } else {
                                     sshshim::bridge::serve_stream(
-                                        &config, &sessions, &authority, &clock, conn_slot,
-                                        peer_key, &mut recv, &mut send,
+                                        &config,
+                                        &sessions,
+                                        &authority,
+                                        &clock,
+                                        sshshim::bridge::Handoff {
+                                            conn_slot,
+                                            peer: peer_key,
+                                        },
+                                        &mut recv,
+                                        &mut send,
                                     )
                                     .await
                                 };

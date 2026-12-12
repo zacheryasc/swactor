@@ -59,9 +59,7 @@ pub(crate) struct Values {
 pub(crate) struct ConfigParse {
     pub values: Values,
     pub needs_oracle: bool,
-    pub observed: Vec<String>,
     pub unknown_directives: Vec<String>,
-    pub files: Vec<PathBuf>,
 }
 
 pub(crate) struct Parser<'a> {
@@ -69,9 +67,7 @@ pub(crate) struct Parser<'a> {
     alias: &'a str,
     values: Values,
     needs_oracle: bool,
-    observed: Vec<String>,
     unknown_directives: Vec<String>,
-    files: Vec<PathBuf>,
     stack: Vec<PathBuf>,
 }
 
@@ -82,9 +78,7 @@ impl<'a> Parser<'a> {
             alias,
             values: Values::default(),
             needs_oracle: false,
-            observed: Vec::new(),
             unknown_directives: Vec::new(),
-            files: Vec::new(),
             stack: Vec::new(),
         }
     }
@@ -101,9 +95,7 @@ impl<'a> Parser<'a> {
         Ok(ConfigParse {
             values: self.values,
             needs_oracle: self.needs_oracle,
-            observed: self.observed,
             unknown_directives: self.unknown_directives,
-            files: self.files,
         })
     }
 
@@ -135,7 +127,6 @@ impl<'a> Parser<'a> {
                 )));
             }
         };
-        self.files.push(path.to_path_buf());
         let text = String::from_utf8_lossy(&bytes);
         self.stack.push(canonical);
         let result = self.parse_text(&text, active_outer, depth);
@@ -171,7 +162,6 @@ impl<'a> Parser<'a> {
                     return Ok(());
                 }
                 _ => {
-                    self.observed.push(keyword.clone());
                     let known = known_keyword(&keyword);
                     if !known {
                         self.unknown_directives.push(keyword.clone());

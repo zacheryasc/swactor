@@ -8,6 +8,7 @@ use std::ffi::OsString;
 
 use anyhow::Result;
 
+use super::bridge::Offer;
 use super::features::FeatureSet;
 use super::plan::{self, BridgeStatus, PreflightTargets, Probes, RealProbes};
 use super::{Plan, PlanError, Role, Target};
@@ -17,17 +18,6 @@ pub enum Dispatch {
     Execute(Box<Plan>),
 }
 
-pub fn dispatch(role: Role, argv: Vec<OsString>) -> Result<Dispatch> {
-    prepare(role, argv, None)
-}
-
-/// Build the plan with an optional bridge preflight fetched by the
-/// composition root. `None` selects the sync path (tests and local-only
-/// calls).
-pub fn prepare(role: Role, argv: Vec<OsString>, bridge: Option<BridgeStatus>) -> Result<Dispatch> {
-    prepare_with_features(role, argv, bridge, None)
-}
-
 /// Build the plan with both peer values the composition root prefetched.
 /// `features` is `None` when the native tier needs no capability query; it is
 /// also `None` for the sync path, which makes a v2-needing plan fall back
@@ -35,13 +25,10 @@ pub fn prepare(role: Role, argv: Vec<OsString>, bridge: Option<BridgeStatus>) ->
 pub fn prepare_with_features(
     role: Role,
     argv: Vec<OsString>,
-    bridge: Option<BridgeStatus>,
+    bridge: &Result<Offer, BridgeStatus>,
     features: Option<FeatureSet>,
 ) -> Result<Dispatch> {
-    let probes = PrefetchedProbes {
-        bridge: bridge.unwrap_or(BridgeStatus::ProtocolError),
-        features,
-    };
+    let probes = PrefetchedProbes { bridge, features };
     let plan = match plan::build_with(role, argv, &probes) {
         Ok(plan) => plan,
         Err(error) => {
@@ -71,12 +58,12 @@ pub fn finish(role: Role, result: Result<i32>) -> i32 {
     }
 }
 
-struct PrefetchedProbes {
-    bridge: BridgeStatus,
+struct PrefetchedProbes<'a> {
+    bridge: &'a Result<Offer, BridgeStatus>,
     features: Option<FeatureSet>,
 }
 
-impl Probes for PrefetchedProbes {
+impl Probes for PrefetchedProbes<'_> {
     fn daemon_running(&self) -> bool {
         RealProbes.daemon_running()
     }
@@ -87,7 +74,12 @@ impl Probes for PrefetchedProbes {
         _parsed: &super::ParsedInvocation,
         _target: &Target,
     ) -> BridgeStatus {
-        self.bridge.clone()
+        match self.bridge {
+            Ok(offer) => BridgeStatus::Usable {
+                accounts: offer.accounts.clone(),
+            },
+            Err(status) => status.clone(),
+        }
     }
 
     fn strict(&self) -> bool {
@@ -106,12 +98,6 @@ impl Probes for PrefetchedProbes {
     ) -> Option<FeatureSet> {
         self.features
     }
-}
-
-/// The target whose bridge status the composition root must prefetch, or
-/// `None` when the tier decision cannot consult the bridge.
-pub fn bridge_preflight_target(role: Role, argv: &[OsString]) -> Result<Option<Target>, PlanError> {
-    plan::preflight_target(role, argv)
 }
 
 /// Peer values the composition root must prefetch before [`prepare_with_features`].

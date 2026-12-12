@@ -7,7 +7,6 @@
 //! test's temporary directory. No system `ssh` is ever invoked.
 
 #![cfg(unix)]
-#![allow(dead_code)]
 
 use std::ffi::OsStr;
 use std::fs;
@@ -18,37 +17,11 @@ use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Role {
-    Ssh,
-    Scp,
-    Sftp,
-}
-
-impl Role {
-    fn program(self) -> &'static str {
-        match self {
-            Self::Ssh => "ssh",
-            Self::Scp => "scp",
-            Self::Sftp => "sftp",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PlanError {
-    MissingOpenSsh,
-    Recursion,
-    Other(String),
-}
-
-#[path = "../src/sshshim/openssh.rs"]
-mod openssh;
-
-use openssh::{
+use switchboard_ssh_shim_support::openssh::{
     BridgePlatform, BridgeSupport, BridgeUnavailable, OpenSshVersion, Probe, Search,
     bridge_support, bridge_support_on, probe,
 };
+use switchboard_ssh_shim_support::types::{PlanError, Role};
 
 /// A `fork` from another test can inherit a fixture's write descriptor
 /// between `fs::write` and the probe's `execve`, which fails with `ETXTBSY`.

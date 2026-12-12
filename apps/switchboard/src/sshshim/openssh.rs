@@ -118,6 +118,7 @@ pub enum Probe {
 }
 
 impl Probe {
+    #[cfg(test)]
     pub const fn version(self) -> Option<OpenSshVersion> {
         match self {
             Self::Version(version) => Some(version),
@@ -125,6 +126,7 @@ impl Probe {
         }
     }
 
+    #[cfg(test)]
     pub const fn supports_bridge(self) -> bool {
         match self {
             Self::Version(version) => version.supports_bridge(),
@@ -174,6 +176,7 @@ pub enum BridgeSupport {
 }
 
 impl BridgeSupport {
+    #[cfg(test)]
     pub fn client(&self) -> Option<&Path> {
         match self {
             Self::Ready { client, .. } => Some(client),
@@ -181,6 +184,7 @@ impl BridgeSupport {
         }
     }
 
+    #[cfg(test)]
     pub const fn version(&self) -> Option<OpenSshVersion> {
         match self {
             Self::Ready { version, .. } => Some(*version),
@@ -188,10 +192,12 @@ impl BridgeSupport {
         }
     }
 
+    #[cfg(test)]
     pub const fn is_usable(&self) -> bool {
         matches!(self, Self::Ready { .. })
     }
 
+    #[cfg(test)]
     pub const fn reason(&self) -> &'static str {
         match self {
             Self::Ready { .. } => "usable",
@@ -290,12 +296,6 @@ static CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedProbe>>> =
 
 /// Discover the `ssh` client. Tier 3 and the config oracle both use this.
 pub fn discover() -> Result<PathBuf, PlanError> {
-    discover_for(Role::Ssh)
-}
-
-/// The config oracle is always a real `ssh`; it may not be the `scp` or `sftp`
-/// role program.
-pub fn config_oracle() -> Result<PathBuf, PlanError> {
     discover_for(Role::Ssh)
 }
 
@@ -615,6 +615,12 @@ pub fn bundled_dir(current_exe: &Path) -> PathBuf {
         .unwrap_or(parent)
         .join("libexec")
         .join("openssh")
+}
+
+/// The server shares the client bundle, not the shim's `bin` directory.
+pub fn bundled_sshd(current_exe: &Path) -> Option<PathBuf> {
+    let path = bundled_dir(current_exe).join("sshd");
+    path.is_file().then_some(path)
 }
 
 /// Platform client locations, in preference order. Missing entries are skipped.

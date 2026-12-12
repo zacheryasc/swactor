@@ -42,6 +42,7 @@ impl Default for Limits {
 impl Limits {
     /// Tests and constrained embedders can shrink every budget without
     /// touching the production defaults.
+    #[cfg(test)]
     pub fn tiny() -> Self {
         Self {
             max_forwards: 4,
@@ -65,6 +66,7 @@ pub struct Counters {
     pub bytes_to_client: AtomicU64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct CounterSnapshot {
     pub sessions: u64,
@@ -77,6 +79,7 @@ pub struct CounterSnapshot {
 }
 
 impl Counters {
+    #[cfg(test)]
     pub fn snapshot(&self) -> CounterSnapshot {
         CounterSnapshot {
             sessions: self.sessions.load(Ordering::Relaxed),

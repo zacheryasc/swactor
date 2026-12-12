@@ -45,6 +45,7 @@ impl Keepalive {
         }
     }
 
+    #[cfg(test)]
     pub fn enabled(&self) -> bool {
         self.interval.is_some()
     }
@@ -60,6 +61,7 @@ impl Keepalive {
         self.misses = 0;
     }
 
+    #[cfg(test)]
     pub fn on_ack(&mut self, now: Instant) {
         self.on_rx(now);
     }

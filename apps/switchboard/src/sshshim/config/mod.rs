@@ -34,6 +34,7 @@ pub struct ConfigEnvironment {
 }
 
 impl ConfigEnvironment {
+    #[cfg(test)]
     pub fn new(home: impl Into<PathBuf>, user: impl Into<String>) -> Self {
         Self {
             home: home.into(),
@@ -78,6 +79,8 @@ struct CacheKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub unknown_directives: Vec<String>,
+    /// Host-key settings supplied before `merge` fills OpenSSH defaults.
+    pub host_key_configured: bool,
     pub password_authentication: Option<bool>,
     pub kbd_interactive: Option<bool>,
     pub challenge_response: Option<bool>,
@@ -95,6 +98,10 @@ impl Report {
     }
 
     fn set_facts(&mut self, config: &parser::Values, cli: &parser::Values) {
+        self.host_key_configured = config.known_hosts_seen
+            || cli.known_hosts_seen
+            || config.strict_host_key.is_some()
+            || cli.strict_host_key.is_some();
         self.password_authentication = cli
             .password_authentication
             .or(config.password_authentication);
@@ -121,32 +128,19 @@ fn cache() -> &'static Mutex<HashMap<CacheKey, Cached>> {
 }
 
 /// Drop process-lifetime resolutions. Tests use this after rewriting a config.
+#[cfg(test)]
 pub fn clear_cache() {
     cache().lock().clear();
 }
 
-enum OracleSource<'a> {
-    Discover,
-    Path(&'a Path),
-}
-
-/// Resolve the effective host for `parsed.destination`, applying CLI
-/// overrides, `Include`, first-match `Host`, and the `ssh -G` oracle.
-pub fn load(parsed: &ParsedInvocation) -> Result<EffectiveHost, PlanError> {
-    load_report(parsed).map(|(host, _)| host)
-}
-
 /// Resolve the effective host together with non-host observations.
 pub fn load_report(parsed: &ParsedInvocation) -> Result<(EffectiveHost, Report), PlanError> {
-    resolve(
-        parsed,
-        &ConfigEnvironment::from_process(),
-        OracleSource::Discover,
-    )
+    resolve(parsed, &ConfigEnvironment::from_process(), None)
 }
 
 /// Resolve with caller-supplied environment and oracle executable. Tests use
 /// this to keep `~/.ssh` and the real OpenSSH client out of the way.
+#[cfg(test)]
 pub fn load_with(
     parsed: &ParsedInvocation,
     env: &ConfigEnvironment,
@@ -155,18 +149,19 @@ pub fn load_with(
     load_report_with(parsed, env, ssh).map(|(host, _)| host)
 }
 
+#[cfg(test)]
 pub fn load_report_with(
     parsed: &ParsedInvocation,
     env: &ConfigEnvironment,
     ssh: &Path,
 ) -> Result<(EffectiveHost, Report), PlanError> {
-    resolve(parsed, env, OracleSource::Path(ssh))
+    resolve(parsed, env, Some(ssh))
 }
 
 fn resolve(
     parsed: &ParsedInvocation,
     env: &ConfigEnvironment,
-    oracle_source: OracleSource<'_>,
+    oracle_source: Option<&Path>,
 ) -> Result<(EffectiveHost, Report), PlanError> {
     let Some(destination) = &parsed.destination else {
         return Ok((EffectiveHost::empty(""), Report::default()));
@@ -225,10 +220,7 @@ fn resolve(
         }),
         home: env.home.clone(),
         user: env.user.clone(),
-        oracle: match &oracle_source {
-            OracleSource::Discover => None,
-            OracleSource::Path(path) => Some((*path).to_path_buf()),
-        },
+        oracle: oracle_source.map(Path::to_path_buf),
     };
     if let Some(cached) = cache().lock().get(&key) {
         return Ok((cached.host.clone(), cached.report.clone()));
@@ -313,7 +305,7 @@ fn metadata(path: &Path) -> Option<(u128, u64)> {
 fn resolve_uncached(
     parsed: &ParsedInvocation,
     env: &ConfigEnvironment,
-    oracle_source: OracleSource<'_>,
+    oracle_source: Option<&Path>,
     alias: String,
     config: Option<&ConfigPath>,
 ) -> Result<(EffectiveHost, Report), PlanError> {
@@ -341,8 +333,8 @@ fn resolve_uncached(
         }
     }
     let ssh = match oracle_source {
-        OracleSource::Discover => super::openssh::discover()?,
-        OracleSource::Path(path) => path.to_path_buf(),
+        Some(path) => path.to_path_buf(),
+        None => super::openssh::discover()?,
     };
     let oracle_config = config
         .map(|config| config.oracle_path.clone())

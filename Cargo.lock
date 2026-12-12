@@ -4179,6 +4179,7 @@ dependencies = [
  "swactor-transport",
  "switchboard-e2e-fuzz",
  "switchboard-peering-support",
+ "switchboard-ssh-shim-support",
  "telemetry",
  "tempfile",
  "tokio",
@@ -4232,6 +4233,17 @@ dependencies = [
  "distribution",
  "iroh",
  "switchboard",
+ "tempfile",
+]
+
+[[package]]
+name = "switchboard-ssh-shim-support"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "iroh",
+ "libc",
+ "swactor-process",
  "tempfile",
 ]
 

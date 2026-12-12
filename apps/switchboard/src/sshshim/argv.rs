@@ -29,16 +29,6 @@ struct Entry {
 }
 
 impl Entry {
-    fn push(key: &str, value: Option<String>) -> Self {
-        Self {
-            key: key.to_owned(),
-            value_os: value.as_ref().map(OsString::from),
-            value,
-            flag: None,
-            raw_o: None,
-        }
-    }
-
     fn flag(flag: char, key: &str, value: Option<String>) -> Self {
         Self {
             key: key.to_owned(),
@@ -776,14 +766,6 @@ fn parse_bind(value: &str) -> Option<BindSpec> {
     })
 }
 
-fn parse_dial(value: &str) -> Option<DialSpec> {
-    if value.starts_with('/') {
-        return Some(DialSpec::Unix(PathBuf::from(value)));
-    }
-    let (host, port) = split_host_port(value)?;
-    Some(DialSpec::Tcp { host, port })
-}
-
 fn split_host_port(value: &str) -> Option<(String, u16)> {
     if value.starts_with('[') {
         let close = value.find(']')?;
@@ -925,19 +907,6 @@ fn unbracket(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host)
-}
-
-fn find_unbracketed(value: &str, needle: char) -> Option<usize> {
-    let mut depth = 0usize;
-    for (index, character) in value.char_indices() {
-        match character {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            _ if character == needle && depth == 0 => return Some(index),
-            _ => {}
-        }
-    }
-    None
 }
 
 fn split_last_unbracketed(value: &str, needle: char) -> Option<(&str, &str)> {

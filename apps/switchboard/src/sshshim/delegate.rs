@@ -4,7 +4,7 @@
 //! The original invocation is preserved byte for byte. Bridge selections are
 //! prepended as `-o` options before the destination (and therefore before
 //! scp/sftp operands), and the process is replaced exactly as tier 3.
-//! `-S`/`ProxyCommand` are caller transport, never a wrapper.
+//! Transfer `-S` and `ProxyCommand` are caller transports, never wrappers.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use anyhow::Result;
 
 use super::{HARD_FAILURE_EXIT, Plan, PlanError, Role, bridge, exec, openssh};
 
-pub fn run_bridged(plan: &Plan) -> Result<i32> {
+pub fn run_bridged(plan: &mut Plan, offer: bridge::Offer) -> Result<i32> {
     let ssh = match openssh::bridge_client(plan.role) {
         Ok(ssh) => ssh,
         Err(error) => return Ok(hard_failure(plan.role, &error)),
@@ -26,6 +26,7 @@ pub fn run_bridged(plan: &Plan) -> Result<i32> {
         Ok(path) => path,
         Err(error) => return Ok(hard_failure(plan.role, &error)),
     };
+    offer.enable(plan, &managed)?;
     let identity = match prepare_session_key() {
         Ok(key) => key,
         Err(error) => return Ok(hard_failure(plan.role, &error)),
@@ -81,6 +82,7 @@ fn prepare_session_key() -> Result<Option<bridge::SessionKey>, PlanError> {
 
 /// Exact original invocation with bridge overrides prepended where OpenSSH
 /// expects them. Never reorders operands or the remote command.
+#[cfg(test)]
 pub fn rewrite_argv(plan: &Plan, ssh: &Path) -> Result<Vec<OsString>, PlanError> {
     let shim = proxy_shim()?;
     let managed = managed_known_hosts()?;
@@ -122,6 +124,7 @@ fn role_program(name: &str) -> String {
 
 /// The pure half: all path inputs explicit, no process replacement and no
 /// writes. Tests and the real executor share this exact construction.
+#[cfg(test)]
 pub fn rewrite_argv_with(
     plan: &Plan,
     ssh: &Path,
@@ -232,10 +235,11 @@ fn default_known_hosts() -> Option<PathBuf> {
     Some(home.join(".ssh").join("known_hosts"))
 }
 
-/// `-S` is the caller's transport. Tier 2 must not wrap it, and pointing it at
-/// the shim is recursion. A config `ProxyCommand` has the same rule.
+/// `ssh -S` names a control socket. Only transfers use `-S` for a transport.
 fn check_caller_transport(plan: &Plan) -> Result<(), PlanError> {
-    if let Some(program) = option_value(plan.role, &plan.argv, "S") {
+    if matches!(plan.role, Role::Scp | Role::Sftp)
+        && let Some(program) = option_value(plan.role, &plan.argv, "S")
+    {
         if resolves_to_self(&program.to_string_lossy()) {
             return Err(PlanError::Recursion);
         }
@@ -538,22 +542,39 @@ mod tests {
     }
 
     #[test]
+    fn ssh_control_socket_and_command_survive_bridge_rewrite() {
+        for args in [
+            &["-S", "/tmp/control", "laptop"][..],
+            &["-S", "/tmp/control", "-O", "check", "laptop"],
+            &["-S/tmp/control", "laptop"],
+        ] {
+            let plan = plan(Role::Ssh, args, Target::Name("laptop".to_owned()), &[]);
+            let argv = rewritten(&plan);
+            assert!(argv[2].starts_with("ProxyCommand="));
+            assert_eq!(&argv[argv.len() - args.len()..], args);
+        }
+    }
+
+    #[test]
     fn caller_transport_is_never_wrapped() {
-        let plan = plan(
-            Role::Scp,
-            &["-S", "/usr/bin/ssh", "laptop:/tmp/a", "/tmp/b"],
-            Target::Name("laptop".to_owned()),
-            &[],
-        );
-        assert!(matches!(
-            rewrite_argv_with(
-                &plan,
-                Path::new("/opt/openssh/bin/scp"),
-                Path::new("/shim/scp"),
-                Path::new("/managed"),
+        for (role, args) in [
+            (
+                Role::Scp,
+                &["-S", "/usr/bin/ssh", "laptop:/tmp/a", "/tmp/b"][..],
             ),
-            Err(PlanError::Other(_))
-        ));
+            (Role::Sftp, &["-S", "/usr/bin/ssh", "laptop"]),
+        ] {
+            let plan = plan(role, args, Target::Name("laptop".to_owned()), &[]);
+            assert!(matches!(
+                rewrite_argv_with(
+                    &plan,
+                    Path::new(role.program()),
+                    Path::new("/shim/switchboard"),
+                    Path::new("/managed"),
+                ),
+                Err(PlanError::Other(_))
+            ));
+        }
     }
 
     #[test]

@@ -12,7 +12,6 @@
 //! a session leader with `/dev/null` on stdin, and that the child keeps
 //! running after the parent's success.
 #![cfg(unix)]
-#![allow(dead_code)]
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -20,52 +19,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-#[path = "../src/sshshim/types.rs"]
-mod types;
-
-// `types.rs` only needs the address-family enum from the wire module.
-mod protocol {
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub enum Family {
-        #[default]
-        Any,
-        Inet,
-        Inet6,
-    }
-}
-
-pub use types::*;
-
-// `detach.rs` asks the argv lane for `-f` precedence; this fixture exercises
-// the pure usage-boundary check and the process mechanics, not argv parsing.
-mod argv {
-    use super::ParsedInvocation;
-
-    pub fn fork_flag(_parsed: &ParsedInvocation) -> bool {
-        false
-    }
-}
-
-// `exec.rs` keeps its delegation discovery and self-recursion check; the
-// process primitives under test do not use either.
-mod openssh {
-    use std::path::{Path, PathBuf};
-
-    use super::{PlanError, Role};
-
-    pub fn discover_for(_role: Role) -> Result<PathBuf, PlanError> {
-        Err(PlanError::MissingOpenSsh)
-    }
-
-    pub fn is_self_path(path: &Path) -> bool {
-        std::env::current_exe().is_ok_and(|current| current == path)
-    }
-}
-
-#[path = "../src/sshshim/detach.rs"]
-mod detach;
-#[path = "../src/sshshim/exec.rs"]
-mod exec;
+use switchboard_ssh_shim_support::detach;
+use switchboard_ssh_shim_support::types::*;
 
 fn unix_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut descriptors = [-1; 2];
@@ -115,7 +70,7 @@ fn spawn_shell(status_script: &str, marker_fd: Option<RawFd>) -> (i32, i32) {
             Ok(())
         });
     }
-    detach::spawn_command_for_test(&mut command).expect("spawn detached child")
+    detach::spawn_command(&mut command).expect("spawn detached child")
 }
 
 #[test]
@@ -194,7 +149,7 @@ fn ready_report_is_one_byte_and_closes_the_descriptor() {
     // SAFETY: dup returns a fresh descriptor for the same pipe end.
     let duplicate = unsafe { libc::dup(write.as_raw_fd()) };
     assert!(duplicate >= 0);
-    detach::report_ready_for_test(duplicate);
+    detach::write_status(duplicate);
     drop(write);
 
     let mut read = std::fs::File::from(read);
