@@ -13,6 +13,7 @@ use anyhow::{Result, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Exact ALPN negotiated by the forwarding service.
+#[cfg(not(test))]
 pub const ALPN: &[u8] = b"swactor/forward/1";
 
 /// Largest control/stream-head frame. Payload streams are not framed here.
@@ -159,14 +160,6 @@ impl Listener {
         }
         Ok(())
     }
-
-    #[cfg(test)]
-    pub fn tcp_port(&self) -> Option<u16> {
-        match self {
-            Self::Tcp { port, .. } => Some(*port),
-            _ => None,
-        }
-    }
 }
 
 impl Dial {
@@ -179,6 +172,7 @@ impl Dial {
         Ok(())
     }
 
+    #[cfg(not(test))]
     pub fn label(&self) -> String {
         match self {
             Self::Tcp { host, port } => format!("{host}:{port}"),

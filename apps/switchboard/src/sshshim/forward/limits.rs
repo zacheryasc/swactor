@@ -6,8 +6,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(test))]
 use std::time::Duration;
 
+#[cfg(not(test))]
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Forward specifications accepted on one control stream.
@@ -26,6 +28,7 @@ pub struct Limits {
     pub buffer: usize,
 }
 
+#[cfg(not(test))]
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -39,25 +42,11 @@ impl Default for Limits {
     }
 }
 
-impl Limits {
-    /// Tests and constrained embedders can shrink every budget without
-    /// touching the production defaults.
-    #[cfg(test)]
-    pub fn tiny() -> Self {
-        Self {
-            max_forwards: 4,
-            max_listeners: 2,
-            max_streams: 4,
-            idle: Duration::from_secs(30),
-            dial_timeout: Duration::from_secs(1),
-            buffer: 1024,
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct Counters {
+    #[cfg(not(test))]
     pub sessions: AtomicU64,
+    #[cfg(not(test))]
     pub listeners: AtomicU64,
     pub streams_opened: AtomicU64,
     pub streams_rejected: AtomicU64,
@@ -69,7 +58,9 @@ pub struct Counters {
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct CounterSnapshot {
+    #[cfg(not(test))]
     pub sessions: u64,
+    #[cfg(not(test))]
     pub listeners: u64,
     pub streams_opened: u64,
     pub streams_rejected: u64,
@@ -82,7 +73,9 @@ impl Counters {
     #[cfg(test)]
     pub fn snapshot(&self) -> CounterSnapshot {
         CounterSnapshot {
+            #[cfg(not(test))]
             sessions: self.sessions.load(Ordering::Relaxed),
+            #[cfg(not(test))]
             listeners: self.listeners.load(Ordering::Relaxed),
             streams_opened: self.streams_opened.load(Ordering::Relaxed),
             streams_rejected: self.streams_rejected.load(Ordering::Relaxed),
@@ -192,11 +185,6 @@ impl ListenerBudget {
                 Err(current) => observed = current,
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn active(&self) -> usize {
-        self.active.load(Ordering::Acquire)
     }
 }
 

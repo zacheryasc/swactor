@@ -279,8 +279,6 @@ pub enum WireError {
     Io(std::io::Error),
     /// Malformed, truncated, over-long, or trailing bytes.
     Protocol,
-    /// Protocol version outside [`MIN_PROTOCOL_VERSION`]..=[`PROTOCOL_VERSION`].
-    UnsupportedVersion(u16),
 }
 
 impl fmt::Display for WireError {
@@ -289,9 +287,6 @@ impl fmt::Display for WireError {
             Self::Closed => f.write_str("bridge peer closed"),
             Self::Io(error) => write!(f, "bridge transport error: {error}"),
             Self::Protocol => f.write_str("malformed bridge handshake"),
-            Self::UnsupportedVersion(version) => {
-                write!(f, "unsupported bridge version {version}")
-            }
         }
     }
 }

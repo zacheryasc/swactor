@@ -118,7 +118,7 @@ fn system_client_at_floor_allows_bridge() {
         support,
         BridgeSupport::Ready {
             client: system,
-            version: OpenSshVersion::new(9, 6),
+            version: OpenSshVersion { major: 9, minor: 6 },
             bundled: false,
         }
     );
@@ -136,7 +136,7 @@ fn exact_7_3_is_the_floor() {
         support,
         BridgeSupport::Ready {
             client: system,
-            version: OpenSshVersion::new(7, 3),
+            version: OpenSshVersion { major: 7, minor: 3 },
             bundled: false,
         }
     );
@@ -155,7 +155,10 @@ fn a_usable_system_client_wins_over_the_bundle() {
         support,
         BridgeSupport::Ready {
             client: system,
-            version: OpenSshVersion::new(10, 0),
+            version: OpenSshVersion {
+                major: 10,
+                minor: 0
+            },
             bundled: false,
         }
     );
@@ -174,7 +177,7 @@ fn old_system_client_uses_the_bundled_client() {
         support,
         BridgeSupport::Ready {
             client: bundled_client,
-            version: OpenSshVersion::new(8, 9),
+            version: OpenSshVersion { major: 8, minor: 9 },
             bundled: true,
         }
     );
@@ -190,7 +193,10 @@ fn old_system_client_without_bundle_is_unavailable() {
         bridge_support(&fixture.search(None, &defaults, &bundled)).expect("probe decision");
     assert_eq!(
         support,
-        BridgeSupport::Unavailable(BridgeUnavailable::TooOld(OpenSshVersion::new(7, 2)))
+        BridgeSupport::Unavailable(BridgeUnavailable::TooOld(OpenSshVersion {
+            major: 7,
+            minor: 2
+        }))
     );
 }
 
@@ -207,7 +213,7 @@ fn unparsable_system_client_uses_the_bundled_client() {
         support,
         BridgeSupport::Ready {
             client: bundled_client,
-            version: OpenSshVersion::new(9, 9),
+            version: OpenSshVersion { major: 9, minor: 9 },
             bundled: true,
         }
     );
@@ -249,7 +255,10 @@ fn old_bundled_client_does_not_rescue_an_old_system_client() {
         bridge_support(&fixture.search(None, &defaults, &bundled)).expect("probe decision");
     assert_eq!(
         support,
-        BridgeSupport::Unavailable(BridgeUnavailable::TooOld(OpenSshVersion::new(7, 2)))
+        BridgeSupport::Unavailable(BridgeUnavailable::TooOld(OpenSshVersion {
+            major: 7,
+            minor: 2
+        }))
     );
 }
 
@@ -308,7 +317,7 @@ fn probe_is_cached_and_invalidated_by_mtime_and_size() {
         "OpenSSH_9.6p1, OpenSSL 3.0.13",
         Some(&counter),
     );
-    let expected = Probe::Version(OpenSshVersion::new(9, 6));
+    let expected = Probe::Version(OpenSshVersion { major: 9, minor: 6 });
     assert_eq!(probe(&ssh), expected);
     assert_eq!(hits(&counter), 1, "first probe must execute the client");
     assert_eq!(probe(&ssh), expected);
@@ -322,6 +331,9 @@ fn probe_is_cached_and_invalidated_by_mtime_and_size() {
     assert_eq!(hits(&counter), 2, "mtime change must miss the cache");
 
     fixture.script_with_counter("system/ssh", "OpenSSH_7.2p2", Some(&counter));
-    assert_eq!(probe(&ssh), Probe::Version(OpenSshVersion::new(7, 2)));
+    assert_eq!(
+        probe(&ssh),
+        Probe::Version(OpenSshVersion { major: 7, minor: 2 })
+    );
     assert_eq!(hits(&counter), 3, "size change must miss the cache");
 }

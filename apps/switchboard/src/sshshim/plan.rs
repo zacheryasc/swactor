@@ -134,14 +134,6 @@ impl Names {
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
     }
-
-    #[cfg(test)]
-    pub fn pinned(&self) -> Vec<(String, PublicKey)> {
-        self.entries
-            .iter()
-            .map(|(name, key)| (name.clone(), *key))
-            .collect()
-    }
 }
 
 fn data_home() -> Option<PathBuf> {
@@ -465,7 +457,6 @@ pub fn classify_bridge_info(
             }
         }
         Err(Failure::Denied(_)) => BridgeStatus::Denied,
-        Err(Failure::UnsupportedVersion(_)) => BridgeStatus::VersionUnsupported,
         Err(Failure::Unavailable(reason)) => {
             let reason = reason.to_ascii_lowercase();
             if reason.contains("version") {
@@ -611,6 +602,7 @@ fn resolve(
 /// change the tier. Composition roots prefetch [`peer_bridge_status`] and
 /// [`super::native::peer_features`] for these targets and pass both to
 /// `build_with` through dispatch.
+#[cfg(not(test))]
 pub fn preflight_targets(role: Role, argv: &[OsString]) -> Result<PreflightTargets, PlanError> {
     preflight_targets_with(role, argv, &RealProbes)
 }
@@ -619,6 +611,7 @@ pub fn preflight_targets(role: Role, argv: &[OsString]) -> Result<PreflightTarge
 /// refusal must win over every client discovery probe, so no preflight target
 /// is reported there and planning reaches `KeyNeedsDaemon` without looking
 /// for OpenSSH.
+#[cfg(not(test))]
 pub fn preflight_targets_with(
     role: Role,
     argv: &[OsString],

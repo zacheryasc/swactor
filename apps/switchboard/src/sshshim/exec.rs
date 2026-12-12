@@ -12,9 +12,12 @@ use std::process::Command;
 
 use anyhow::Result;
 
-use super::{HARD_FAILURE_EXIT, Plan, PlanError, openssh};
+#[cfg(not(test))]
+use super::Plan;
+use super::{HARD_FAILURE_EXIT, PlanError, openssh};
 
 /// Tier 3: hand the original invocation to the OS OpenSSH client.
+#[cfg(not(test))]
 pub fn run_direct(plan: &Plan) -> Result<i32> {
     let program = match openssh::discover_for(plan.role) {
         Ok(program) => program,
@@ -152,7 +155,7 @@ fn hard_failure(role: super::Role, error: &PlanError) -> i32 {
 /// It never changes the delegated execution contract above: delegation still
 /// replaces the image or spawns and waits, and still maps status through
 /// [`status_code`].
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 pub(crate) mod process {
 
     use std::io;

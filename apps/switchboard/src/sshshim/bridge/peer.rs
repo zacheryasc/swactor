@@ -22,6 +22,7 @@ use super::wire::{self, BridgeHello, BridgeReply, InfoReply, WireError};
 use super::{SessionPermit, Sessions};
 
 /// Identity of the peer connection a bridge stream arrived on.
+#[cfg(not(test))]
 #[derive(Clone, Copy, Debug)]
 pub struct Handoff {
     /// Engine connection slot used for authority accounting.
@@ -36,6 +37,7 @@ pub enum ServeError {
     Io(io::Error),
     Key(KeyError),
     /// The stream/session gates denied the peer.
+    #[cfg(not(test))]
     Unauthorized,
     /// Spawning `sshd -i` failed.
     Spawn,
@@ -49,6 +51,7 @@ impl fmt::Display for ServeError {
             Self::Wire(error) => write!(f, "{error}"),
             Self::Io(error) => write!(f, "bridge peer I/O error: {error}"),
             Self::Key(error) => write!(f, "{error}"),
+            #[cfg(not(test))]
             Self::Unauthorized => f.write_str("bridge peer is not authorized for shell"),
             Self::Spawn => f.write_str("bridge could not start sshd"),
             Self::Idle => f.write_str("bridge session idle timeout"),
