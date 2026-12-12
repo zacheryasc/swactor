@@ -36,7 +36,6 @@ use crate::sshshim::{BindSpec, DialSpec, ForwardSpec, HARD_FAILURE_EXIT, Plan, T
 type BoxTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub struct BoundReport {
-    pub open_id: u64,
     pub open: ForwardOpen,
     pub bound: Option<SocketAddr>,
     pub allocated: bool,
@@ -88,7 +87,6 @@ struct StdioPlan {
 
 struct Prepared {
     target: PublicKey,
-    family: Family,
     exit_on_failure: bool,
     opens: Vec<OpenPlan>,
     stdio: Option<StdioPlan>,
@@ -207,7 +205,6 @@ async fn prepare(plan: &Plan) -> Result<Prepared> {
     if clear {
         return Ok(Prepared {
             target,
-            family,
             exit_on_failure,
             opens: Vec::new(),
             stdio: None,
@@ -331,7 +328,6 @@ async fn prepare(plan: &Plan) -> Result<Prepared> {
     }
     Ok(Prepared {
         target,
-        family,
         exit_on_failure,
         opens,
         stdio,
@@ -394,8 +390,6 @@ fn dial_of(dial: &DialSpec) -> Result<Dial> {
             port: *port,
         },
         DialSpec::Unix(path) => Dial::Unix(path.clone()),
-        DialSpec::Socks5 => Dial::Socks5,
-        DialSpec::Stdio => bail!("stdio is not a forwarding target"),
     })
 }
 
@@ -460,7 +454,6 @@ async fn start_opens(
         };
         let allocated = op.requested_zero && bound.is_some_and(|address| address.port() != 0);
         reports.push(BoundReport {
-            open_id: op.open.id,
             open: op.open.clone(),
             bound,
             allocated,
@@ -990,78 +983,118 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn open_local_forward(path: &Path) -> (Plan, Forwarding, tokio::net::UnixStream, u64) {
+        let listener = mux::local::Listener::bind(path).unwrap();
+        let plan = plan_with(
+            vec![local_spec(DialSpec::Tcp {
+                host: "127.0.0.1".to_owned(),
+                port: 9,
+            })],
+            Vec::new(),
+            Vec::new(),
+        );
+        let daemon = async {
+            let mut local = listener.accept().await.unwrap();
+            let hello = mux::read(&mut local).await.unwrap().unwrap();
+            assert!(matches!(hello, MuxFrame::Hello { .. }));
+            let open = mux::read(&mut local).await.unwrap().unwrap();
+            let MuxFrame::Open(open) = open else {
+                panic!("expected an open frame")
+            };
+            assert_eq!(open.direction, Direction::Local);
+            mux::write(
+                &mut local,
+                &MuxFrame::Ready {
+                    id: open.id,
+                    bound: None,
+                },
+            )
+            .await
+            .unwrap();
+            (local, open.id)
+        };
+        let (started, (local, id)) = tokio::join!(start_forwards(&plan, path), daemon);
+        (plan, started.unwrap().unwrap(), local, id)
+    }
+
+    #[cfg(unix)]
+    async fn ping_pong(
+        app: &mut tokio::net::TcpStream,
+        local: &mut tokio::net::UnixStream,
+        id: u64,
+    ) -> u64 {
+        let MuxFrame::Connect { stream_id, .. } = mux::read(local).await.unwrap().unwrap() else {
+            panic!("expected a connect frame")
+        };
+        app.write_all(b"ping").await.unwrap();
+        let mut request = Vec::new();
+        while request.len() < 4 {
+            let MuxFrame::Data {
+                id: open,
+                stream_id: stream,
+                bytes,
+            } = mux::read(local).await.unwrap().unwrap()
+            else {
+                panic!("expected a data frame")
+            };
+            assert_eq!((open, stream), (id, stream_id));
+            request.extend_from_slice(&bytes);
+        }
+        assert_eq!(request, b"ping");
+        mux::write(
+            local,
+            &MuxFrame::Data {
+                id,
+                stream_id,
+                bytes: b"pong".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut reply = [0; 4];
+        app.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+        stream_id
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attached_forward_moves_bytes_until_shell_exit() {
+        engine_test!({
+            let (directory, path) = private_dir("attached");
+            let (plan, forwarding, mut local, id) = open_local_forward(&path).await;
+            let bound = forwarding.reports[0].bound.unwrap();
+            let mut app = tokio::net::TcpStream::connect(bound).await.unwrap();
+
+            // Keep the shell pending until the round trip finishes, leaving
+            // the TCP connection open when the shell exits.
+            let shell = async {
+                ping_pong(&mut app, &mut local, id).await;
+                Ok(37)
+            };
+            let status = crate::sshshim::native::run_attached(&plan, forwarding, shell)
+                .await
+                .unwrap();
+            assert_eq!(status, 37);
+            assert_eq!(mux::read(&mut local).await.unwrap(), Some(MuxFrame::Close));
+            assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+            assert!(tokio::net::TcpStream::connect(bound).await.is_err());
+            let _ = std::fs::remove_dir_all(&directory);
+        });
+    }
+
+    #[cfg(unix)]
     #[test]
     fn local_forward_moves_bytes_and_reports_port_zero() {
         engine_test!({
-            use std::os::unix::fs::PermissionsExt as _;
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-            let directory = std::env::temp_dir()
-                .join(format!("switchboard-forward-client-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&directory);
-            std::fs::create_dir(&directory).unwrap();
-            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let path = mux::test_path(&directory);
-            let listener = mux::local::Listener::bind(&path).unwrap();
-            let plan = plan_with(
-                vec![local_spec(DialSpec::Tcp {
-                    host: "127.0.0.1".to_owned(),
-                    port: 9,
-                })],
-                Vec::new(),
-                Vec::new(),
-            );
-
-            let daemon = async {
-                let mut local = listener.accept().await.unwrap();
-                let hello = mux::read(&mut local).await.unwrap().unwrap();
-                assert!(matches!(hello, MuxFrame::Hello { .. }));
-                let open = mux::read(&mut local).await.unwrap().unwrap();
-                let MuxFrame::Open(open) = open else {
-                    panic!("expected an open frame")
-                };
-                assert_eq!(open.direction, Direction::Local);
-                mux::write(
-                    &mut local,
-                    &MuxFrame::Ready {
-                        id: open.id,
-                        bound: None,
-                    },
-                )
-                .await
-                .unwrap();
-                (local, open.id)
-            };
-            let (started, (mut local, id)) = tokio::join!(start_forwards(&plan, &path), daemon);
-            let mut forwarding = started.unwrap().unwrap();
+            let (directory, path) = private_dir("client");
+            let (_, mut forwarding, mut local, id) = open_local_forward(&path).await;
             let bound = forwarding.reports[0].bound.expect("TCP bound address");
             assert_ne!(bound.port(), 0);
 
             let app = async {
                 let mut app = tokio::net::TcpStream::connect(bound).await.unwrap();
-                let connect = mux::read(&mut local).await.unwrap().unwrap();
-                let MuxFrame::Connect { stream_id, .. } = connect else {
-                    panic!("expected a connect frame")
-                };
-                app.write_all(b"ping").await.unwrap();
-                let data = match mux::read(&mut local).await.unwrap().unwrap() {
-                    MuxFrame::Data { bytes, .. } => bytes,
-                    other => panic!("unexpected frame {other:?}"),
-                };
-                assert_eq!(data, b"ping");
-                mux::write(
-                    &mut local,
-                    &MuxFrame::Data {
-                        id,
-                        stream_id,
-                        bytes: b"pong".to_vec(),
-                    },
-                )
-                .await
-                .unwrap();
-                let mut echoed = [0; 4];
-                app.read_exact(&mut echoed).await.unwrap();
-                assert_eq!(&echoed, b"pong");
+                let stream_id = ping_pong(&mut app, &mut local, id).await;
                 mux::write(&mut local, &MuxFrame::Fin { id, stream_id })
                     .await
                     .unwrap();

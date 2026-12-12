@@ -110,13 +110,7 @@ pub fn discover_sshd() -> Option<PathBuf> {
             return Some(system);
         }
     }
-    let bundled = std::env::current_exe()
-        .ok()?
-        .parent()?
-        .join("libexec")
-        .join("openssh")
-        .join("sshd");
-    bundled.is_file().then_some(bundled)
+    crate::sshshim::openssh::bundled_sshd(&std::env::current_exe().ok()?)
 }
 
 /// Quote one path for `sshd_config`. OpenSSH accepts double-quoted values and

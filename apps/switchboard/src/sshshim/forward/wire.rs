@@ -160,6 +160,7 @@ impl Listener {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn tcp_port(&self) -> Option<u16> {
         match self {
             Self::Tcp { port, .. } => Some(*port),

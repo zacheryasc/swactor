@@ -21,6 +21,15 @@ use super::key::{self, KeyError};
 use super::wire::{self, BridgeHello, BridgeReply, InfoReply, WireError};
 use super::{SessionPermit, Sessions};
 
+/// Identity of the peer connection a bridge stream arrived on.
+#[derive(Clone, Copy, Debug)]
+pub struct Handoff {
+    /// Engine connection slot used for authority accounting.
+    pub conn_slot: u32,
+    /// Authenticated peer node key.
+    pub peer: iroh::PublicKey,
+}
+
 #[derive(Debug)]
 pub enum ServeError {
     Wire(WireError),
@@ -30,8 +39,6 @@ pub enum ServeError {
     Unauthorized,
     /// Spawning `sshd -i` failed.
     Spawn,
-    /// `sshd -i` reported an unusable session.
-    Child,
     /// The SSH byte stream was silent for the session idle limit.
     Idle,
 }
@@ -44,7 +51,6 @@ impl fmt::Display for ServeError {
             Self::Key(error) => write!(f, "{error}"),
             Self::Unauthorized => f.write_str("bridge peer is not authorized for shell"),
             Self::Spawn => f.write_str("bridge could not start sshd"),
-            Self::Child => f.write_str("bridge sshd session failed"),
             Self::Idle => f.write_str("bridge session idle timeout"),
         }
     }
@@ -293,23 +299,19 @@ pub async fn serve_info(
 ///
 /// Exact hook:
 /// `serve_stream(config: &PeerConfig, sessions: &Sessions,
-/// authority: &Arc<Authority>, clock: &EngineHandle, conn_slot: u32,
-/// peer: PublicKey, recv: &mut RecvStream, send: &mut SendStream)`.
+/// authority: &Arc<Authority>, clock: &EngineHandle, handoff: Handoff,
+/// recv: &mut RecvStream, send: &mut SendStream)`.
 #[cfg(not(test))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "fixed stream-handoff hook: config, sessions, authority, clock, slot, peer, reader, writer"
-)]
 pub async fn serve_stream(
     config: &PeerConfig,
     sessions: &Sessions,
     authority: &std::sync::Arc<switchboard::authority::Authority>,
     clock: &EngineHandle,
-    conn_slot: u32,
-    peer: iroh::PublicKey,
+    handoff: Handoff,
     reader: &mut iroh::endpoint::RecvStream,
     writer: &mut iroh::endpoint::SendStream,
 ) -> Result<(), ServeError> {
+    let Handoff { conn_slot, peer } = handoff;
     let target = authority.node();
     let Some(stream) =
         authority.begin_stream(conn_slot, switchboard::access::Capability::Shell, &target)
@@ -542,12 +544,14 @@ fn unavailable(reason: &str) -> BridgeReply {
 /// Bridge advertisement for `Describe`. `None` when the peer cannot serve a
 /// session at all (no sshd or no accounts).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct BridgeInfo {
     pub version: u16,
     pub sshd_version: String,
     pub accounts: Vec<String>,
 }
 
+#[cfg(test)]
 pub fn describe_info(config: &PeerConfig) -> Option<BridgeInfo> {
     config.available().then(|| BridgeInfo {
         version: wire::PROTOCOL_VERSION,

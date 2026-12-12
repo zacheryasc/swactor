@@ -12,6 +12,7 @@ use std::process::{Command, Output};
 use std::sync::LazyLock;
 
 use swactor_process::command_output;
+use switchboard_ssh_shim_support::openssh::bundled_sshd;
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_switchboard");
@@ -169,6 +170,7 @@ fn two_bundles_are_identical_and_layout_is_complete() {
         );
     }
     assert!(!first.join("libexec").exists(), "OpenSSH was not requested");
+    assert_eq!(bundled_sshd(&first.join("bin/switchboard")), None);
     let info: serde_json::Value =
         serde_json::from_slice(&fs::read(first.join("BUILD-INFO.json")).unwrap()).unwrap();
     assert_eq!(info["target"], "test-triple");
@@ -214,6 +216,10 @@ fn bundled_openssh_is_optional_but_complete_when_supplied() {
     let out = temp.path().join("with-openssh");
     let output = bundle_at(&out, Some(&openssh), Path::new(BIN), None);
     assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        bundled_sshd(&out.join("bin/switchboard")),
+        Some(out.join("libexec/openssh/sshd"))
+    );
     for name in ["ssh", "scp", "sftp", "sshd", "sftp-server"] {
         assert_eq!(
             fs::read_to_string(out.join("libexec/openssh").join(name)).unwrap(),

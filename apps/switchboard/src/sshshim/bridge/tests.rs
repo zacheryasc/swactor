@@ -8,6 +8,12 @@ use swactor::runtime::RuntimeParts;
 use swactor_engine::{Engine, TokioBackend, TokioConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::config::*;
+use super::key::*;
+use super::peer::*;
+use super::proxy::parse_args as parse_proxy_args;
+use super::proxy::*;
+use super::wire::*;
 use super::*;
 
 fn engine() -> Engine {
@@ -335,7 +341,7 @@ fn describe_info_advertises_only_available_bridges() {
 
 #[cfg(unix)]
 #[test]
-fn info_probe_returns_the_host_key_and_accounts() {
+fn info_probe_enrolls_the_peer_before_use_and_rejects_key_changes() {
     let state = state();
     let sshd = fake_sshd(state.path());
     let config = PeerConfig::with_version(
@@ -369,11 +375,45 @@ fn info_probe_returns_the_host_key_and_accounts() {
         };
         let (served, reply) = tokio::join!(served, requested);
         served.unwrap();
-        let InfoReply::Ready { host_key, .. } = reply else {
-            panic!("expected ready info reply");
+        use crate::sshshim::{EffectiveHost, ParsedInvocation, Plan, Role, Target, Tier, plan};
+        let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let client = tempfile::tempdir().unwrap();
+        let managed = managed_known_hosts_at(client.path());
+        let user = client.path().join(".ssh/known_hosts");
+        std::fs::create_dir(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, b"existing trust\n").unwrap();
+        let mut host = EffectiveHost::empty("alias");
+        host.hostname = "laptop".into();
+        host.known_hosts_files.push(user.clone());
+        let mut plan = Plan {
+            role: Role::Ssh,
+            tier: Tier::Bridged,
+            target: Some(Target::Name("laptop".into())),
+            host,
+            argv: vec!["alias".into()],
+            parsed: ParsedInvocation::empty(Role::Ssh, vec!["alias".into()]),
+            required: Default::default(),
+            explain: Vec::new(),
         };
-        assert!(host_key.starts_with("ssh-ed25519 "));
-        assert!(blob_from_public_line(&host_key).is_some());
+        let offer = plan::classify_bridge_info(node, Ok(reply.clone())).unwrap();
+        assert_eq!(offer.accounts, ["alice"]);
+        assert!(!managed.exists());
+        offer.enable(&mut plan, &managed).unwrap();
+        assert!(matches!(plan.target, Some(Target::Key(key)) if key == node));
+        let expected = ensure_host_key(state.path()).unwrap().blob;
+        assert_eq!(pinned_host_key(&managed, "laptop").unwrap(), Some(expected));
+        let before = std::fs::read(&managed).unwrap();
+        let mut changed = reply;
+        let InfoReply::Ready { host_key, .. } = &mut changed else {
+            unreachable!()
+        };
+        *host_key = public_line(&public_blob(&[9; 32]));
+        let offer = plan::classify_bridge_info(node, Ok(changed)).unwrap();
+        let failure = offer.enable(&mut plan, &managed).unwrap_err();
+        assert!(matches!(failure, Failure::HostKeyMismatch));
+        assert_eq!(failure.exit_code(), 255);
+        assert_eq!(std::fs::read(&managed).unwrap(), before);
+        assert_eq!(std::fs::read(&user).unwrap(), b"existing trust\n");
     });
 }
 

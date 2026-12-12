@@ -103,32 +103,6 @@ impl Service {
         }
     }
 
-    /// Run one local relay listener at a caller-selected path. Tests use this
-    /// instead of the daemon's per-user rendezvous.
-    #[cfg(unix)]
-    pub async fn run_at(self: Arc<Self>, path: std::path::PathBuf) -> Result<()> {
-        let listener = super::mux::local::Listener::bind(&path)?;
-        let mut ingress = self.driver.ingress_changed();
-        loop {
-            for (peer, connection) in self.driver.drain_accepted_for_alpn(ALPN) {
-                let peer = PublicKey::from_bytes(&peer.0)?;
-                self.spawn_connection(peer, connection);
-            }
-            tokio::select! {
-                changed = ingress.changed() => { changed.context("forwarding transport closed")?; }
-                accepted = listener.accept() => {
-                    let stream = accepted?;
-                    let service = self.clone();
-                    self.tasks.spawn(async move {
-                        if let Err(error) = super::relay::serve(service, stream).await {
-                            eprintln!("Forwarding relay: {error:#}");
-                        }
-                    });
-                }
-            }
-        }
-    }
-
     fn spawn_connection(self: &Arc<Self>, peer: PublicKey, connection: Connection) {
         self.counters.sessions.fetch_add(1, Ordering::Relaxed);
         let service = self.clone();
@@ -468,7 +442,7 @@ impl Service {
                 };
                 let bound = listener.address();
                 let mut opens = session.opens.lock().await;
-                opens.insert(open.id, OpenState::Remote(open.clone()));
+                opens.insert(open.id, OpenState::Remote);
                 drop(opens);
                 wire::write_control(control, &Control::Ready { id: open.id, bound }).await?;
                 self.counters.listeners.fetch_add(1, Ordering::Relaxed);
@@ -549,17 +523,13 @@ impl Service {
                 };
                 self.pump_socket(peer, target, recv, send, activity).await
             }
-            OpenState::Remote(_) => {
+            OpenState::Remote => {
                 let Some((target, _permit)) = session.pending.lock().await.remove(&head.stream_id)
                 else {
                     let _ = send.reset(1u32.into());
                     return Ok(());
                 };
                 self.pump_socket(peer, target, recv, send, activity).await
-            }
-            OpenState::Stdio(_) => {
-                let _ = send.reset(1u32.into());
-                return Ok(());
             }
         };
         drop(lease);
@@ -663,8 +633,7 @@ impl Session {
 #[derive(Clone)]
 enum OpenState {
     Local(ForwardOpen),
-    Remote(ForwardOpen),
-    Stdio(ForwardOpen),
+    Remote,
 }
 
 async fn pump_socket_to_quic(

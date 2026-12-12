@@ -1,5 +1,3 @@
-#![allow(unused_imports)]
-
 //! OpenSSH-over-Switchboard bridge. Lane F owns this directory.
 //!
 //! Peer side: per-session `sshd -i`, generated config, host key, session
@@ -14,8 +12,11 @@
 //! other authority.
 
 use std::collections::HashMap;
+#[cfg(not(test))]
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(test))]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -26,26 +27,13 @@ mod peer;
 mod proxy;
 mod wire;
 
-pub use config::{
-    PeerConfig, discover_sshd, from_environment, local_accounts, quote_config_path,
-    render_sshd_config, sshd_command,
-};
-#[cfg(unix)]
-pub use key::file_mode;
-pub use key::{
-    HostKey, KeyError, KnownHostsError, SessionKey, base64_decode, base64_encode,
-    blob_from_public_line, create_session_key, ensure_host_key, existing_host_key,
-    known_hosts_line, parse_private_key, pin_host_key, pinned_host_key, public_blob, public_line,
-    remove_session_key, session_public,
-};
-pub use peer::{BridgeInfo, ServeError, describe_info, serve_info, serve_session};
-pub use proxy::{
-    Failure, ProxyError, ProxyOptions, classify_reply, parse_args as parse_proxy_args, pump,
-};
-pub use wire::{
-    BridgeHello, BridgeReply, InfoReply, InfoRequest, MAX_ACCOUNTS, MAX_FRAME,
-    MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, WireError, version_supported,
-};
+#[cfg(not(test))]
+pub use config::{PeerConfig, from_environment};
+pub use key::{KeyError, SessionKey};
+#[cfg(not(test))]
+pub use peer::Handoff;
+pub use proxy::Failure;
+pub use wire::{BridgeReply, InfoReply, version_supported};
 
 /// Environment variable carrying the per-session identity key to the proxy.
 pub const SESSION_KEY_ENV: &str = "SWITCHBOARD_BRIDGE_KEY";
@@ -86,6 +74,7 @@ impl Default for Limits {
     }
 }
 
+#[cfg(test)]
 impl Limits {
     /// Small budgets for tests and constrained embedders.
     pub fn tiny() -> Self {
@@ -130,6 +119,7 @@ impl std::fmt::Display for Capacity {
 }
 
 /// Point-in-time admission state for diagnostics and tests.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionSnapshot {
     pub active: usize,
@@ -216,6 +206,7 @@ impl Sessions {
         Err(refusal)
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> SessionSnapshot {
         let admission = self.admission();
         SessionSnapshot {
@@ -253,15 +244,30 @@ impl Drop for SessionPermit {
     }
 }
 
-/// `<state>/ssh/known_hosts.managed`.
-pub fn managed_known_hosts_at(state: &Path) -> PathBuf {
-    key::managed_known_hosts_at(state)
+/// Authenticated data from the single enablement probe.
+#[derive(Debug)]
+pub struct Offer {
+    pub peer: iroh::PublicKey,
+    pub accounts: Vec<String>,
+    pub host_key: String,
+}
+
+impl Offer {
+    /// Pin the name OpenSSH looks up and use the exact peer that supplied
+    /// the key, even if the local name binding changes before proxy startup.
+    pub fn enable(self, plan: &mut super::Plan, managed: &Path) -> Result<(), Failure> {
+        let blob = key::blob_from_public_line(&self.host_key)
+            .ok_or_else(|| Failure::Protocol("invalid bridge host key".to_owned()))?;
+        key::pin_host_key(managed, &plan.host.hostname, &blob)?;
+        plan.target = Some(super::Target::Key(self.peer));
+        Ok(())
+    }
 }
 
 /// The managed known_hosts path in the operator's application-data directory.
 #[cfg(not(test))]
 pub fn managed_known_hosts() -> anyhow::Result<PathBuf> {
-    Ok(managed_known_hosts_at(&crate::default_state()?))
+    Ok(key::managed_known_hosts_at(&crate::default_state()?))
 }
 
 /// The exact `ProxyCommand=` value for a tier-2 invocation.
@@ -309,11 +315,6 @@ pub fn preflight(host: &super::EffectiveHost, parsed: &super::ParsedInvocation) 
     true
 }
 
-/// Peer-side static availability for `Describe.bridge`.
-pub fn peer_available(config: &PeerConfig) -> bool {
-    config.available()
-}
-
 /// Run the hidden `proxy` role. `args` excludes `proxy` when main passes the
 /// tail; [`parse_args`] also accepts a leading `proxy` for direct testing.
 #[cfg(not(test))]
@@ -324,7 +325,7 @@ pub async fn run_proxy(args: Vec<OsString>) -> anyhow::Result<i32> {
 #[cfg(not(test))]
 pub use peer::{serve_probe_stream, serve_stream};
 #[cfg(not(test))]
-pub use proxy::{fetch_and_pin, fetch_info};
+pub use proxy::fetch_info;
 
 #[cfg(test)]
 mod tests;

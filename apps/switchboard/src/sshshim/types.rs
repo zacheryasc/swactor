@@ -82,8 +82,6 @@ pub enum BindSpec {
 pub enum DialSpec {
     Tcp { host: String, port: u16 },
     Unix(PathBuf),
-    Stdio,
-    Socks5,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +94,6 @@ pub struct ForwardSpec {
 pub enum ConfigSource {
     Parsed,
     Oracle,
-    Mixed,
 }
 
 #[derive(Clone, Debug)]
@@ -261,12 +258,6 @@ pub struct Capability {
     pub native: NativeImpl,
     pub phase: Phase,
     pub notes: &'static str,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlanRequest<'a> {
-    pub role: Role,
-    pub argv: &'a [OsString],
 }
 
 #[derive(Clone, Debug)]

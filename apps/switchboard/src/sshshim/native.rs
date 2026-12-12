@@ -262,7 +262,7 @@ pub async fn drive(
     let logger = Logger::for_plan(plan);
     // Forwards bind before the session starts and close with it. A plain
     // session never touches the forwarding rendezvous.
-    let mut forwarding = if plan.requested_forwards() {
+    let forwarding = if plan.requested_forwards() {
         match super::forward::attach(plan).await {
             Ok(forwarding) => forwarding,
             Err(error) => {
@@ -273,10 +273,31 @@ pub async fn drive(
     } else {
         None
     };
-    let result = session_loop(plan, session, &blocking, logger, clock).await;
-    if let Some(forwarding) = forwarding.as_mut() {
-        forwarding.shutdown().await;
+    let shell = session_loop(plan, session, &blocking, logger, clock);
+    match forwarding {
+        Some(forwarding) => run_attached(plan, forwarding, shell).await,
+        None => shell.await,
     }
+}
+
+/// The shell owns the exit status, even if the separate forwarding mux
+/// disconnects first. Dropping the wait future releases all listener tasks.
+pub(super) async fn run_attached(
+    plan: &Plan,
+    mut forwarding: super::forward::client::Forwarding,
+    shell: impl Future<Output = Result<i32>>,
+) -> Result<i32> {
+    tokio::pin!(shell);
+    let result = tokio::select! {
+        result = &mut shell => result,
+        closed = forwarding.wait() => {
+            if let Err(error) = closed {
+                super::log::Logger::for_plan(plan).errors(plan.role, format_args!("{error:#}"));
+            }
+            return shell.await;
+        }
+    };
+    forwarding.shutdown().await;
     result
 }
 

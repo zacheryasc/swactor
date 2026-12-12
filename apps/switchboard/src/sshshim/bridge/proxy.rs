@@ -5,11 +5,14 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(test))]
 use iroh::{EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::key;
-use super::wire::{self, BridgeHello, BridgeReply, InfoReply, InfoRequest};
+use super::wire::{self, BridgeReply};
+#[cfg(not(test))]
+use super::wire::{BridgeHello, InfoReply, InfoRequest};
 
 const BUFFER: usize = 16 * 1024;
 
@@ -24,7 +27,6 @@ pub struct ProxyOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyError {
-    Usage,
     MissingValue,
     UnknownOption,
     TargetRequired,
@@ -33,7 +35,6 @@ pub enum ProxyError {
 impl std::fmt::Display for ProxyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Usage => f.write_str("usage: switchboard proxy --target <node-key>"),
             Self::MissingValue => f.write_str("proxy option requires a value"),
             Self::UnknownOption => f.write_str("unknown proxy option"),
             Self::TargetRequired => f.write_str("proxy requires --target"),
@@ -219,6 +220,7 @@ impl From<key::KnownHostsError> for Failure {
 
 /// Classification used by preflight: anything except a Ready reply means tier
 /// 2 is unavailable locally (strict handling belongs to the planner).
+#[cfg(test)]
 pub fn classify_reply(reply: &BridgeReply) -> Option<Failure> {
     match reply {
         BridgeReply::Ready { .. } => None,
@@ -313,25 +315,6 @@ pub async fn fetch_info(target: PublicKey) -> Result<InfoReply, Failure> {
     connection.close(0u32.into(), b"inspect complete");
     endpoint.close().await;
     Ok(reply)
-}
-
-/// Fetch the peer host key and pin it in the managed known_hosts file. A
-/// conflicting pin is a hard failure, never a rewrite.
-#[cfg(not(test))]
-pub async fn fetch_and_pin(target: PublicKey, known_host: &str) -> Result<PathBuf, Failure> {
-    let reply = fetch_info(target).await?;
-    let path = crate::sshshim::bridge::managed_known_hosts()
-        .map_err(|error| Failure::Protocol(error.to_string()))?;
-    match reply {
-        InfoReply::Ready { host_key, .. } => {
-            let blob = key::blob_from_public_line(&host_key)
-                .ok_or_else(|| Failure::Protocol("peer host key line is malformed".to_owned()))?;
-            key::pin_host_key(&path, known_host, &blob)?;
-            Ok(path)
-        }
-        InfoReply::Denied { reason } => Err(Failure::Denied(reason)),
-        InfoReply::Unavailable { reason } => Err(Failure::Unavailable(reason)),
-    }
 }
 
 struct SessionKeyCleanup(PathBuf);

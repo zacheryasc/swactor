@@ -135,6 +135,7 @@ impl Names {
         self.entries.keys().map(String::as_str)
     }
 
+    #[cfg(test)]
     pub fn pinned(&self) -> Vec<(String, PublicKey)> {
         self.entries
             .iter()
@@ -185,16 +186,6 @@ fn names_paths() -> Vec<PathBuf> {
     }
 }
 
-/// Resolve a destination through pinned names or a bracketed node key. A
-/// bracketed destination that fails key parsing is an error, never a hostname.
-pub fn lookup_target(
-    host: &EffectiveHost,
-    parsed: &ParsedInvocation,
-) -> Result<Option<Target>, PlanError> {
-    let names = Names::load_default()?;
-    lookup_target_with(host, parsed, &names)
-}
-
 pub fn lookup_target_with(
     host: &EffectiveHost,
     parsed: &ParsedInvocation,
@@ -242,12 +233,16 @@ fn destination_text(parsed: &ParsedInvocation) -> Option<String> {
 /// documented reason not to select tier two.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeStatus {
-    Usable { accounts: Vec<String> },
+    Usable {
+        accounts: Vec<String>,
+    },
+    #[cfg(test)]
     PredatesDescribe,
     Disabled,
     NoSshd,
     Unreachable,
     Denied,
+    HostKeyMismatch,
     VersionUnsupported,
     ProtocolError,
 }
@@ -256,18 +251,16 @@ impl BridgeStatus {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::Usable { .. } => "usable",
+            #[cfg(test)]
             Self::PredatesDescribe => "peer predates describe",
             Self::Disabled => "bridge disabled",
             Self::NoSshd => "no sshd",
             Self::Unreachable => "peer unreachable",
             Self::Denied => "denied",
+            Self::HostKeyMismatch => "managed host key mismatch",
             Self::VersionUnsupported => "bridge version unsupported",
             Self::ProtocolError => "describe protocol error",
         }
-    }
-
-    fn is_usable(&self) -> bool {
-        matches!(self, Self::Usable { .. })
     }
 }
 
@@ -414,6 +407,7 @@ pub struct PreflightTargets {
 
 impl PreflightTargets {
     /// True when planning needs no peer round trip.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.bridge.is_none() && self.features.is_none()
     }
@@ -430,24 +424,34 @@ impl PreflightTargets {
     }
 }
 
-/// Real §2.1 peer preflight. Async because the bridge lane's `fetch_info`
-/// runs on the caller's engine task; the binary's sync dispatch must prefetch
-/// this and pass it to [`build_with`].
+/// Keep the authenticated offer intact until tier selection. Neither a dry
+/// run nor a fallback should enroll a key.
 #[cfg(not(test))]
-pub async fn peer_bridge_status(target: &Target) -> BridgeStatus {
-    use super::bridge::{Failure, InfoReply, fetch_info, version_supported};
-    let Some(key) = target_key(target) else {
-        return BridgeStatus::ProtocolError;
-    };
-    match fetch_info(key).await {
+pub async fn peer_bridge_status(target: &Target) -> Result<super::bridge::Offer, BridgeStatus> {
+    let key = target_key(target).ok_or(BridgeStatus::ProtocolError)?;
+    classify_bridge_info(key, super::bridge::fetch_info(key).await)
+}
+
+pub fn classify_bridge_info(
+    peer: PublicKey,
+    reply: Result<super::bridge::InfoReply, super::bridge::Failure>,
+) -> Result<super::bridge::Offer, BridgeStatus> {
+    use super::bridge::{Failure, InfoReply, Offer, version_supported};
+    Err(match reply {
         Ok(InfoReply::Ready {
-            version, accounts, ..
+            version,
+            accounts,
+            host_key,
+            ..
         }) => {
             if version_supported(version) {
-                BridgeStatus::Usable { accounts }
-            } else {
-                BridgeStatus::VersionUnsupported
+                return Ok(Offer {
+                    peer,
+                    accounts,
+                    host_key,
+                });
             }
+            BridgeStatus::VersionUnsupported
         }
         Ok(InfoReply::Denied { .. }) => BridgeStatus::Denied,
         Ok(InfoReply::Unavailable { reason }) => {
@@ -472,9 +476,10 @@ pub async fn peer_bridge_status(target: &Target) -> BridgeStatus {
                 BridgeStatus::Unreachable
             }
         }
-        Err(Failure::Protocol(_)) | Err(Failure::HostKeyMismatch) => BridgeStatus::ProtocolError,
+        Err(Failure::Protocol(_)) => BridgeStatus::ProtocolError,
+        Err(Failure::HostKeyMismatch) => BridgeStatus::HostKeyMismatch,
         Err(Failure::Io(_)) => BridgeStatus::Unreachable,
-    }
+    })
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -550,6 +555,7 @@ pub struct Decision {
     pub warning: Option<String>,
 }
 
+#[cfg(test)]
 pub fn build(role: Role, argv: Vec<OsString>) -> Result<Plan, PlanError> {
     build_with(role, argv, &RealProbes)
 }
@@ -644,7 +650,7 @@ pub fn preflight_for(
     let Some(target) = target else {
         return PreflightTargets::default();
     };
-    if matches!(target, Target::Key(_)) && !daemon_running {
+    if !daemon_running || explicit_transport(parsed, host).is_some() {
         return PreflightTargets::default();
     }
     let all_native = required.iter().all(|id| capability::is_native(id));
@@ -656,12 +662,6 @@ pub fn preflight_for(
         features,
         required_features: if all_native { needed } else { 0 },
     }
-}
-
-/// Bridge-only preflight retained for callers that proceed one value at a
-/// time.
-pub fn preflight_target(role: Role, argv: &[OsString]) -> Result<Option<Target>, PlanError> {
-    Ok(preflight_targets(role, argv)?.bridge)
 }
 
 /// The §2 ladder without process effects. This is the function the §2.2
@@ -694,25 +694,26 @@ pub fn decide_with(
     };
     let key_shaped = matches!(target, Target::Key(_));
 
-    if !probes.daemon_running() {
+    let daemon_running = probes.daemon_running();
+    if key_shaped && !daemon_running {
+        return Err(PlanError::KeyNeedsDaemon);
+    }
+    if let Some(transport) = explicit_transport(parsed, host) {
         if key_shaped {
-            return Err(PlanError::KeyNeedsDaemon);
+            return Err(PlanError::UnsupportedTransportForKey);
         }
+        // A proxy or transfer program explicitly selects the transport. A
+        // non-default port alone does not imply consent to silent fallback.
+        let warning = (transport == "port")
+            .then(|| "non-default port; falling back to direct transport".to_owned());
+        return fallback(probes, "explicit-transport", warning);
+    }
+    if !daemon_running {
         return fallback(
             probes,
             "daemon-down",
             Some("daemon down; falling back to direct transport".to_owned()),
         );
-    }
-
-    let transport = explicit_transport(parsed, host);
-    if key_shaped && transport.is_some() {
-        return Err(PlanError::UnsupportedTransportForKey);
-    }
-    if let Some(_transport) = transport {
-        // Explicit transport is honored silently, except where policy forbids
-        // tier three for an enrolled destination.
-        return fallback(probes, "explicit-transport", None);
     }
 
     let mut native_features_missing = None;
@@ -770,6 +771,7 @@ pub fn decide_with(
         BridgeStatus::Denied => Err(PlanError::Other(
             "remote peer denied the bridge session".to_owned(),
         )),
+        BridgeStatus::HostKeyMismatch => Err(PlanError::Other(status.reason().to_owned())),
         _ if key_shaped => Err(PlanError::BridgeUnavailableForKey),
         _ => match native_features_missing {
             Some(bits) => fallback(
@@ -803,13 +805,6 @@ fn fallback(
 }
 
 fn explicit_transport(parsed: &ParsedInvocation, host: &EffectiveHost) -> Option<&'static str> {
-    let port = parsed
-        .port
-        .filter(|port| *port != 22)
-        .or_else(|| host.port.filter(|port| *port != 22));
-    if port.is_some() {
-        return Some("port");
-    }
     if parsed.proxy_jump.is_some()
         || host.proxy_jump.is_some()
         || host.proxy_command.is_some()
@@ -826,7 +821,11 @@ fn explicit_transport(parsed: &ParsedInvocation, host: &EffectiveHost) -> Option
     {
         return Some("server-program");
     }
-    None
+    parsed
+        .port
+        .or(host.port)
+        .filter(|port| *port != 22)
+        .map(|_| "port")
 }
 
 fn recursion_configured(parsed: &ParsedInvocation, host: &EffectiveHost) -> bool {
@@ -945,27 +944,6 @@ fn explain_lines(
     lines
 }
 
-/// Fixed cross-lane entry point. Real probes perform the daemon and bridge
-/// preflight; every failure after tier selection is final.
-pub fn select(
-    parsed: &ParsedInvocation,
-    host: &EffectiveHost,
-    target: Option<&Target>,
-    required: &BTreeSet<CapabilityId>,
-) -> Result<Tier, PlanError> {
-    select_with(parsed, host, target, required, &RealProbes)
-}
-
-pub fn select_with(
-    parsed: &ParsedInvocation,
-    host: &EffectiveHost,
-    target: Option<&Target>,
-    required: &BTreeSet<CapabilityId>,
-    probes: &dyn Probes,
-) -> Result<Tier, PlanError> {
-    decide_with(parsed, host, target, required, probes).map(|decision| decision.tier)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1079,6 +1057,98 @@ mod tests {
             PlanError::MissingOpenSsh => "missing-openssh",
             PlanError::Oracle(_) => "oracle",
             PlanError::Other(_) => "other",
+        }
+    }
+
+    #[test]
+    fn resolved_ssh_routing_examples_with_and_without_bridge() {
+        let home = tempfile::tempdir().unwrap();
+        let env = config::ConfigEnvironment::new(home.path(), "tester");
+        let key = SecretKey::from_bytes(&[7; 32]).public();
+        let mut names = Names::default();
+        names.entries.insert("laptop".to_owned(), key);
+
+        let route_for = |role, args: &[&str], probes: &FakeProbes| {
+            let parsed =
+                crate::sshshim::argv::parse(role, args.iter().map(OsString::from).collect())
+                    .unwrap();
+            let (host, report) =
+                config::load_report_with(&parsed, &env, Path::new("/nonexistent-oracle")).unwrap();
+            let target = lookup_target_with(&host, &parsed, &names).unwrap();
+            let mut context = ScanContext {
+                local_account: Some(env.user.clone()),
+                pinned: names.keys().map(str::to_owned).collect(),
+                target_is_key: matches!(target, Some(Target::Key(_))),
+                target_is_name: matches!(target, Some(Target::Name(_))),
+                unknown_config: !report.is_empty(),
+                ..ScanContext::default()
+            };
+            context.apply_report(&report);
+            let required = capability::scan_with(&parsed, &host, &context);
+            decide_with(&parsed, &host, target.as_ref(), &required, probes)
+        };
+        let route = |args: &[&str], probes: &FakeProbes| route_for(Role::Ssh, args, probes);
+
+        for status in [
+            BridgeStatus::Usable {
+                accounts: vec![env.user.clone()],
+            },
+            BridgeStatus::Disabled,
+        ] {
+            let (delegated, warns) = match status {
+                BridgeStatus::Usable { .. } => (Tier::Bridged, false),
+                _ => (Tier::Direct, true),
+            };
+            let cases: &[(&[&str], Tier, bool)] = &[
+                (&["laptop"], Tier::Native, false),
+                (&["laptop", "make", "test"], Tier::Native, false),
+                (&["-L", "8080:db:5432", "laptop"], Tier::Native, false),
+                (&["-i", "key", "laptop"], Tier::Native, false),
+                (&["-A", "laptop"], delegated, warns),
+                (&["-S", "/tmp/control", "laptop"], delegated, warns),
+                (
+                    &["-S", "/tmp/control", "-O", "check", "laptop"],
+                    delegated,
+                    warns,
+                ),
+                (
+                    &["-o", "StrictHostKeyChecking=ask", "laptop"],
+                    delegated,
+                    warns,
+                ),
+                (&["-p", "2222", "laptop"], Tier::Direct, true),
+                (&["-J", "bastion", "laptop"], Tier::Direct, false),
+                (&["git@github.com"], Tier::Direct, false),
+            ];
+            for (args, tier, warning) in cases {
+                let probes = FakeProbes::new(true, status.clone());
+                let decision = route(args, &probes).unwrap();
+                assert_eq!(&decision.tier, tier, "{args:?}, {status:?}");
+                assert_eq!(decision.warning.is_some(), *warning, "{args:?}, {status:?}");
+            }
+
+            for (role, args) in [
+                (
+                    Role::Scp,
+                    &["-S", "/usr/bin/ssh", "laptop:file", "here"][..],
+                ),
+                (Role::Sftp, &["-S", "/usr/bin/ssh", "laptop"]),
+            ] {
+                let probes = FakeProbes::new(true, status.clone());
+                let decision = route_for(role, args, &probes).unwrap();
+                assert_eq!(decision.tier, Tier::Direct);
+                assert!(decision.warning.is_none());
+                assert_eq!(probes.bridge_calls.get(), 0);
+            }
+
+            let down = FakeProbes::new(false, status);
+            let proxy = route(&["-J", "bastion", "laptop"], &down).unwrap();
+            assert_eq!(proxy.tier, Tier::Direct);
+            assert!(proxy.warning.is_none());
+            assert!(matches!(
+                route(&[&key.to_string()], &down),
+                Err(PlanError::KeyNeedsDaemon)
+            ));
         }
     }
 
@@ -1359,21 +1429,23 @@ mod tests {
             assert!(decision.warning.is_some());
         }
 
-        let denied = FakeProbes::new(true, BridgeStatus::Denied);
-        let error = decide_with(
-            &parsed,
-            &host_for("laptop"),
-            Some(&name),
-            &required(&["C8"]),
-            &denied,
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error_kind(error), "other");
+        for status in [BridgeStatus::Denied, BridgeStatus::HostKeyMismatch] {
+            let probes = FakeProbes::new(true, status);
+            let error = decide_with(
+                &parsed,
+                &host_for("laptop"),
+                Some(&name),
+                &required(&["C8"]),
+                &probes,
+            )
+            .unwrap_err();
+            assert_eq!(error.exit_code(), 255);
+            assert_eq!(error_kind(error), "other");
+        }
     }
 
     #[test]
-    fn explicit_transport_is_silent_unless_policy_forbids_direct() {
+    fn nonstandard_port_warns_unless_policy_forbids_direct() {
         let mut parsed = parsed_ssh("laptop");
         parsed.port = Some(2222);
         let name = name_target();
@@ -1388,7 +1460,7 @@ mod tests {
         .unwrap();
         assert_eq!(decision.tier, Tier::Direct);
         assert_eq!(decision.reason, "explicit-transport");
-        assert!(decision.warning.is_none());
+        assert!(decision.warning.is_some());
         assert_eq!(probes.bridge_calls.get(), 0);
 
         let strict = FakeProbes::new(true, BridgeStatus::Disabled).strict();
@@ -1525,7 +1597,7 @@ mod tests {
     }
 
     #[test]
-    fn key_shaped_daemon_down_reports_no_preflight_targets() {
+    fn daemon_down_reports_no_preflight_targets() {
         let parsed = parsed_ssh("laptop");
         let key = key_target();
         let required = required(&["C8"]);
@@ -1543,7 +1615,7 @@ mod tests {
         let targets = preflight_for(Some(key), &parsed, &host_for("laptop"), &required, true);
         assert!(targets.bridge.is_some());
 
-        // A named destination keeps its warning fallback path.
+        // Named destinations also need no peer probe when the daemon is down.
         let targets = preflight_for(
             Some(name_target()),
             &parsed,
@@ -1551,7 +1623,7 @@ mod tests {
             &required,
             false,
         );
-        assert!(targets.bridge.is_some());
+        assert!(targets.is_empty());
     }
 
     #[test]
@@ -1744,8 +1816,10 @@ mod tests {
     }
 
     #[test]
-    fn config_file_auth_forwarding_and_control_master_change_the_plan() {
+    fn config_file_directives_change_the_plan() {
         for (directive, expected) in [
+            ("StrictHostKeyChecking ask", &["A8", "E8"][..]),
+            ("UserKnownHostsFile none", &["A8", "E8"][..]),
             ("PasswordAuthentication yes", &["A12"][..]),
             ("ForwardAgent yes", &["C8", "E9"][..]),
             ("ForwardX11 yes", &["C9", "E9"][..]),
@@ -1787,6 +1861,7 @@ mod tests {
         let mut parsed = parsed_ssh("laptop");
         for (key, value) in [
             ("passwordauthentication", "yes"),
+            ("userknownhostsfile", "none"),
             ("forwardagent", "yes"),
             ("forwardx11", "yes"),
             ("controlmaster", "auto"),
@@ -1796,7 +1871,7 @@ mod tests {
                 .push((key.to_owned(), Some(value.to_owned())));
         }
         let required = capability::scan(&parsed, &host_for("laptop"));
-        for id in ["A12", "C8", "C9", "E9", "E10"] {
+        for id in ["A8", "A12", "C8", "C9", "E8", "E9", "E10"] {
             assert!(required.contains(id), "CLI: missing {id}");
         }
     }

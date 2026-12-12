@@ -1,7 +1,7 @@
 //! Listener construction. Every forwarding tier binds before it reports
 //! success; port zero is resolved here so callers can report the real port.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -34,25 +34,6 @@ impl BoundListener {
             Self::Tcp { address, .. } => Some(*address),
             #[cfg(unix)]
             Self::Unix { .. } => None,
-        }
-    }
-
-    pub(crate) fn is_unix(&self) -> bool {
-        #[cfg(unix)]
-        {
-            matches!(self, Self::Unix { .. })
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    }
-
-    pub(crate) fn display(&self) -> String {
-        match self {
-            Self::Tcp { address, .. } => address.to_string(),
-            #[cfg(unix)]
-            Self::Unix { path, .. } => path.display().to_string(),
         }
     }
 
@@ -199,20 +180,6 @@ pub(crate) fn option_flag(plan: &Plan, name: &str) -> bool {
             ),
         }
     })
-}
-
-/// Resolve an unspecified bind address to its loopback equivalent for display
-/// and connect tests. A listener must still report the address it bound.
-pub(crate) fn loopback(address: SocketAddr) -> SocketAddr {
-    match address {
-        SocketAddr::V4(address) if address.ip().is_unspecified() => {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
-        }
-        SocketAddr::V6(address) if address.ip().is_unspecified() => {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), address.port())
-        }
-        address => address,
-    }
 }
 
 #[cfg(test)]

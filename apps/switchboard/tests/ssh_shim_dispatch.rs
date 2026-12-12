@@ -201,6 +201,53 @@ fn scp_and_sftp_roles_delegate_their_own_exact_argv() {
 }
 
 #[test]
+fn only_unexpected_direct_fallback_warns_and_strict_never_executes() {
+    let fixture = Fixture::new();
+    let names = fixture.temp.path().join("names.json");
+    let key = iroh::SecretKey::from_bytes(&[17; 32]).public();
+    fs::write(&names, format!(r#"{{"names":{{"laptop":"{key}"}}}}"#)).unwrap();
+    let names = ("SWITCHBOARD_SSH_NAMES_FILE", names.to_str().unwrap());
+
+    let explain = fixture.run_with("ssh", &["--explain", "laptop"], &[names]);
+    assert!(explain.status.success());
+    assert!(explain.stderr.is_empty());
+    let explanation = String::from_utf8(explain.stdout).unwrap();
+    let warning = explanation
+        .lines()
+        .find(|line| line.starts_with("warning: "))
+        .unwrap();
+    assert!(!fixture.record.exists());
+
+    let strict = fixture.run_with(
+        "ssh",
+        &["laptop"],
+        &[names, ("SWITCHBOARD_SSH_NO_DIRECT", "1")],
+    );
+    assert_eq!(strict.status.code(), Some(255));
+    assert!(strict.stdout.is_empty());
+    assert!(!fixture.record.exists());
+
+    let output = fixture.run_with("ssh", &["laptop"], &[names, ("SWITCHBOARD_FAKE_EXIT", "7")]);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"FAKE-OPENSSH\n");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("ssh: {warning}\n")
+    );
+
+    for (role, args) in [
+        ("ssh", &["public.invalid"][..]),
+        ("ssh", &["-J", "bastion", "laptop"]),
+        ("ssh", &["-o", "ProxyCommand=other %h", "laptop"]),
+        ("scp", &["-S", "/usr/bin/ssh", "laptop:file", "here"]),
+        ("sftp", &["-S", "/usr/bin/ssh", "laptop"]),
+    ] {
+        assert_success_fake(&fixture.run_with(role, args, &[names]), 0);
+        assert_eq!(fixture.recorded_arguments().unwrap(), args);
+    }
+}
+
+#[test]
 fn ssh_state_is_never_written() {
     let fixture = Fixture::new();
     let ssh_dir = fixture.home.join(".ssh");

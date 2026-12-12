@@ -10,9 +10,10 @@ use std::str::FromStr;
 
 use iroh::PublicKey;
 
+use super::Surface;
 use super::{
     BindSpec, Capability, CapabilityId, DialSpec, EffectiveHost, Family, ForwardSpec, NativeImpl,
-    ParsedInvocation, Phase, Role, Surface, TtyMode,
+    ParsedInvocation, Phase, Role, TtyMode,
 };
 
 /// The delivery phase of this build. Phase four (`Copy.Open`, native copy,
@@ -466,6 +467,7 @@ fn phase_rank(phase: Phase) -> u8 {
 }
 
 /// A phase later than the running build is non-native in that build.
+#[cfg(test)]
 pub fn phase_enabled(phase: Phase) -> bool {
     phase_enabled_at(phase, BUILD_PHASE)
 }
@@ -498,6 +500,7 @@ pub struct ScanContext {
     /// The effective config contains a directive this build does not know.
     pub unknown_config: bool,
     /// Effective config-file/CLI facts that have no `EffectiveHost` field.
+    pub host_key_configured: bool,
     pub password_authentication: bool,
     pub kbd_interactive: bool,
     pub challenge_response: bool,
@@ -516,8 +519,9 @@ impl ScanContext {
     }
 
     /// Apply the resolver's effective (first-value-wins, CLI-overridden)
-    /// facts. `None` and explicit `no` are both "not requested".
+    /// facts. For boolean switches `None` and explicit `no` are both off.
     pub fn apply_report(&mut self, report: &super::config::Report) {
+        self.host_key_configured = report.host_key_configured;
         self.password_authentication = report.password_authentication == Some(true);
         self.kbd_interactive = report.kbd_interactive == Some(true);
         self.challenge_response = report.challenge_response == Some(true);
@@ -530,6 +534,7 @@ impl ScanContext {
 
 /// Required capabilities for this invocation. Unknown or unparsed forms add
 /// `delegate.unknown`, which is never native.
+#[cfg(test)]
 pub fn scan(parsed: &ParsedInvocation, host: &EffectiveHost) -> BTreeSet<CapabilityId> {
     let mut context = ScanContext::from_environment();
     // Without the name store, every non-key destination may be a pinned name.
@@ -593,8 +598,9 @@ pub fn scan_with(
     if identity_configured(parsed, host) {
         required.insert("A7");
     }
-    if host_key_configured(parsed, host) {
+    if context.host_key_configured || host_key_option(parsed) {
         required.insert("A8");
+        required.insert("E8");
     }
     let proxy = proxy_configured(parsed, host);
     if proxy {
@@ -720,9 +726,6 @@ pub fn scan_with(
         // (B9/B10); only TCPKeepAlive still needs the delegated client.
         required.insert("E7");
     }
-    if host_key_configured(parsed, host) {
-        required.insert("E8");
-    }
     if agent_or_x11(parsed, context) {
         required.insert("E9");
     }
@@ -822,10 +825,6 @@ pub fn option_yes(parsed: &ParsedInvocation, wanted: &str) -> bool {
     option_present(parsed, wanted) && value_is_yes(option_value(parsed, wanted).flatten())
 }
 
-fn option_has_value(parsed: &ParsedInvocation, wanted: &str) -> bool {
-    matches!(option_value(parsed, wanted), Some(Some(value)) if !value.is_empty())
-}
-
 fn any_option(parsed: &ParsedInvocation, names: &[&str]) -> bool {
     names.iter().any(|name| option_present(parsed, name))
 }
@@ -844,22 +843,20 @@ fn identity_configured(parsed: &ParsedInvocation, host: &EffectiveHost) -> bool 
         )
 }
 
-fn host_key_configured(parsed: &ParsedInvocation, host: &EffectiveHost) -> bool {
-    !host.known_hosts_files.is_empty()
-        || host.strict_host_key.is_some()
-        || any_option(
-            parsed,
-            &[
-                "stricthostkeychecking",
-                "userknownhostsfile",
-                "globalknownhostsfile",
-                "hostkeyalgorithms",
-                "checkhostip",
-                "hostkeyalias",
-                "updatehostkeys",
-                "verifyhostkeydns",
-            ],
-        )
+fn host_key_option(parsed: &ParsedInvocation) -> bool {
+    any_option(
+        parsed,
+        &[
+            "stricthostkeychecking",
+            "userknownhostsfile",
+            "globalknownhostsfile",
+            "hostkeyalgorithms",
+            "checkhostip",
+            "hostkeyalias",
+            "updatehostkeys",
+            "verifyhostkeydns",
+        ],
+    )
 }
 
 fn proxy_configured(parsed: &ParsedInvocation, host: &EffectiveHost) -> bool {
@@ -1051,12 +1048,7 @@ fn scan_forwards(
             required.insert("C10");
         }
     }
-    if option_present(parsed, "stdioforward")
-        || parsed
-            .forwards
-            .iter()
-            .any(|spec| matches!(spec.dial, DialSpec::Stdio))
-    {
+    if option_present(parsed, "stdioforward") {
         required.insert("C6");
         any_forward = true;
     }
@@ -1106,12 +1098,6 @@ fn classify_local_forward(spec: &ForwardSpec, required: &mut BTreeSet<Capability
         }
         DialSpec::Tcp { .. } => {
             required.insert("C1");
-        }
-        DialSpec::Stdio => {
-            required.insert("C6");
-        }
-        DialSpec::Socks5 => {
-            required.insert("C5");
         }
     }
     if wildcard_bind(spec.bind.as_ref()) {

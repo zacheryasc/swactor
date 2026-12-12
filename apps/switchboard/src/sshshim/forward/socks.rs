@@ -3,7 +3,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::wire::Dial;
@@ -95,21 +95,6 @@ async fn reply<W: AsyncWrite + Unpin>(writer: &mut W, code: u8) -> Result<()> {
         .write_all(&[VERSION, code, 0, 1, 0, 0, 0, 0, 0, 0])
         .await?;
     writer.flush().await?;
-    Ok(())
-}
-
-/// Validate a parsed target without treating localhost or an arbitrary name as
-/// special. The forwarding engine resolves names at dial time.
-pub(crate) fn validate_dial(dial: &Dial) -> Result<()> {
-    match dial {
-        Dial::Tcp { host, port: _ } => {
-            ensure!(
-                !host.is_empty() && !host.contains('\0'),
-                "invalid SOCKS target"
-            );
-        }
-        Dial::Unix(_) | Dial::Socks5 => bail!("SOCKS5 only forwards TCP"),
-    }
     Ok(())
 }
 

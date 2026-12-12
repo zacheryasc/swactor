@@ -29,10 +29,6 @@ impl Logger {
         Self::new(plan.host.log_level.unwrap_or(LogLevel::Errors))
     }
 
-    pub const fn level(&self) -> LogLevel {
-        self.level
-    }
-
     /// `Quiet` disables everything. Otherwise a message is emitted when its
     /// level is at or below the configured one (`verbose` includes errors,
     /// `debug` includes verbose, and so on).
@@ -42,6 +38,7 @@ impl Logger {
 
     /// Rendered line for a message, or `None` when filtered. Exposed for
     /// tests and for callers that need to route the same line elsewhere.
+    #[cfg(test)]
     pub fn line(&self, level: LogLevel, role: Role, message: &str) -> Option<String> {
         self.enabled(level)
             .then(|| format!("{}: {}", role.program(), redact(message)))
@@ -55,10 +52,6 @@ impl Logger {
 
     pub fn errors(&self, role: Role, message: impl fmt::Display) {
         self.log(LogLevel::Errors, role, message);
-    }
-
-    pub fn verbose(&self, role: Role, message: impl fmt::Display) {
-        self.log(LogLevel::Verbose, role, message);
     }
 
     pub fn debug(&self, role: Role, message: impl fmt::Display) {

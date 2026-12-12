@@ -35,14 +35,6 @@ pub enum InstallMode {
 }
 
 impl InstallMode {
-    pub fn flag(self) -> &'static str {
-        match self {
-            Self::User => "--user",
-            Self::System => "--system",
-            Self::Portable => "--portable",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::User => "user",
@@ -88,41 +80,20 @@ impl Qualification {
 
 #[derive(Clone, Debug)]
 pub struct InstallReport {
-    pub mode: InstallMode,
-    pub root: PathBuf,
-    pub link_dir: Option<PathBuf>,
     pub instructions: String,
-    pub qualification: Qualification,
 }
 
-fn install_report(
-    mode: InstallMode,
-    root: PathBuf,
-    link_dir: Option<PathBuf>,
-    instructions: String,
-) -> InstallReport {
-    install_report_with(Qualification::CURRENT, mode, root, link_dir, instructions)
+fn install_report(instructions: String) -> InstallReport {
+    install_report_with(Qualification::CURRENT, instructions)
 }
 
-fn install_report_with(
-    qualification: Qualification,
-    mode: InstallMode,
-    root: PathBuf,
-    link_dir: Option<PathBuf>,
-    mut instructions: String,
-) -> InstallReport {
+fn install_report_with(qualification: Qualification, mut instructions: String) -> InstallReport {
     if !qualification.bridge {
         instructions.push_str(
             "\nBridge (sshd -i) is disabled on this platform until it is qualified; native sessions and direct OpenSSH remain available.",
         );
     }
-    InstallReport {
-        mode,
-        root,
-        link_dir,
-        instructions,
-        qualification,
-    }
+    InstallReport { instructions }
 }
 
 const USAGE: &str = "\
@@ -263,20 +234,6 @@ pub fn execute(request: &InstallRequest) -> Result<InstallReport> {
     }
 }
 
-/// Install the bundle that contains the running executable.
-pub fn install(mode: InstallMode, prefix: Option<&Path>) -> Result<()> {
-    let report = install_from(Path::new(""), mode, prefix)?;
-    println!("{}", report.instructions);
-    Ok(())
-}
-
-/// Remove only the files this installer created.
-pub fn uninstall(mode: InstallMode, prefix: Option<&Path>) -> Result<()> {
-    let report = uninstall_at(mode, prefix, default_link_dir(mode).as_deref())?;
-    println!("{}", report.instructions);
-    Ok(())
-}
-
 /// Install `source` (a bundle root or an executable in one) according to `mode`.
 ///
 /// `prefix` is the install root. `source` is empty to use the running
@@ -337,7 +294,7 @@ fn install_into(
         }
         InstallMode::Portable => unreachable!("portable handled above"),
     }
-    Ok(install_report(mode, root, links, instructions))
+    Ok(install_report(instructions))
 }
 
 fn install_portable(source: &Path, prefix: Option<&Path>) -> Result<InstallReport> {
@@ -381,12 +338,7 @@ fn install_portable(source: &Path, prefix: Option<&Path>) -> Result<InstallRepor
         root.display(),
         bin.display()
     );
-    Ok(install_report(
-        InstallMode::Portable,
-        root,
-        None,
-        instructions,
-    ))
+    Ok(install_report(instructions))
 }
 
 fn resolve_source(source: &Path) -> Result<PathBuf> {
@@ -776,11 +728,9 @@ fn uninstall_at(
             root.display()
         );
     };
-    let mut links = None;
     if mode == InstallMode::System {
         let link_dir = link_dir.context("system uninstall needs a link directory")?;
         remove_links(&root, link_dir)?;
-        links = Some(link_dir.to_path_buf());
     }
     let instructions = if removed.is_empty() {
         format!("No Switchboard bundle files found in {}.", root.display())
@@ -791,13 +741,7 @@ fn uninstall_at(
             root.display()
         )
     };
-    Ok(InstallReport {
-        mode,
-        root,
-        link_dir: links,
-        instructions,
-        qualification: Qualification::CURRENT,
-    })
+    Ok(InstallReport { instructions })
 }
 
 fn remove_links(root: &Path, link_dir: &Path) -> Result<()> {
@@ -1072,12 +1016,8 @@ mod tests {
                 bridge: false,
                 native_copy: false,
             },
-            InstallMode::Portable,
-            PathBuf::from("/tmp/switchboard-bundle"),
-            None,
             String::from("Portable bundle is ready."),
         );
-        assert!(!report.qualification.bridge);
         assert!(report.instructions.contains("sshd -i) is disabled"));
         assert!(
             report

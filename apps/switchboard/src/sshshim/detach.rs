@@ -168,7 +168,8 @@ fn child_command(plan: &Plan) -> io::Result<Command> {
 /// Spawn `command` and block until it reports setup. Returns its exit status
 /// (`0` or [`SETUP_FAILURE_EXIT`]) and process id.
 #[cfg(unix)]
-fn spawn_command(command: &mut Command) -> io::Result<(i32, i32)> {
+#[doc(hidden)]
+pub fn spawn_command(command: &mut Command) -> io::Result<(i32, i32)> {
     let (mut reader, writer) = super::exec::process::status_pipe()?;
     let status_fd = writer.raw_fd();
     command.env(STATUS_ENV, status_fd.to_string());
@@ -181,12 +182,6 @@ fn spawn_command(command: &mut Command) -> io::Result<(i32, i32)> {
     drop(child);
     let setup_ok = reader.wait_for_setup()?;
     Ok((if setup_ok { 0 } else { SETUP_FAILURE_EXIT }, pid))
-}
-
-#[cfg(all(unix, test))]
-#[doc(hidden)]
-pub fn spawn_command_for_test(command: &mut Command) -> io::Result<(i32, i32)> {
-    spawn_command(command)
 }
 
 /// Non-Unix delegate: native detach is a Unix process operation.
@@ -218,16 +213,11 @@ pub fn report_ready() {
 }
 
 #[cfg(unix)]
-fn write_status(fd: RawFd) {
+#[doc(hidden)]
+pub fn write_status(fd: RawFd) {
     // SAFETY: the caller passes the open write descriptor from spawn.
     let mut status = unsafe { std::fs::File::from_raw_fd(fd) };
     let _ = status.write_all(&[SETUP_OK]);
-}
-
-#[cfg(all(unix, test))]
-#[doc(hidden)]
-pub fn report_ready_for_test(fd: RawFd) {
-    write_status(fd);
 }
 
 #[cfg(not(unix))]
