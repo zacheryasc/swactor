@@ -54,10 +54,8 @@ actor-mailbox ordering.
 
 ## Repository history
 
-The current checkout uses Git's SHA-256 object format. The [archived SHA-1
-repository](https://example.invalid/code/zacheryasc/swactor-archive) retains earlier
-history and PR discussions. Converted heads are under `refs/archive/`; fetch
-those explicitly only when needed:
+The current checkout uses Git's standard SHA-1 object format. Historical heads
+are under `refs/archive/`; fetch those explicitly only when needed:
 
 ```sh
 git fetch origin '+refs/archive/*:refs/archive/*'

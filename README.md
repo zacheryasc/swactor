@@ -37,11 +37,10 @@ The following screenshots are from a disposable local-process Myelin demo.
 
 ## Try Myelin locally
 
-Use the repository's pinned Rust toolchain and a current Git with SHA-256
-repository support:
+Use the repository's pinned Rust toolchain and current Git:
 
 ```sh
-git clone --branch development ssh://git@example.invalid:2223/zacheryasc/swactor.git
+git clone --branch development git@github.com:zacheryasc/swactor.git
 cd swactor
 cargo build --locked -p myelin --bins
 MYELIN_DASHBOARD_PORT=9781 target/debug/myelin-orchestrator \
