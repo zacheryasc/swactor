@@ -90,11 +90,8 @@ impl Drop for SessionFiles {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.authorized_keys);
         let _ = std::fs::remove_file(&self.config);
-        // Concurrent sessions share this directory; removal only succeeds once
-        // the last per-session file is gone.
-        if let Some(directory) = self.config.parent() {
-            let _ = std::fs::remove_dir(directory);
-        }
+        // The directory is shared: another session may be between mkdir and
+        // its first file creation. Only the per-session files belong to us.
     }
 }
 
@@ -103,12 +100,18 @@ impl Drop for SessionFiles {
 struct Session {
     output: ProcessOutputStream,
     stdin: ProcessStdin,
+    #[cfg(target_os = "linux")]
+    sshd: Option<jobs::Process>,
     files: SessionFiles,
     _permit: SessionPermit,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(sshd) = self.sshd.take() {
+            sshd.hangup();
+        }
         let _ = self.output.cancel();
     }
 }
@@ -142,8 +145,12 @@ pub async fn serve_session(
         }
     };
     let idle = sessions.limits().idle;
-    let Session { output, stdin, .. } = &mut session;
-    tunnel(output, stdin, reader, writer, clock, idle).await
+    let result = tunnel(&mut session, reader, writer, clock, idle).await;
+    #[cfg(target_os = "linux")]
+    if result.is_err() {
+        jobs::disconnect(&mut session.sshd, clock).await;
+    }
+    result
 }
 
 /// Handshake up to `Ready`. The returned session owns the child, files, and
@@ -206,7 +213,7 @@ async fn handshake(
             return Ok(None);
         }
     };
-    let (output, stdin) = match spawn_sshd(config, clock, &files.config).await {
+    let (output, stdin, pid) = match spawn_sshd(config, clock, &files.config).await {
         Ok(session) => session,
         Err(_) => {
             drop(files);
@@ -216,9 +223,13 @@ async fn handshake(
         }
     };
 
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
     let session = Session {
         output,
         stdin,
+        #[cfg(target_os = "linux")]
+        sshd: jobs::Process::open(pid, std::process::id()),
         files,
         _permit: permit,
     };
@@ -369,14 +380,10 @@ fn create_session_files(
     let authorized_keys = directory.join(format!("{id}.authorized_keys"));
     let config_path = directory.join(format!("{id}.sshd_config"));
     let line = key::public_line(&key::public_blob(&hello.client_pubkey));
-    write_mode_600(&authorized_keys, format!("{line}\n").as_bytes()).map_err(|error| {
-        let _ = std::fs::remove_dir(&directory);
-        KeyError::from(error)
-    })?;
+    write_mode_600(&authorized_keys, format!("{line}\n").as_bytes())?;
     let rendered = config::render_sshd_config(host_key, &authorized_keys, &config.accounts);
     if let Err(error) = write_mode_600(&config_path, rendered.as_bytes()) {
         let _ = std::fs::remove_file(&authorized_keys);
-        let _ = std::fs::remove_dir(&directory);
         return Err(error.into());
     }
     Ok(SessionFiles {
@@ -412,7 +419,7 @@ async fn spawn_sshd(
     config: &PeerConfig,
     clock: &EngineHandle,
     config_path: &Path,
-) -> Result<(ProcessOutputStream, ProcessStdin), ServeError> {
+) -> Result<(ProcessOutputStream, ProcessStdin, u32), ServeError> {
     let sshd = config.sshd.as_deref().ok_or(ServeError::Spawn)?;
     let (program, arguments) = config::sshd_command(sshd, config_path);
     let spec = ProcessSpec {
@@ -429,7 +436,7 @@ async fn spawn_sshd(
     let (mut output, stdin) =
         spawn_process_stream(&blocking, spec).map_err(|_| ServeError::Spawn)?;
     match output.recv().await {
-        Some(ProcessOutput::Started { .. }) => Ok((output, stdin)),
+        Some(ProcessOutput::Started { pid }) => Ok((output, stdin, pid)),
         Some(ProcessOutput::SpawnFailed { .. }) | Some(ProcessOutput::Error { .. }) => {
             let _ = output.cancel();
             Err(ServeError::Spawn)
@@ -446,13 +453,19 @@ async fn spawn_sshd(
 }
 
 async fn tunnel(
-    output: &mut ProcessOutputStream,
-    stdin: &mut ProcessStdin,
+    session: &mut Session,
     client: &mut (impl AsyncRead + Unpin),
     peer: &mut (impl AsyncWrite + Unpin),
     clock: &EngineHandle,
     idle: Duration,
 ) -> Result<(), ServeError> {
+    let Session {
+        output,
+        stdin,
+        #[cfg(target_os = "linux")]
+        sshd,
+        ..
+    } = session;
     let (activity, mut activity_rx) = watch::channel(());
     let up_activity = activity.clone();
     let down_activity = activity.clone();
@@ -466,6 +479,10 @@ async fn tunnel(
             up_activity.send_replace(());
             stdin.write_all(buffer[..read].to_vec()).await?;
         }
+        // SSH channel EOF is in-band. Transport EOF means the entire client
+        // is gone. Act before closing stdin, while sshd can reap its jobs.
+        #[cfg(target_os = "linux")]
+        jobs::disconnect(sshd, clock).await;
         stdin.close().await?;
         Ok::<(), io::Error>(())
     };
@@ -522,6 +539,125 @@ async fn tunnel(
         }
     }
 }
+
+/// OpenSSH puts each login command in a new session, outside the process
+/// group supervised by swactor-process. Follow sshd's privilege-separation
+/// children only as far as the first session boundary. Hang up that job's
+/// group, not a nested session (e.g. a detached tmux server).
+#[cfg(target_os = "linux")]
+mod jobs {
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+    use super::{Duration, EngineHandle};
+
+    pub(super) struct Process {
+        pid: u32,
+        fd: OwnedFd,
+        session: u32,
+    }
+
+    impl Process {
+        pub(super) fn open(pid: u32, parent: u32) -> Option<Self> {
+            let fd = pidfd_open(Pid::from_raw(pid.try_into().ok()?)?, PidfdFlags::empty()).ok()?;
+            // comm can contain ')' and arbitrary non-UTF8 bytes.
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+            let mut fields = std::str::from_utf8(stat.rsplit(|b| *b == b')').next()?)
+                .ok()?
+                .split_ascii_whitespace();
+            let ppid = fields.nth(1)?.parse::<u32>().ok()?;
+            let session = fields.nth(1)?.parse().ok()?;
+            (ppid == parent).then_some(Self { pid, fd, session })
+        }
+
+        pub(super) fn hangup(self) -> Vec<OwnedFd> {
+            let mut jobs = Vec::new();
+            let mut servers = vec![self];
+            while let Some(server) = servers.pop() {
+                let pid = server.pid;
+                let Ok(children) =
+                    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                else {
+                    continue;
+                };
+                for child in children.split_ascii_whitespace() {
+                    let Some(child) = child.parse().ok().and_then(|id| Self::open(id, pid)) else {
+                        continue;
+                    };
+                    // Validate the parent *after* checking ppid, so even
+                    // rapid PID reuse cannot redirect a signal.
+                    if !live(&server.fd) {
+                        break;
+                    }
+                    if child.session == server.session {
+                        servers.push(child);
+                    } else if child.session == child.pid && hangup_group(&child.fd) {
+                        jobs.push(child.fd);
+                    }
+                }
+            }
+            jobs
+        }
+    }
+
+    fn live(fd: &OwnedFd) -> bool {
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
+    }
+
+    fn hangup_group(fd: &OwnedFd) -> bool {
+        // Linux 6.9 added group signalling by pidfd. Older kernels can
+        // safely signal only the session leader, never a recycled PGID.
+        const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_ulong = 1 << 2;
+        // SAFETY: the live pidfd is borrowed and siginfo may be null.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                libc::SIGHUP,
+                std::ptr::null::<libc::siginfo_t>(),
+                PIDFD_SIGNAL_PROCESS_GROUP,
+            )
+        };
+        result == 0
+            || (std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+                && pidfd_send_signal(fd, Signal::HUP).is_ok())
+    }
+
+    pub(super) async fn disconnect(sshd: &mut Option<Process>, clock: &EngineHandle) {
+        let Some(sshd) = sshd.take() else {
+            return;
+        };
+        let jobs = sshd.hangup();
+        if jobs.is_empty() {
+            return;
+        }
+        // A pidfd becomes readable on exit, but HUP means sshd reaped
+        // the job. Bound the whole wait for commands that ignore hangup.
+        let reaped = async {
+            for fd in jobs {
+                // SAFETY: moving the OwnedFd into AsyncFd keeps the same
+                // pidfd open for the entire registration.
+                let Ok(fd) = (unsafe { tokio::io::unix::AsyncFd::register(fd) }) else {
+                    continue;
+                };
+                while let Ok(mut ready) = fd.readable().await {
+                    if ready.ready().is_read_closed() {
+                        break;
+                    }
+                    ready.clear_ready();
+                }
+            }
+        };
+        let _ = clock.timeout(Duration::from_millis(250), reaped).await;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "cleanup_tests.rs"]
+mod cleanup_tests;
 
 async fn write_refusal(
     writer: &mut (impl AsyncWrite + Unpin),

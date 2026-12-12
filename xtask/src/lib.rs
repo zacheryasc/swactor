@@ -859,6 +859,7 @@ usage: cargo xtask switchboard-bundle --target TRIPLE --out DIR [--with-openssh 
   --target TRIPLE       target triple recorded in BUILD-INFO.json
   --out DIR             empty or absent bundle directory
   --with-openssh DIR    copy ssh, scp, sftp, sshd, sftp-server and a license
+                        plus sshd-session and sshd-auth when supplied
   --binary PATH         use an already-built switchboard binary
   SOURCE_DATE_EPOCH     normalized file timestamp (default 0)"
         .to_string()
@@ -1024,8 +1025,8 @@ pub fn bundle_switchboard(
         let destination = out.join("libexec").join("openssh");
         fs::create_dir_all(&destination)
             .map_err(|error| format!("create {}: {error}", destination.display()))?;
-        for (name, source) in SWITCHBOARD_BUNDLE_OPENSSH.iter().zip(files.iter()) {
-            let target = destination.join(name);
+        for source in files {
+            let target = destination.join(source.file_name().expect("OpenSSH component name"));
             fs::copy(source, &target).map_err(|error| {
                 format!("copy {} to {}: {error}", source.display(), target.display())
             })?;
@@ -1136,6 +1137,18 @@ fn validate_openssh(directory: &Path) -> Result<Vec<PathBuf>, String> {
             ));
         }
         files.push(candidate);
+    }
+    // OpenSSH 9.8 split out the session helper; 10.0 split authentication
+    // out of that helper. Never execute a potentially cross-target daemon.
+    let session = openssh_candidate(directory, "sshd-session");
+    let auth = openssh_candidate(directory, "sshd-auth");
+    if session.is_file() {
+        files.push(session);
+        if auth.is_file() {
+            files.push(auth);
+        }
+    } else if auth.is_file() {
+        return Err("--with-openssh supplied sshd-auth without sshd-session".to_string());
     }
     Ok(files)
 }

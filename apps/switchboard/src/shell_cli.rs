@@ -510,10 +510,23 @@ pub(crate) async fn await_ready(
     }
 }
 
-fn is_broken_pipe(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+/// After admission the daemon can queue Exit and close before the last
+/// input frame is written. Only the output pump can distinguish that from
+/// a real disconnect; it reports an error if Exit is missing.
+pub(crate) async fn write_input_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &Frame,
+) -> Result<()> {
+    match write_frame(writer, frame).await {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe) =>
+        {
+            std::future::pending().await
+        }
+        result => result,
+    }
 }
 
 pub(crate) async fn forward_input<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite + Unpin>(
@@ -536,16 +549,7 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite +
             let bytes = data.len();
             let frame = Frame::Stdin(data);
             let chunk = trace::record(sink, Kind::Read, Stream::Stdin, bytes, None);
-            if let Err(error) = write_frame(writer, &frame).await {
-                if is_broken_pipe(&error) {
-                    // The remote process may have exited after consuming the
-                    // command; its real exit status is authoritative. Keep the
-                    // receive half alive instead of replacing it with a local
-                    // broken-pipe error.
-                    return std::future::pending().await;
-                }
-                return Err(error);
-            }
+            write_input_frame(writer, &frame).await?;
             trace::record(sink, Kind::Sent, Stream::Stdin, bytes, Some(chunk));
             data = match frame {
                 Frame::Stdin(data) => data,
@@ -553,12 +557,7 @@ pub(crate) async fn forward_input<R: AsyncRead + Unpin + ?Sized, W: AsyncWrite +
             };
         }
         if eof {
-            if let Err(error) = write_frame(writer, &Frame::StdinClosed).await {
-                if is_broken_pipe(&error) {
-                    return std::future::pending().await;
-                }
-                return Err(error);
-            }
+            write_input_frame(writer, &Frame::StdinClosed).await?;
             trace::record(sink, Kind::Eof, Stream::Control, 0, None);
             // EOF closes only remote stdin. Output owns normal session completion.
             return std::future::pending().await;
@@ -592,7 +591,7 @@ async fn forward_terminal_events<W: AsyncWrite + Unpin>(
                 }
             };
             let chunk = trace::record(sink, Kind::Read, kind, bytes, None);
-            write_frame(writer, &frame).await?;
+            write_input_frame(writer, &frame).await?;
             trace::record(sink, Kind::Sent, kind, bytes, Some(chunk));
         }
         // Completion owns EOF, cancellation, and explicit overload errors.
@@ -816,6 +815,38 @@ mod tests {
                     expected.push(b'\n');
                 }
                 assert_eq!(bytes, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn late_stdin_close_preserves_queued_exit_but_does_not_invent_one() {
+        engine_test!({
+            for exited in [true, false] {
+                let (mut daemon, client) = tokio::io::duplex(64);
+                write_frame(&mut daemon, &Frame::Stdout(b"ran".to_vec()))
+                    .await
+                    .unwrap();
+                if exited {
+                    write_frame(&mut daemon, &Frame::Exit(127)).await.unwrap();
+                }
+                drop(daemon);
+                let (mut read, mut write) = tokio::io::split(client);
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let status = tokio::select! {
+                    biased;
+                    result = write_input_frame(&mut write, &Frame::StdinClosed) => {
+                        panic!("stdin preempted queued output: {result:?}")
+                    }
+                    result = forward_output(&mut read, &mut out, &mut err, None) => result,
+                };
+                assert_eq!(out, b"ran");
+                assert!(err.is_empty());
+                if exited {
+                    assert_eq!(status.unwrap(), 127);
+                } else {
+                    assert!(status.unwrap_err().to_string().contains("disconnected"));
+                }
             }
         });
     }

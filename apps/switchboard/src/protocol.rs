@@ -71,6 +71,11 @@ pub enum Frame {
     FeatureQuery {
         target: String,
     },
+    /// Local only. The daemon owns the node's single authenticated endpoint.
+    BridgeOpen {
+        peer: [u8; 32],
+        probe: bool,
+    },
     FeaturesReply {
         protocol: u16,
         features: u64,
@@ -404,6 +409,7 @@ fn validate_header(tag: u8, len: usize) -> Result<()> {
         33 => true,
         34 | 37 | 38 => len == 0,
         39 => (1..=256).contains(&len),
+        40 => len == 33,
         35 => len == 10,
         36 => true,
         20 | 21 => bail!("reserved shell frame tag {tag}"),
@@ -587,6 +593,14 @@ fn decode_control(tag: u8, mut body: &[u8]) -> Result<Frame> {
             );
             Frame::FeatureQuery { target }
         }
+        40 => Frame::BridgeOpen {
+            peer: field(&mut body)?,
+            probe: match body[0] {
+                0 => false,
+                1 => true,
+                _ => bail!("invalid bridge operation"),
+            },
+        },
         35 => {
             let protocol = u16::from_be_bytes(field(&mut body)?);
             let features = u64::from_be_bytes(field(&mut body)?);
@@ -974,6 +988,7 @@ fn frame_header(frame: &Frame) -> Result<[u8; 5]> {
             );
             (39, target.len())
         }
+        Frame::BridgeOpen { .. } => (40, 33),
         Frame::FeaturesReply { .. } => (35, 10),
         Frame::ShellOpenV2 {
             target,
@@ -1180,6 +1195,10 @@ fn encode_control(body: &mut Vec<u8>, frame: &Frame) {
         }
         Frame::Features | Frame::Keepalive | Frame::KeepaliveAck => {}
         Frame::FeatureQuery { target } => body.extend_from_slice(target.as_bytes()),
+        Frame::BridgeOpen { peer, probe } => {
+            body.extend_from_slice(peer);
+            body.push(u8::from(*probe));
+        }
         Frame::FeaturesReply { protocol, features } => {
             body.extend_from_slice(&protocol.to_be_bytes());
             body.extend_from_slice(&features.to_be_bytes());
@@ -1721,6 +1740,14 @@ mod tests {
                 Frame::FeatureQuery {
                     target: "member".to_owned(),
                 },
+                Frame::BridgeOpen {
+                    peer: [17; 32],
+                    probe: true,
+                },
+                Frame::BridgeOpen {
+                    peer: [31; 32],
+                    probe: false,
+                },
                 Frame::FeaturesReply {
                     protocol: 2,
                     features: 0b1111,
@@ -2027,7 +2054,7 @@ mod fuzz_tests {
 
         #[test]
         fn unknown_frame_tags_are_never_interpreted_as_commands(
-            tag in prop_oneof![20u8..=21, 40u8..=255],
+            tag in prop_oneof![20u8..=21, 41u8..=255],
             payload in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
             engine_test!({

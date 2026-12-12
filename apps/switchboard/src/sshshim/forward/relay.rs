@@ -41,22 +41,6 @@ impl Relay {
             .await
             .context("forwarding control to peer")
     }
-
-    async fn control_bytes(&self, bytes: &[u8]) -> Result<()> {
-        let mut send = self.control.lock().await;
-        send.write_all(bytes).await?;
-        Ok(())
-    }
-
-    async fn finish_control(&self) {
-        let mut send = self.control.lock().await;
-        let _ = send.finish();
-    }
-
-    async fn reset_control(&self) {
-        let mut send = self.control.lock().await;
-        let _ = send.reset(1u32.into());
-    }
 }
 
 pub(super) async fn serve(service: Arc<Service>, stream: tokio::net::UnixStream) -> Result<()> {
@@ -302,65 +286,64 @@ async fn serve_stdio(
         }
         _ => bail!("unexpected stdio forwarding readiness"),
     }
-    let mut buffer = vec![0; MAX_DATA];
-    let mut local_done = false;
-    let mut peer_done = false;
-    loop {
-        if local_done && peer_done {
-            return Ok(());
-        }
-        tokio::select! {
-            frame = mux::read(read), if !local_done => {
-                match frame? {
-                    Some(MuxFrame::Data { bytes, .. }) => {
-                        relay.control_bytes(&bytes).await?;
-                    }
-                    Some(MuxFrame::Fin { .. }) => {
-                        relay.finish_control().await;
-                        local_done = true;
-                    }
-                    Some(MuxFrame::Reset { .. }) => {
-                        relay.reset_control().await;
-                        return Ok(());
-                    }
-                    Some(MuxFrame::Close) | None => {
-                        relay.finish_control().await;
-                        local_done = true;
-                    }
-                    Some(other) => bail!("unexpected stdio forwarding frame: {other:?}"),
+    // Keep both pumps alive across opposite-direction I/O. In particular,
+    // cancelling mux::read mid-frame would discard a partial header or body.
+    let to_peer = async {
+        let mut send = relay.control.lock().await;
+        loop {
+            match mux::read(read).await? {
+                Some(MuxFrame::Data { bytes, .. }) => send.write_all(&bytes).await?,
+                Some(MuxFrame::Fin { .. }) => {
+                    send.finish()?;
+                    return Ok::<(), anyhow::Error>(());
                 }
+                Some(MuxFrame::Reset { .. } | MuxFrame::Close) | None => {
+                    let _ = send.reset(1u32.into());
+                    bail!("stdio forwarding client disconnected");
+                }
+                Some(_) => bail!("unexpected stdio forwarding frame"),
             }
-            read = recv.read(&mut buffer), if !peer_done => {
-                match read {
-                    Ok(None) | Ok(Some(0)) => {
-                        let _ = relay
-                            .send(MuxFrame::Fin {
-                                id: open.id,
-                                stream_id: 1,
-                            })
-                            .await;
-                        peer_done = true;
-                    }
-                    Ok(Some(count)) => {
-                        if !relay.send(MuxFrame::Data {
+        }
+    };
+    let from_peer = async {
+        let mut buffer = vec![0; MAX_DATA];
+        let mut write = relay.write.lock().await;
+        loop {
+            let bytes = match recv.read(&mut buffer).await {
+                Ok(None | Some(0)) => {
+                    return mux::write(
+                        &mut *write,
+                        &MuxFrame::Fin {
                             id: open.id,
                             stream_id: 1,
-                            bytes: buffer[..count].to_vec(),
-                        }).await {
-                            return Ok(());
-                        }
-                    }
-                    Err(_) => {
-                        let _ = relay
-                            .send(MuxFrame::Reset {
-                                id: open.id,
-                                stream_id: 1,
-                            })
-                            .await;
-                        return Ok(());
-                    }
+                        },
+                    )
+                    .await;
                 }
-            }
+                Ok(Some(count)) => buffer[..count].to_vec(),
+                Err(error) => {
+                    let _ = mux::write(
+                        &mut *write,
+                        &MuxFrame::Reset {
+                            id: open.id,
+                            stream_id: 1,
+                        },
+                    )
+                    .await;
+                    return Err(error.into());
+                }
+            };
+            mux::write(
+                &mut *write,
+                &MuxFrame::Data {
+                    id: open.id,
+                    stream_id: 1,
+                    bytes,
+                },
+            )
+            .await?;
         }
-    }
+    };
+    tokio::try_join!(to_peer, from_peer)?;
+    Ok(())
 }

@@ -594,6 +594,7 @@ fn delegate_directive(keyword: &str, arguments: &[String]) -> bool {
         | "streamlocalbindunlink"
         | "tunneldevice"
         | "escapechar"
+        | "macs"
         | "sessiontype" => true,
         _ => false,
     }

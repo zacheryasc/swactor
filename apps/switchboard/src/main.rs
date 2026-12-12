@@ -106,7 +106,7 @@ mod acl_tests {
         }
     }
 
-    fn endpoint_address(endpoint: &Endpoint) -> EndpointAddr {
+    pub(crate) fn endpoint_address(endpoint: &Endpoint) -> EndpointAddr {
         let mut address = EndpointAddr::new(endpoint.id());
         for mut socket in endpoint.bound_sockets() {
             if socket.ip().is_unspecified() {
@@ -1412,11 +1412,13 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
                         };
                         let conn_slot = authorization.connection_id();
                         authorization.spawn(&connection_tasks, connection.clone());
+                        let observation = driver.transport_observer().register(&connection);
                         let config = Arc::clone(&config);
                         let sessions = Arc::clone(&bridge_sessions);
                         let authority = Arc::clone(&authority);
                         let clock = clock.clone();
                         connection_tasks.spawn(async move {
+                            let _observation = observation;
                             let info = connection.alpn() == sshshim::bridge::INFO_ALPN;
                             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                                 let result = if info {
@@ -1443,6 +1445,10 @@ fn run_node(mut options: Options, lifetime: NodeLifetime, make_engine: NodeEngin
                                 match result {
                                     Ok(()) => {
                                         let _ = send.finish();
+                                    }
+                                    Err(sshshim::bridge::ServeError::Unauthorized) => {
+                                        connection.close(1u32.into(), b"admission denied");
+                                        break;
                                     }
                                     Err(error) => {
                                         eprintln!("Bridge: {error}");

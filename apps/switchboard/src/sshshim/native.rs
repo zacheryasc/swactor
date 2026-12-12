@@ -366,7 +366,7 @@ pub fn environment_from(plan: &Plan, vars: &BTreeMap<String, String>) -> Vec<(St
     selected.into_iter().collect()
 }
 
-fn allowlisted(name: &str) -> bool {
+pub(super) fn allowlisted(name: &str) -> bool {
     matches!(name, "LANG" | "TERM" | "TZ") || name.starts_with("LC_")
 }
 
@@ -485,7 +485,7 @@ async fn session_loop(
     let (frames, mut frame_rx) = mpsc::channel::<Frame>(64);
     let pump = async move {
         while let Some(frame) = frame_rx.recv().await {
-            write_frame(&mut writer, &frame).await?;
+            shell_cli::write_input_frame(&mut writer, &frame).await?;
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -494,7 +494,7 @@ async fn session_loop(
     let send = async move {
         match terminal.as_mut() {
             Some(terminal) => forward_terminal(terminal, send_frames).await,
-            None => forward_stdin(&mut tokio::io::stdin(), send_frames).await,
+            None => forward_stdin(&mut tokio::io::stdin(), send_frames, pty).await,
         }
     };
 
@@ -606,6 +606,7 @@ const DEFAULT_TERMINAL_SIZE: swactor_process::TerminalSize =
 async fn forward_stdin(
     input: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
     frames: tokio::sync::mpsc::Sender<Frame>,
+    pty: bool,
 ) -> Result<i32> {
     use tokio::io::AsyncReadExt;
 
@@ -613,7 +614,11 @@ async fn forward_stdin(
     loop {
         let count = input.read(&mut buffer).await?;
         if count == 0 {
-            let _ = frames.send(Frame::StdinClosed).await;
+            // A PTY cannot half-close: StdinClosed cancels the entire session.
+            // With forced allocation, drain the command's output and real exit.
+            if !pty {
+                let _ = frames.send(Frame::StdinClosed).await;
+            }
             return std::future::pending().await;
         }
         if frames
@@ -803,6 +808,18 @@ mod tests {
                 ("TERM".to_owned(), "xterm".to_owned()),
                 ("TZ".to_owned(), "UTC".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn git_protocol_negotiation_requires_explicit_sendenv() {
+        let vars = BTreeMap::from([("GIT_PROTOCOL".to_owned(), "version=2".to_owned())]);
+        let mut plan = plan(EffectiveHost::empty("laptop"), &[], TtyMode::Auto, name());
+        assert!(environment_from(&plan, &vars).is_empty());
+        plan.host.send_env.push("GIT_PROTOCOL".to_owned());
+        assert_eq!(
+            environment_from(&plan, &vars),
+            [("GIT_PROTOCOL".to_owned(), "version=2".to_owned())]
         );
     }
 

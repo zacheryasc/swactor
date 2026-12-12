@@ -25,6 +25,7 @@ mod config;
 mod key;
 mod peer;
 mod proxy;
+mod relay;
 mod wire;
 
 #[cfg(not(test))]
@@ -44,7 +45,6 @@ pub const SESSION_KEY_ENV: &str = "SWITCHBOARD_BRIDGE_KEY";
 #[cfg(not(test))]
 pub const ALPN: &[u8] = b"swactor/bridge/1";
 /// Enablement probe ALPN: host key + advertised accounts, no session.
-#[cfg(not(test))]
 pub const INFO_ALPN: &[u8] = b"swactor/bridge-info/1";
 
 /// §6 bridge limits. One peer daemon enforces these across every connection.
@@ -315,9 +315,11 @@ pub async fn run_proxy(args: Vec<OsString>) -> anyhow::Result<i32> {
 }
 
 #[cfg(not(test))]
-pub use peer::{serve_probe_stream, serve_stream};
+pub use peer::{ServeError, serve_probe_stream, serve_stream};
 #[cfg(not(test))]
 pub use proxy::fetch_info;
+#[cfg(not(test))]
+pub use relay::relay_local;
 
 #[cfg(test)]
 mod tests;

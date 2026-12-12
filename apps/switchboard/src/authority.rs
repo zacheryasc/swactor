@@ -120,6 +120,20 @@ struct Conn {
     open: bool,
 }
 
+impl Conn {
+    // A watcher may not have processed a revoke/regrant yet. Never start
+    // work on evidence from an earlier authorization generation.
+    fn still_authorized(&self, access: &Access) -> bool {
+        self.open
+            && !revocation_decision(
+                &self.baseline_caps,
+                self.baseline_revocation,
+                &access.snapshot(),
+                &self.peer,
+            )
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Stream {
     conn: u32,
@@ -305,6 +319,8 @@ impl Lifecycle {
         true
     }
 
+    /// Explicit peer-wide disconnect from the peering model. Closing one
+    /// production transport instead retires just its `ConnectionLease`.
     pub fn disconnect(&self, slot: u32) -> bool {
         let mut inner = self.inner.lock();
         let Some(peer) = inner.conns.get(&slot).map(|conn| conn.peer) else {
@@ -333,9 +349,8 @@ impl Lifecycle {
         let Some(state) = inner.conns.get(&conn) else {
             return false;
         };
-        if !state.open
+        if !state.still_authorized(access)
             || !stream_allowed(access, &state.peer, cap, *target == self.node)
-            || !access.is_admitted(&state.peer)
         {
             return false;
         }
@@ -379,7 +394,12 @@ impl Lifecycle {
         if stream.phase != StreamPhase::Open {
             return false;
         }
-        if !stream_allowed(access, &stream.peer, stream.cap, stream.target == self.node) {
+        let Some(conn) = inner.conns.get(&stream.conn) else {
+            return false;
+        };
+        if !conn.still_authorized(access)
+            || !stream_allowed(access, &stream.peer, stream.cap, stream.target == self.node)
+        {
             return false;
         }
         if let Some(stream) = inner.streams.get_mut(&slot) {
@@ -750,8 +770,10 @@ impl Authority {
             accepted: true,
         });
         Some(AuthorizedConnection {
-            authority: Arc::clone(self),
-            slot,
+            lease: ConnectionLease {
+                authority: Arc::clone(self),
+                slot,
+            },
             access,
         })
     }
@@ -793,7 +815,7 @@ impl Authority {
             target: *target.as_bytes(),
             accepted,
         });
-        accepted.then_some(StreamLease {
+        accepted.then(|| StreamLease {
             authority: Arc::clone(self),
             slot,
         })
@@ -858,7 +880,7 @@ impl Authority {
             target: *target.as_bytes(),
             accepted,
         });
-        accepted.then_some(SessionLease {
+        accepted.then(|| SessionLease {
             authority: Arc::clone(self),
             slot,
         })
@@ -919,24 +941,52 @@ impl Authority {
     }
 }
 
+/// Owned by the accepted connection, then by its watcher. Cancellation of
+/// either before completion must also release the transport's slot.
+struct ConnectionLease {
+    authority: Arc<Authority>,
+    slot: u32,
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        let mut inner = self.authority.lifecycle.inner.lock();
+        let Some(conn) = inner.conns.remove(&self.slot) else {
+            return;
+        };
+        for stream in inner.streams.values_mut() {
+            if stream.conn == self.slot && stream.phase == StreamPhase::Open {
+                stream.phase = StreamPhase::Cancelled;
+            }
+        }
+        // The model's disconnect is peer-wide. Only the last transport's
+        // departure represents that event; siblings retain their own watchers.
+        if !inner.conns.values().any(|other| other.peer == conn.peer) {
+            self.authority
+                .trace()
+                .record(AuthorityEvent::Disconnect { slot: self.slot });
+        }
+    }
+}
+
 /// A production connection guard: the real ACL watcher plus the lifecycle
 /// slot it was accepted under.
 pub struct AuthorizedConnection {
-    authority: Arc<Authority>,
-    slot: u32,
+    lease: ConnectionLease,
     access: ConnectionAuthorization,
 }
 
 impl AuthorizedConnection {
     pub fn connection_id(&self) -> u32 {
-        self.slot
+        self.lease.slot
     }
 
     pub fn peer(&self) -> PublicKey {
-        self.authority
+        self.lease
+            .authority
             .lifecycle
-            .connection(self.slot)
-            .map_or(self.authority.node, |conn| conn.peer)
+            .connection(self.lease.slot)
+            .map_or(self.lease.authority.node, |conn| conn.peer)
     }
 
     /// Spawn the revocation watcher and close the lifecycle slot when the
@@ -946,11 +996,9 @@ impl AuthorizedConnection {
         tasks: &swactor_engine::TaskSpawner,
         connection: iroh::endpoint::Connection,
     ) {
-        let authority = self.authority;
-        let slot = self.slot;
-        self.access.spawn_with(tasks, connection, move || {
-            authority.disconnect(slot);
-        });
+        let lease = self.lease;
+        self.access
+            .spawn_with(tasks, connection, move || drop(lease));
     }
 }
 
@@ -976,7 +1024,12 @@ impl StreamLease {
 
 impl Drop for StreamLease {
     fn drop(&mut self) {
-        self.authority.cancel_stream(self.slot);
+        self.authority
+            .lifecycle
+            .inner
+            .lock()
+            .streams
+            .remove(&self.slot);
     }
 }
 
@@ -1002,13 +1055,92 @@ impl SessionLease {
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        self.authority.cancel_session(self.slot);
+        let mut inner = self.authority.lifecycle.inner.lock();
+        if inner.sessions.remove(&self.slot).is_some_and(|session| {
+            matches!(session.phase, SessionPhase::Fresh | SessionPhase::Live)
+        }) {
+            self.authority
+                .trace()
+                .record(AuthorityEvent::CancelSession { slot: self.slot });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_churn_preserves_sibling_streams_and_releases_leases() {
+        let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let peer = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let authority = Arc::new(Authority::from_access(Access::in_memory(
+            node,
+            [(peer, BTreeSet::from([Capability::Shell]))],
+        )));
+        let connection = authority.authorize_connection(&peer, None).unwrap();
+        let slot = connection.connection_id();
+        let mut active = Vec::new();
+        for _ in 0..256 {
+            let sibling = authority.authorize_connection(&peer, None).unwrap();
+            let pending = authority
+                .begin_stream(sibling.connection_id(), Capability::Shell, &node)
+                .unwrap();
+            let stream = authority
+                .begin_stream(slot, Capability::Shell, &node)
+                .unwrap();
+            drop(sibling);
+            assert!(!pending.start());
+            assert!(stream.start());
+            active.push(stream);
+            assert!(
+                authority
+                    .begin_stream(slot, Capability::Copy, &node)
+                    .is_none()
+            );
+            let session = authority
+                .begin_session(peer, Capability::Shell, &node)
+                .unwrap();
+            assert!(session.control());
+        }
+        assert!(active.iter().all(StreamLease::effect));
+        drop(active);
+        drop(connection);
+        assert!(authority.lifecycle().connections().is_empty());
+        assert!(authority.lifecycle().streams().is_empty());
+        assert!(authority.lifecycle().sessions().is_empty());
+    }
+
+    #[test]
+    fn delayed_watcher_cannot_reauthorize_a_revoked_connection() {
+        let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let peer = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let caps = BTreeSet::from([Capability::Shell]);
+        let authority = Arc::new(Authority::from_access(Access::in_memory(
+            node,
+            [(peer, caps.clone())],
+        )));
+        let old = authority.authorize_connection(&peer, None).unwrap();
+        let pending = authority
+            .begin_stream(old.connection_id(), Capability::Shell, &node)
+            .unwrap();
+        authority.access().revoke(peer, None).unwrap();
+        authority.access().grant(peer, Some(caps), None).unwrap();
+        let fresh = authority.authorize_connection(&peer, None).unwrap();
+        assert!(!pending.start());
+        assert!(
+            authority
+                .begin_stream(old.connection_id(), Capability::Shell, &node)
+                .is_none()
+        );
+        drop(old);
+        assert!(
+            authority
+                .begin_stream(fresh.connection_id(), Capability::Shell, &node)
+                .unwrap()
+                .start()
+        );
+    }
 
     #[test]
     fn effect_requires_grant_active_phase_and_target() {

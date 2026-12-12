@@ -732,7 +732,6 @@ where
         }
     }
     let stream_id = 1u64;
-    let mut events = session.streams.register(stream_id);
     let to_peer = async {
         let mut buffer = vec![0; MAX_DATA];
         loop {
@@ -755,51 +754,32 @@ where
                 .await?;
         }
     };
+    // Stdio owns this mux. Consume frames in order: the relay may close
+    // immediately after FIN, even while stdout is still backpressured.
     let from_peer = async {
-        while let Some(event) = events.recv().await {
-            match event {
-                StreamEvent::Data(bytes) => output.write_all(&bytes).await?,
-                StreamEvent::Fin => {
+        let mut read = session.read.lock().await;
+        loop {
+            match mux::read(&mut *read).await? {
+                Some(MuxFrame::Data {
+                    id,
+                    stream_id: stream,
+                    bytes,
+                }) if id == plan.open.id && stream == stream_id => output.write_all(&bytes).await?,
+                Some(MuxFrame::Fin {
+                    id,
+                    stream_id: stream,
+                }) if id == plan.open.id && stream == stream_id => {
                     output.flush().await?;
                     return Ok::<(), anyhow::Error>(());
                 }
-                StreamEvent::Reset => bail!("stdio forwarding reset"),
+                Some(MuxFrame::Reset { .. }) => bail!("stdio forwarding reset"),
+                Some(MuxFrame::Error { code, .. }) => bail!("stdio forwarding failed ({code:?})"),
+                Some(MuxFrame::Close) | None => bail!("stdio forwarding closed"),
+                Some(_) => bail!("unexpected stdio forwarding frame"),
             }
         }
-        bail!("stdio forwarding closed")
     };
-    tokio::pin!(to_peer, from_peer);
-    let mut to_done = false;
-    let mut from_done = false;
-    while !(to_done && from_done) {
-        tokio::select! {
-            event = session.next_event(), if !from_done => {
-                match event {
-                    Some(ControlEvent::Close) | None => bail!("forwarding session closed"),
-                    Some(ControlEvent::Error { id, code, .. }) if id == plan.open.id => {
-                        bail!("stdio forwarding failed ({code:?})")
-                    }
-                    _ => {}
-                }
-            }
-            result = &mut from_peer, if !from_done => {
-                result?;
-                from_done = true;
-            }
-            result = &mut to_peer, if !to_done => {
-                if let Err(error) = result {
-                    let _ = session
-                        .send(MuxFrame::Reset {
-                            id: plan.open.id,
-                            stream_id,
-                        })
-                        .await;
-                    return Err(error);
-                }
-                to_done = true;
-            }
-        }
-    }
+    tokio::try_join!(to_peer, from_peer)?;
     Ok(())
 }
 
@@ -1225,87 +1205,106 @@ mod tests {
     #[test]
     fn stdio_forward_is_byte_exact_in_both_directions() {
         engine_test!({
-            use tokio::io::AsyncReadExt;
+            check_stdio_forward(false).await;
+        });
+    }
 
-            let (directory, path) = private_dir("stdio");
-            let listener = mux::local::Listener::bind(&path).unwrap();
-            let open = ForwardOpen {
-                id: 1,
-                direction: Direction::Stdio,
-                listener: Listener::None,
-                dial: Dial::Tcp {
-                    host: "127.0.0.1".to_owned(),
-                    port: 9,
+    #[cfg(unix)]
+    #[test]
+    fn stdio_drains_reply_when_relay_closes_immediately_after_fin() {
+        engine_test!({
+            check_stdio_forward(true).await;
+        });
+    }
+
+    #[cfg(unix)]
+    async fn check_stdio_forward(input_first: bool) {
+        use tokio::io::AsyncReadExt;
+
+        let (directory, path) = private_dir(if input_first { "stdio-fin" } else { "stdio" });
+        let listener = mux::local::Listener::bind(&path).unwrap();
+        let open = ForwardOpen {
+            id: 1,
+            direction: Direction::Stdio,
+            listener: Listener::None,
+            dial: Dial::Tcp {
+                host: "127.0.0.1".to_owned(),
+                port: 9,
+            },
+            family: Family::Any,
+        };
+        let stdio = StdioPlan { open: open.clone() };
+        let target = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
+        let (mut input_writer, mut input_reader) = tokio::io::duplex(64);
+        let (mut output_writer, mut output_reader) = tokio::io::duplex(2);
+
+        let daemon = async {
+            let mut local = listener.accept().await.unwrap();
+            let hello = mux::read(&mut local).await.unwrap().unwrap();
+            assert!(matches!(hello, MuxFrame::Hello { .. }));
+            assert_eq!(
+                mux::read(&mut local).await.unwrap().unwrap(),
+                MuxFrame::Open(open.clone())
+            );
+            mux::write(
+                &mut local,
+                &MuxFrame::Ready {
+                    id: open.id,
+                    bound: None,
                 },
-                family: Family::Any,
-            };
-            let stdio = StdioPlan { open: open.clone() };
-            let target = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
-            let (mut input_writer, mut input_reader) = tokio::io::duplex(64);
-            let (mut output_writer, mut output_reader) = tokio::io::duplex(64);
-
-            let daemon = async {
-                let mut local = listener.accept().await.unwrap();
-                let hello = mux::read(&mut local).await.unwrap().unwrap();
-                assert!(matches!(hello, MuxFrame::Hello { .. }));
-                assert_eq!(
-                    mux::read(&mut local).await.unwrap().unwrap(),
-                    MuxFrame::Open(open.clone())
-                );
-                mux::write(
-                    &mut local,
-                    &MuxFrame::Ready {
-                        id: open.id,
-                        bound: None,
-                    },
-                )
-                .await
-                .unwrap();
-                mux::write(
-                    &mut local,
-                    &MuxFrame::Data {
+            )
+            .await
+            .unwrap();
+            let send_reply = |mut local: tokio::net::UnixStream| async move {
+                for frame in [
+                    MuxFrame::Data {
                         id: open.id,
                         stream_id: 1,
                         bytes: b"world".to_vec(),
                     },
-                )
-                .await
-                .unwrap();
-                mux::write(
-                    &mut local,
-                    &MuxFrame::Fin {
+                    MuxFrame::Fin {
                         id: open.id,
                         stream_id: 1,
                     },
-                )
-                .await
-                .unwrap();
-                input_writer.write_all(b"hello").await.unwrap();
-                input_writer.shutdown().await.unwrap();
-                let data = match mux::read(&mut local).await.unwrap().unwrap() {
-                    MuxFrame::Data { bytes, .. } => bytes,
-                    other => panic!("unexpected frame {other:?}"),
-                };
-                assert_eq!(data, b"hello");
-                loop {
-                    match mux::read(&mut local).await.unwrap().unwrap() {
-                        MuxFrame::Fin { .. } => break,
-                        MuxFrame::Data { .. } => {}
-                        other => panic!("unexpected frame {other:?}"),
-                    }
+                ] {
+                    mux::write(&mut local, &frame).await.unwrap();
                 }
-                let mut received = [0; 5];
-                output_reader.read_exact(&mut received).await.unwrap();
-                assert_eq!(&received, b"world");
-                let _ = mux::write(&mut local, &MuxFrame::Close).await;
+                local
             };
-            let (result, ()) = tokio::join!(
-                stdio_forward(&stdio, target, &path, &mut input_reader, &mut output_writer,),
-                daemon
-            );
-            result.unwrap();
-            let _ = std::fs::remove_dir_all(&directory);
-        });
+            if !input_first {
+                local = send_reply(local).await;
+            }
+            input_writer.write_all(b"hello").await.unwrap();
+            input_writer.shutdown().await.unwrap();
+            let data = match mux::read(&mut local).await.unwrap().unwrap() {
+                MuxFrame::Data { bytes, .. } => bytes,
+                other => panic!("unexpected frame {other:?}"),
+            };
+            assert_eq!(data, b"hello");
+            loop {
+                match mux::read(&mut local).await.unwrap().unwrap() {
+                    MuxFrame::Fin { .. } => break,
+                    MuxFrame::Data { .. } => {}
+                    other => panic!("unexpected frame {other:?}"),
+                }
+            }
+            if input_first {
+                local = send_reply(local).await;
+            }
+            drop(local);
+            let mut received = Vec::new();
+            output_reader.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"world");
+        };
+        let client = async {
+            let result =
+                stdio_forward(&stdio, target, &path, &mut input_reader, &mut output_writer).await;
+            drop(output_writer);
+            result
+        };
+        let (result, ()) = tokio::join!(client, daemon);
+        result.unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[cfg(unix)]

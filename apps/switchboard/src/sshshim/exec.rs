@@ -3,8 +3,8 @@
 //!
 //! Delegated calls inherit stdio and the environment, keep the original argv
 //! (plus the prefix the bridge requires), print no banner, and return the
-//! client's status. On Unix the shim is replaced rather than kept in the
-//! process tree; elsewhere it spawns and waits.
+//! client's status. On Unix only bridged SFTP needs a waiter,
+//! because an interrupted transfer can otherwise report success.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -34,7 +34,7 @@ pub fn run_direct(plan: &Plan) -> Result<i32> {
 /// changing the executable that runs. A missing or unusable binary is the
 /// spec's hard failure (255); it never falls back to another tier.
 pub fn exec_program_as(program: &Path, argv0: Option<&OsStr>, argv: &[OsString]) -> Result<i32> {
-    exec_program_as_with_env(program, argv0, argv, &[])
+    exec_program_as_with_env(program, argv0, argv, &[], super::Tier::Direct)
 }
 
 /// Same replacement contract, with explicit child environment entries layered
@@ -44,6 +44,7 @@ pub fn exec_program_as_with_env(
     argv0: Option<&OsStr>,
     argv: &[OsString],
     extra_env: &[(OsString, OsString)],
+    tier: super::Tier,
 ) -> Result<i32> {
     if openssh::is_self_path(program) {
         return Ok(hard_failure(
@@ -56,6 +57,15 @@ pub fn exec_program_as_with_env(
         use std::os::unix::process::CommandExt;
 
         let mut command = command(program, argv0, argv, extra_env);
+        if tier == super::Tier::Bridged && role_from_argv0(argv0, program) == super::Role::Sftp {
+            return Ok(match wait_for_sftp(&mut command) {
+                Ok(status) => status,
+                Err(error) => {
+                    eprintln!("sftp: {error}");
+                    HARD_FAILURE_EXIT
+                }
+            });
+        }
         // `exec` only returns when the image could not be replaced; a status
         // observed here is always a local failure, not the SSH client's.
         let error = command.exec();
@@ -70,7 +80,46 @@ pub fn exec_program_as_with_env(
     }
     #[cfg(not(unix))]
     {
+        let _ = tier;
         spawn_wait_with_env(program, argv0, argv, extra_env)
+    }
+}
+
+/// OpenSSH can return zero after SIGINT during `put`. A group interrupt can
+/// instead close the SSH transport first, yielding SIGPIPE or a transport
+/// error. Report the same transfer failure in all three cases.
+#[cfg(unix)]
+fn wait_for_sftp(command: &mut Command) -> std::io::Result<i32> {
+    use std::os::unix::process::ExitStatusExt;
+
+    use libc::{SIGCHLD, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM};
+    use signal_hook::iterator::Signals;
+
+    // Subscribe before spawn so even an immediate interrupt or exit wakes us.
+    // Keep the foreground process group and terminal ownership unchanged.
+    let mut signals = Signals::new([SIGINT, SIGHUP, SIGTERM, SIGQUIT, SIGCHLD])?;
+    let mut child = swactor_process::command_spawn(command)?;
+    let mut interrupted = false;
+    loop {
+        for signal in signals.wait() {
+            if signal != SIGCHLD {
+                interrupted |= signal == SIGINT;
+                // A caller may signal only the shim. Forward to the client,
+                // never the caller's process group. The child has not been
+                // reaped yet, so its PID cannot have been reused.
+                unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+            }
+        }
+        if let Some(status) = swactor_process::child_try_wait(&mut child)? {
+            // SIGINT can arrive between draining the wakeup and reaping.
+            if interrupted
+                || signals.pending().any(|s| s == SIGINT)
+                || status.signal() == Some(SIGPIPE)
+            {
+                return Ok(1);
+            }
+            return Ok(status_code(status));
+        }
     }
 }
 
@@ -117,7 +166,6 @@ fn command(
     command
 }
 
-#[cfg(any(not(unix), test))]
 pub fn status_code(status: std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
@@ -286,6 +334,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status, 143);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridged_sftp_reports_interrupted_transfers() {
+        use std::os::unix::process::CommandExt;
+
+        // Install process-wide handlers only in an isolated test subprocess.
+        const CASE: &str = "SWITCHBOARD_TEST_SFTP_CASE";
+        let cases = [
+            ("exit 0", 0),
+            ("exit 7", 7),
+            (r#"trap 'exit 0' INT; kill -INT "$SHIM_PID"; exit 0"#, 1),
+            ("trap '' INT; kill -INT 0; exit 255", 1),
+            ("trap '' INT; kill -INT 0; kill -PIPE $$", 1),
+        ];
+        if let Ok(index) = std::env::var(CASE) {
+            let script = cases[index.parse::<usize>().unwrap()].0;
+            let pid = std::process::id();
+            assert_eq!(unsafe { libc::getpgrp() }, pid as libc::pid_t);
+            let status = exec_program_as_with_env(
+                Path::new("/bin/sh"),
+                Some(OsStr::new("sftp")),
+                &[OsString::from("-c"), script.into()],
+                &[(OsString::from("SHIM_PID"), pid.to_string().into())],
+                super::super::Tier::Bridged,
+            )
+            .unwrap();
+            std::process::exit(status);
+        }
+
+        for (index, (script, expected)) in cases.into_iter().enumerate() {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .process_group(0)
+                .arg("bridged_sftp_reports_interrupted_transfers")
+                .env(CASE, index.to_string());
+            let status = swactor_process::command_status(&mut command).unwrap();
+            assert_eq!(status.code(), Some(expected), "{script}");
+        }
     }
 
     #[test]

@@ -1405,6 +1405,7 @@ pub(super) fn from_protocol(frame: Frame) -> Value {
         // network shell model.
         Frame::Admin(_) | Frame::AdminResult(_) => Value::Error("local admin frame".to_owned()),
         Frame::FeatureQuery { .. } => Value::Error("local feature query".to_owned()),
+        Frame::BridgeOpen { .. } => Value::Error("local bridge open".to_owned()),
         Frame::Features => Value::Features,
         Frame::FeaturesReply { protocol, features } => Value::FeaturesReply { protocol, features },
         Frame::ShellOpenV2 {
