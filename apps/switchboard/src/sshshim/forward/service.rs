@@ -180,6 +180,7 @@ impl Service {
         if let Some(authorization) = authorization {
             authorization.spawn(&self.tasks, connection.clone());
         }
+        let _observation = self.driver.transport_observer().register(&connection);
         let session_lease = self.begin_session(peer)?;
         if let Some(lease) = &session_lease {
             let _ = lease.effect();
@@ -188,6 +189,13 @@ impl Service {
             .accept_bi()
             .await
             .context("accept forwarding control stream")?;
+        // The relay opens the control stream and every data stream (even
+        // for -R). Keep one extra slot so StreamBudget can reset excess
+        // opens rather than leaving the relay blocked on QUIC credit.
+        // noq batches credit updates until more than 1/8 of the window
+        // is freed, so size the remaining 7/8 for all of these streams.
+        let slots = u32::try_from(self.limits.max_streams)? + 2;
+        connection.set_max_concurrent_bi_streams((slots + slots / 7).into());
         let session = Session::new(&self);
         let stdio = self
             .serve_control(&peer, &connection, conn_slot, session, (send, recv))

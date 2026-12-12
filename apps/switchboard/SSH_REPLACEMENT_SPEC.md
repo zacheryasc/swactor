@@ -201,7 +201,7 @@ capability.
 | B5 | Exit/signal | `Shell.Open` | 1 | Match OpenSSH where observable |
 | B6 | Resize, Ctrl-C | `Shell.Open` | 1 | PTY control |
 | B7 | `LANG`, `LC_*`, `TERM`, `TZ` | env | 1 | Allowlist |
-| B8 | `SendEnv`, `SetEnv` | env | 1 | Unlisted vars delegate |
+| B8 | `SendEnv`, `SetEnv` | env | 1 | B7 plus explicitly requested `GIT_PROTOCOL` for Git negotiation. Unlisted vars delegate. |
 | B9 | `ConnectionAttempts`, `ConnectTimeout` | dial | 1 | |
 | B10 | `ServerAliveInterval` | keepalive | 2 | |
 | B11 | `BatchMode` | no prompt | 1 | |

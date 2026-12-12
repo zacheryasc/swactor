@@ -100,6 +100,13 @@ fn inode(path: &Path) -> u64 {
 fn user_install_round_trip_keeps_ssh_state_and_foreign_files() {
     let environment = Home::new();
     let source = fixture_bundle(&environment.root(), Some(Path::new(BIN)));
+    let helpers = ["sshd-session", "sshd-auth"];
+    fs::create_dir_all(source.join("libexec/openssh")).unwrap();
+    for name in helpers {
+        let path = source.join("libexec/openssh").join(name);
+        fs::write(&path, name).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let ssh_dir = environment.home.join(".ssh");
     let ssh_directory_before = fs::metadata(&ssh_dir).unwrap().modified().unwrap();
     let ssh_before = ssh_snapshot(&ssh_dir);
@@ -126,6 +133,11 @@ fn user_install_round_trip_keeps_ssh_state_and_foreign_files() {
         "{stdout}"
     );
     assert!(root.join("share/sshd_config.template").is_file());
+    for name in helpers {
+        let path = root.join("libexec/openssh").join(name);
+        assert_eq!(fs::read_to_string(&path).unwrap(), name);
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o755);
+    }
     assert!(root.join("licenses/OpenSSH-LICENSE").is_file());
     assert!(root.join("BUILD-INFO.json").is_file());
     let binary = root.join("bin/switchboard");

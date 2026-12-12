@@ -135,7 +135,7 @@ pub fn ensure_host_key(state: &Path) -> Result<HostKey, KeyError> {
             let encoded =
                 encode_private_key(&keypair.secret_bytes(), &public, "switchboard-bridge-host");
             let armored = armor_private_key(&encoded);
-            match write_new_private(&path, armored.as_bytes()) {
+            match publish_new(&directory, &path, armored.as_bytes()) {
                 Ok(()) => public,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     parse_private_key(&fs::read(&path)?)?.0
@@ -147,8 +147,11 @@ pub fn ensure_host_key(state: &Path) -> Result<HostKey, KeyError> {
     };
     let blob = public_blob(&public);
     let line = public_line(&blob);
-    if fs::symlink_metadata(&public_path).is_err() {
-        write_new(&public_path, format!("{line}\n").as_bytes())?;
+    if !public_path.try_exists()?
+        && let Err(error) = publish_new(&directory, &public_path, format!("{line}\n").as_bytes())
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error.into());
     }
     Ok(HostKey {
         path,
@@ -581,16 +584,14 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn write_new(path: &Path, text: &[u8]) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(text)
+// Concurrent first-use probes must see either no host key or a complete key.
+// The losing creator reads the winner's key and never overwrites it.
+fn publish_new(directory: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {

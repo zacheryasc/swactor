@@ -163,7 +163,7 @@ pub fn registry() -> &'static [Capability] {
             [Session, Config],
             Shell,
             One,
-            "SendEnv/SetEnv; unlisted variables delegate"
+            "SendEnv/SetEnv; GIT_PROTOCOL by explicit request; unlisted variables delegate"
         ),
         row!(
             "B9",
@@ -646,6 +646,16 @@ pub fn scan_with(
             }
             if send_env_configured(parsed, host) {
                 required.insert("B8");
+                // A SendEnv pattern must be confined to the allowlist even
+                // when no matching variable exists in the current process.
+                if host
+                    .send_env
+                    .iter()
+                    .chain(host.set_env.iter().map(|(name, _)| name))
+                    .any(|name| name != "GIT_PROTOCOL" && !super::native::allowlisted(name))
+                {
+                    required.insert(UNKNOWN);
+                }
             }
         }
         if timeout_configured(parsed, host) {

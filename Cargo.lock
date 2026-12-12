@@ -4172,6 +4172,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "swactor",
  "swactor-engine",
  "swactor-machine",
@@ -4243,6 +4244,7 @@ dependencies = [
  "anyhow",
  "iroh",
  "libc",
+ "signal-hook",
  "swactor-process",
  "tempfile",
 ]

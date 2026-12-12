@@ -5,6 +5,34 @@ bootstrap/identity setup and the [behavior contract](SWITCHBOARD_SPEC.md) for
 observable acceptance rules. Use disposable identities and isolated infrastructure,
 not live node keys or fleet state. Cross-compilation is not runtime proof.
 
+## Live SSH replacement qualification
+
+Run the [SSH contract](SSH_REPLACEMENT_SPEC.md) matrix on a disposable Linux
+x86-64 Docker host, from the repository root. Supply a trusted pre-shim
+Switchboard executable (reference revision `024eefb`) for mixed-version tests.
+The host needs Python 3.11+, Docker, the workspace toolchain, working nested
+user/PID/network namespaces, `netem`, and space for a fresh distribution build.
+
+```sh
+python3 apps/switchboard/verification/ssh/qualify.py \
+  --prior /path/to/pre-shim/switchboard --out target/ssh-live
+```
+
+Use a new output directory each time. The runner builds the Debian fixture
+image, debug and stripped binaries, a private relay and two independent
+bundles. Each job runs with `--network none`, disposable accounts, and no
+host mounts. The fixture relaxes Docker's seccomp, AppArmor and system path
+restrictions for nested Bubblewrap; network jobs also need `NET_ADMIN` inside
+their isolated network. Run only trusted builds. `--jobs` controls parallelism.
+
+`ledger.json` covers every row in [the matrix](verification/ssh/matrix.tsv).
+Inspect the corresponding job logs for evidence. Exit 0 requires every
+applicable row to pass; 1 means failed, blocked or unverified rows; 2 means
+missing evidence or job errors. A Linux lab does not qualify physical WANs,
+mobile networks, desktop clients or other operating systems. A command
+working over the relay is not proof of direct UDP. This release check runs
+separately from `cargo xtask ci`.
+
 ## Reliability and isolated fleet tests
 
 ```sh

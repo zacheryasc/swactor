@@ -487,8 +487,8 @@ impl Service {
                 // its production trace. This frame-level re-check is the
                 // declared abstraction in PRODUCTION_MAPPING.md.
                 if !authority::stream_allowed(&self.access, &peer, Capability::Telemetry, true) {
-                    #[cfg(not(test))]
-                    connection.close(1u32.into(), b"unauthorized: telemetry capability required");
+                    // Reject this auxiliary stream without cancelling unrelated
+                    // authorized sessions on the same shell connection.
                     return Ok(());
                 }
                 if let Some(lease) = stream_lease.as_ref() {
@@ -867,7 +867,7 @@ impl Service {
 
     #[cfg(not(test))]
     async fn local_session(&self, mut stream: LocalStream) -> Result<()> {
-        let mut raw_download = false;
+        let mut raw_response = false;
         let result = async {
             let mut described = false;
             let mut request = loop {
@@ -888,6 +888,14 @@ impl Service {
                     }
                     Frame::Features => {
                         write_frame(&mut stream, &features_reply()).await?;
+                    }
+                    Frame::BridgeOpen { peer, probe } => {
+                        let peer = PublicKey::from_bytes(&peer)?;
+                        let address = self.dial_address(peer, Family::Any).await?;
+                        raw_response = true;
+                        return crate::sshshim::bridge::relay_local(
+                            &self.driver, &self.clock, address, probe, &mut stream,
+                        ).await;
                     }
                     Frame::FeatureQuery { target } => {
                         let reply = async {
@@ -959,7 +967,7 @@ impl Service {
                         *target = peer.to_string();
                         let (_transport, mut wire) = self.open_session(peer).await?;
                         return crate::file_copy::relay(
-                            &mut stream, &mut wire.recv, &mut wire.send, request, &mut raw_download, &self.clock,
+                            &mut stream, &mut wire.recv, &mut wire.send, request, &mut raw_response, &self.clock,
                         ).await;
                     }
                     request @ (Frame::Open { .. }
@@ -1069,9 +1077,8 @@ impl Service {
         }
         .await;
         if let Err(error) = result {
-            if raw_download {
-                // Closing the local stream before CopyDone discards the temp;
-                // a framed error inserted here could be mistaken for file data.
+            if raw_response {
+                // Never inject shell frames into raw file or SSH bytes.
                 return Err(error);
             }
             write_frame(&mut stream, &error_frame(error)).await?;
@@ -1285,7 +1292,7 @@ pub(crate) fn shell_spec(shell: &str, terminal: bool) -> ProcessSpec {
             ]
         }
     } else if terminal {
-        &["-i"]
+        &["-l", "-i"]
     } else {
         &[]
     };
@@ -3157,7 +3164,7 @@ mod tests {
     #[test]
     fn unknown_frame_is_a_protocol_error() {
         run!(|service| async move {
-            let bytes = [40u8, 0, 0, 0, 0];
+            let bytes = [u8::MAX, 0, 0, 0, 0];
             let mut input = bytes.as_slice();
             let mut output = Vec::new();
             let error = service
@@ -3165,7 +3172,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                format!("{error:#}").contains("unknown shell frame 40"),
+                format!("{error:#}").contains("unknown shell frame 255"),
                 "{error:#}"
             );
             assert!(output.is_empty());

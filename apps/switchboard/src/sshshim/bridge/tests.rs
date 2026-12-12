@@ -235,6 +235,32 @@ fn known_hosts_pins_once_and_rejects_a_different_key() {
 }
 
 #[test]
+fn proxy_delivers_binary_packets_before_the_peer_closes() {
+    engine_test!({
+        let (mut ssh, client) = tokio::io::duplex(64);
+        let (mut input, output) = tokio::io::split(client);
+        let mut output = tokio::io::BufWriter::new(output);
+        let (mut peer, bridge) = tokio::io::duplex(64);
+        let (mut recv, mut send) = tokio::io::split(bridge);
+        let exchange = async {
+            peer.write_all(b"\x00\x14\xff").await.unwrap();
+            let mut packet = [0; 3];
+            ssh.read_exact(&mut packet).await.unwrap();
+            assert_eq!(&packet, b"\x00\x14\xff");
+            ssh.write_all(b"\x00\x15\xfe").await.unwrap();
+            peer.read_exact(&mut packet).await.unwrap();
+            assert_eq!(&packet, b"\x00\x15\xfe");
+            peer.shutdown().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            pump(&mut input, &mut output, &mut send, &mut recv),
+            exchange
+        );
+        result.unwrap();
+    });
+}
+
+#[test]
 fn proxy_failures_are_hard() {
     assert_eq!(
         Failure::Denied("no".to_owned()).exit_code(),

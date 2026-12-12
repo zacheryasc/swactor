@@ -297,6 +297,13 @@ fn transport_close_retires_the_authority_slot() {
                 .connection(slot)
                 .is_some_and(|conn| conn.open)
         );
+        // A bridge probe can finish while another transport from the same
+        // peer is between opening and starting its first shell stream.
+        let sibling = authority.authorize_connection(&peer, None).unwrap();
+        let node = authority.node();
+        let shell = authority
+            .begin_stream(sibling.connection_id(), Capability::Shell, &node)
+            .unwrap();
         client_conn.close(0u32.into(), b"test close");
         while authority
             .lifecycle()
@@ -305,6 +312,13 @@ fn transport_close_retires_the_authority_slot() {
         {
             tokio::task::yield_now().await;
         }
+        assert!(shell.start());
+        assert!(shell.effect());
+        assert!(
+            authority
+                .begin_stream(sibling.connection_id(), Capability::Shell, &node)
+                .is_some()
+        );
         client.close().await;
         server.close().await;
     });

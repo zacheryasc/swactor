@@ -3,7 +3,7 @@
 //!
 //! The original invocation is preserved byte for byte. Bridge selections are
 //! prepended as `-o` options before the destination (and therefore before
-//! scp/sftp operands), and the process is replaced exactly as tier 3.
+//! scp/sftp operands). Bridged SFTP also monitors transfer interruptions.
 //! Transfer `-S` and `ProxyCommand` are caller transports, never wrappers.
 
 use std::ffi::{OsStr, OsString};
@@ -64,6 +64,7 @@ pub fn run_bridged(plan: &mut Plan, offer: bridge::Offer) -> Result<i32> {
         Some(OsStr::new(plan.role.program())),
         &argv[1..],
         &env,
+        plan.tier,
     )
 }
 

@@ -23,7 +23,181 @@ class Allowance:
     purpose: str
 
 
+# Isolated SSH qualification uses real clocks for process, network and PTY
+# observations. Keep each path/caller/callee budget explicit, like production.
+SSH_FIXTURE_ALLOWANCES = tuple(
+    Allowance(f"apps/switchboard/verification/ssh/{file}", caller, callee, count, purpose)
+    for file, purpose, sites in (
+        ("D.py", "installation and bundled client/server lifecycle", (
+            ("cmd", "lab.run", 1),
+            ("cmd", "subprocess.run", 1),
+            ("servers", "time.sleep", 1),
+            ("shim_paths", "cmd", 2),
+        )),
+        ("F.py", "forwarding readiness, byte exchange and teardown", (
+            ("dial", "s.settimeout", 1),
+            ("dial", "time.sleep", 1),
+            ("finish", "p.wait", 2),
+            ("listener", "s.settimeout", 1),
+            ("main", "d.settimeout", 3),
+            ("main", "dns.settimeout", 3),
+            ("main", "lab.relay.wait", 1),
+            ("main", "p.wait", 4),
+            ("main", "time.sleep", 1),
+            ("pair", "d.settimeout", 1),
+            ("release", "time.sleep", 1),
+        )),
+        ("L.py", "listener capacity, deadlines and idle-session observation", (
+            ("<module>", "c.settimeout", 1),
+            ("<module>", "p.wait", 2),
+            ("<module>", "time.sleep", 9),
+            ("Fixture.startnode", "time.sleep", 1),
+            ("bridge", "p.communicate", 1),
+            ("bridge", "p.wait", 2),
+            ("bridge", "time.sleep", 4),
+            ("bridge.excess", "p.communicate", 1),
+            ("churn", "p.wait", 1),
+            ("churn", "time.sleep", 1),
+            ("dial", "p.wait", 1),
+            ("dial.release", "c.settimeout", 1),
+            ("dial.release", "s.settimeout", 1),
+            ("dial.release", "time.sleep", 1),
+            ("finish", "p.communicate", 1),
+            ("forwards", "time.sleep", 1),
+            ("idle", "time.sleep", 2),
+            ("ready", "time.sleep", 1),
+            ("stop", "p.communicate", 1),
+        )),
+        ("R.py", "network impairment pacing, churn and peer restart", (
+            ("Session.finish", "self.p.communicate", 1),
+            ("Session.finish", "self.p.wait", 3),
+            ("Session.step", "self.s.settimeout", 2),
+            ("Session.step", "socket.create_connection", 1),
+            ("Session.step", "time.sleep", 2),
+            ("churn", "time.sleep", 2),
+            ("control", "subprocess.run", 1),
+            ("old", "time.sleep", 1),
+            ("ready", "lab.run", 1),
+            ("ready", "time.sleep", 1),
+            ("recovery", "lab.relay.wait", 1),
+            ("recovery", "time.sleep", 5),
+        )),
+        ("S.py", "terminal readiness, signal propagation and child cleanup", (
+            ("check", "lab.run", 1),
+            ("done", "p.wait", 1),
+            ("exercise", "p.wait", 4),
+            ("exercise", "time.sleep", 5),
+            ("pipes", "p.wait", 1),
+            ("terminal", "p.wait", 1),
+            ("waitfor", "time.sleep", 1),
+        )),
+        ("T.py", "transfer progress, interruption and endpoint teardown", (
+            ("<module>", "server.wait", 1),
+            ("<module>", "time.sleep", 1),
+            ("execute", "lab.run", 1),
+            ("interrupt", "p.communicate", 2),
+            ("interrupt", "p.wait", 1),
+            ("interrupt", "time.sleep", 1),
+            ("overlap", "p.communicate", 2),
+            ("overlap", "session.wait", 1),
+            ("overlap", "time.sleep", 1),
+        )),
+        ("W.py", "application interoperability and control socket lifetime", (
+            ("cmd", "lab.run", 1),
+            ("controls", "daemon.wait", 1),
+            ("controls", "master.wait", 4),
+            ("controls", "time.sleep", 2),
+            ("forward", "app.wait", 1),
+            ("forward", "p.communicate", 1),
+            ("forward", "time.sleep", 1),
+        )),
+        ("apps-extra.py", "Ansible and browser process/forward lifecycle", (
+            ("ansible", "lab.run", 1),
+            ("browser", "lab.run", 1),
+            ("browser", "p.wait", 2),
+            ("browser", "socket.create_connection", 1),
+            ("browser", "time.sleep", 1),
+        )),
+        ("configuration.py", "OpenSSH oracle execution and loopback echo", (
+            ("<module>", "srv.settimeout", 1),
+            ("case", "lab.run", 1),
+            ("echo", "c.settimeout", 1),
+        )),
+        ("distcase.py", "stripped binary stream/dashboard observation", (
+            ("dashboard", "http.client.HTTPConnection", 1),
+            ("dashboard", "time.sleep", 1),
+            ("streaming", "p.communicate", 1),
+            ("streaming", "p.wait", 1),
+        )),
+        ("enrollment.py", "admission, restart, revocation and listener teardown", (
+            ("<module>", "p.communicate", 1),
+            ("<module>", "sock.settimeout", 1),
+            ("<module>", "srv.settimeout", 1),
+            ("go", "lab.run", 1),
+            ("ready", "time.sleep", 1),
+        )),
+        ("lab.py", "disposable daemon startup, IPC and cleanup", (
+            ("Lab.close", "p.wait", 2),
+            ("Lab.grant", "run", 1),
+            ("Lab.stopnode", "p.wait", 1),
+            ("Lab.wait_grant", "time.sleep", 1),
+            ("run", "subprocess.run", 1),
+        )),
+        ("limits.py", "idle and saturation container lifetime", (
+            ("run", "functools.partial", 1),
+        )),
+        ("net.py", "namespace setup, path observation and relay recovery", (
+            ("NS.__init__", "self.p.wait", 1),
+            ("NS.close", "self.p.wait", 1),
+            ("Net.case", "time.sleep", 1),
+            ("Net.exercise", "time.sleep", 1),
+            ("Net.interrupt", "fut.result", 1),
+            ("Net.interrupt", "time.sleep", 2),
+            ("Net.launch", "time.sleep", 1),
+            ("Net.sample", "time.sleep", 1),
+            ("Net.setup", "socket.create_connection", 1),
+            ("clean", "p.wait", 2),
+            ("command", "subprocess.run", 1),
+            ("worker.execute", "p.wait", 2),
+            ("worker.execute", "socket.create_connection", 2),
+            ("worker.execute", "subprocess.run", 1),
+            ("worker.execute", "time.sleep", 1),
+            ("worker.execute", "urllib.request.urlopen", 1),
+        )),
+        ("network.py", "bounded Docker impairment campaigns", (
+            ("run", "schedule", 3),
+            ("run.schedule.execute", "ctx.run", 1),
+        )),
+        ("open.py", "connection loss and reconnect measurement", (
+            ("<module>", "p.wait", 1),
+        )),
+        ("perf.py", "private transport sampling and benchmark child cleanup", (
+            ("cleanup", "server.wait", 1),
+            ("done", "p.wait", 1),
+            ("measure", "time.sleep", 1),
+            ("small", "lab.run", 1),
+            ("snapshot", "time.sleep", 1),
+            ("snapshot", "urllib.request.urlopen", 1),
+        )),
+        ("routing.py", "daemon readiness and routing subprocess deadline", (
+            ("<module>", "time.sleep", 2),
+            ("case", "lab.run", 1),
+        )),
+        ("tls.py", "fixture TLS endpoint and startup", (
+            ("<module>", "time.sleep", 1),
+            ("loop", "c.settimeout", 1),
+        )),
+        ("versioncase.py", "prior client command and daemon IPC", (
+            ("Mixed.grant", "lab.run", 1),
+            ("command", "lab.run", 1),
+        )),
+    )
+    for caller, callee, count in sites
+)
+
+
 ALLOWANCES = (
+    *SSH_FIXTURE_ALLOWANCES,
     Allowance(
         "apps/myelin/node-image/tinygrad_worker.py",
         "fetch_whole",

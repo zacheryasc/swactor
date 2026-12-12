@@ -6,16 +6,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(not(test))]
-use iroh::{EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
-#[cfg(not(test))]
+use iroh::PublicKey;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::key;
 use super::wire::{self, BridgeReply};
 #[cfg(not(test))]
-use super::wire::{BridgeHello, InfoReply, InfoRequest};
+use super::wire::{BridgeHello, InfoReply};
 
-#[cfg(not(test))]
 const BUFFER: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,21 +256,20 @@ async fn run_inner(options: ProxyOptions, key_path: Option<PathBuf>) -> Result<i
     let _cleanup = SessionKeyCleanup(key_path.clone());
     let public = key::session_public(&key_path)
         .map_err(|_| Failure::Protocol("session identity key is unreadable".to_owned()))?;
-    let context = ClientContext::load()?;
-    let target = context.resolve(&options.target)?;
-    let endpoint = context
-        .endpoint()
-        .await
-        .map_err(|error| Failure::Protocol(error.to_string()))?;
-    let connection = context.connect(&endpoint, target, super::ALPN).await?;
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(|error| Failure::Unavailable(error.to_string()))?;
+    let target = match options.target.parse::<PublicKey>() {
+        Ok(peer) => peer,
+        Err(_) => super::super::plan::Names::load_default()
+            .map_err(|error| Failure::Protocol(error.to_string()))?
+            .lookup(&options.target)
+            .map(|(_, peer)| peer)
+            .ok_or_else(|| Failure::Unavailable("target is not a pinned node".to_owned()))?,
+    };
+    let mut local = open_local(target, false).await?;
     let hello = BridgeHello::new(public, options.user);
-    wire::write_hello(&mut send, &hello).await?;
-    match wire::read_reply(&mut recv).await? {
+    wire::write_hello(&mut local, &hello).await?;
+    match wire::read_reply(&mut local).await? {
         BridgeReply::Ready { .. } => {
+            let (mut recv, mut send) = crate::local_control::split(&mut local);
             pump(
                 &mut tokio::io::stdin(),
                 &mut tokio::io::stdout(),
@@ -280,8 +277,6 @@ async fn run_inner(options: ProxyOptions, key_path: Option<PathBuf>) -> Result<i
                 &mut recv,
             )
             .await?;
-            connection.close(0u32.into(), b"bridge complete");
-            endpoint.close().await;
             Ok(0)
         }
         BridgeReply::Denied { reason } => Err(Failure::Denied(reason)),
@@ -292,25 +287,33 @@ async fn run_inner(options: ProxyOptions, key_path: Option<PathBuf>) -> Result<i
 /// Fetch a peer's host key and advertised accounts at enablement.
 #[cfg(not(test))]
 pub async fn fetch_info(target: PublicKey) -> Result<InfoReply, Failure> {
-    let context = ClientContext::load()?;
-    let endpoint = context
-        .endpoint()
-        .await
-        .map_err(|error| Failure::Protocol(error.to_string()))?;
-    let connection = context.connect(&endpoint, target, super::INFO_ALPN).await?;
-    let (mut send, mut recv) = connection
-        .open_bi()
+    let mut local = open_local(target, true).await?;
+    Ok(wire::read_info_reply(&mut local).await?)
+}
+
+#[cfg(not(test))]
+async fn open_local(
+    target: PublicKey,
+    probe: bool,
+) -> Result<crate::local_control::LocalStream, Failure> {
+    use crate::protocol::{Frame, write_frame};
+
+    let mut stream = crate::local_control::connect()
         .await
         .map_err(|error| Failure::Unavailable(error.to_string()))?;
-    let request = InfoRequest {
-        version: wire::PROTOCOL_VERSION,
-    };
-    wire::write_info_request(&mut send, &request).await?;
-    let reply = wire::read_info_reply(&mut recv).await?;
-    let _ = send.finish();
-    connection.close(0u32.into(), b"inspect complete");
-    endpoint.close().await;
-    Ok(reply)
+    crate::shell_cli::handshake(&mut stream)
+        .await
+        .map_err(|error| Failure::Protocol(error.to_string()))?;
+    write_frame(
+        &mut stream,
+        &Frame::BridgeOpen {
+            peer: *target.as_bytes(),
+            probe,
+        },
+    )
+    .await
+    .map_err(|error| Failure::Protocol(error.to_string()))?;
+    Ok(stream)
 }
 
 #[cfg(not(test))]
@@ -323,83 +326,8 @@ impl Drop for SessionKeyCleanup {
     }
 }
 
-#[cfg(not(test))]
-struct ClientContext {
-    state: PathBuf,
-    secret: SecretKey,
-    relay: Option<RelayUrl>,
-}
-
-#[cfg(not(test))]
-impl ClientContext {
-    fn load() -> Result<Self, Failure> {
-        let state = crate::default_state().map_err(|error| Failure::Protocol(error.to_string()))?;
-        let secret =
-            crate::load_identity(&state).map_err(|error| Failure::Protocol(error.to_string()))?;
-        let relay = crate::Bootstrap::load(
-            &crate::Bootstrap::default_path()
-                .map_err(|error| Failure::Protocol(error.to_string()))?,
-        )
-        .ok()
-        .and_then(|bootstrap| bootstrap.relay_url);
-        Ok(Self {
-            state,
-            secret,
-            relay,
-        })
-    }
-
-    fn resolve(&self, target: &str) -> Result<PublicKey, Failure> {
-        if let Ok(peer) = target.parse::<PublicKey>() {
-            return Ok(peer);
-        }
-        let names = switchboard::names::NameBindings::load(&self.state, self.secret.public())
-            .map_err(|error| Failure::Protocol(error.to_string()))?;
-        names
-            .lookup(target)
-            .ok_or_else(|| Failure::Unavailable(format!("target {target} is not a pinned node")))
-    }
-
-    async fn endpoint(&self) -> anyhow::Result<iroh::Endpoint> {
-        let relay_mode = match &self.relay {
-            Some(relay) => RelayMode::Custom(relay.clone().into()),
-            None => RelayMode::Default,
-        };
-        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .secret_key(self.secret.clone())
-            .relay_mode(relay_mode)
-            .alpns(vec![
-                crate::sshshim::bridge::ALPN.to_vec(),
-                crate::sshshim::bridge::INFO_ALPN.to_vec(),
-            ])
-            .bind()
-            .await
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
-    }
-
-    async fn connect(
-        &self,
-        endpoint: &iroh::Endpoint,
-        target: PublicKey,
-        alpn: &[u8],
-    ) -> Result<iroh::endpoint::Connection, Failure> {
-        let mut address = EndpointAddr::new(target);
-        if let Some(relay) = &self.relay {
-            address = address.with_relay_url(relay.clone());
-        }
-        let connecting = endpoint
-            .connect_with_opts(address, alpn, iroh::endpoint::ConnectOptions::new())
-            .await
-            .map_err(|error| Failure::Unavailable(error.to_string()))?;
-        connecting
-            .await
-            .map_err(|error| Failure::Unavailable(error.to_string()))
-    }
-}
-
 /// Bidirectional opaque splice with independent EOF. Backpressure is the
 /// transport's: each direction awaits the destination before reading more.
-#[cfg(not(test))]
 pub async fn pump(
     input: &mut (impl AsyncRead + Unpin),
     output: &mut (impl AsyncWrite + Unpin),
@@ -425,8 +353,10 @@ pub async fn pump(
                 break;
             }
             output.write_all(&buffer[..read]).await?;
+            // stdout is line-buffered. A binary SSH packet can require a
+            // reply before the peer sends another byte.
+            output.flush().await?;
         }
-        output.flush().await?;
         output.shutdown().await
     };
     tokio::pin!(up);

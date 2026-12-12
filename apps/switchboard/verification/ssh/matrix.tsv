@@ -1,0 +1,296 @@
+N01	Network topology	Two processes on localhost
+N02	Network topology	Two devices on the same LAN
+N03	Network topology	Two independent private networks
+N04	Network topology	Both nodes behind separate NATs
+N05	Network topology	Double NAT on one side
+N06	Network topology	Double NAT on both sides
+N07	Network topology	Carrier-grade NAT
+N08	Network topology	Restrictive symmetric NAT
+N09	Network topology	Direct UDP unavailable
+N10	Network topology	IPv4-only networks
+N11	Network topology	IPv6-only networks
+N12	Network topology	IPv4-to-IPv6-only endpoints
+N13	Network topology	Dual-stack networks
+N14	Network topology	Overlapping private address ranges
+N15	Network topology	Mobile hotspot to residential network
+N16	Network topology	Custom relay
+N17	Network topology	Public relay configuration
+N18	Network topology	Relay unavailable, established direct path
+N19	Network topology	Direct path unavailable, relay available
+N20	Network topology	All paths unavailable
+N21	Network topology	Endpoint changes network
+N22	Network topology	NAT mapping expires during idle
+N23	Network topology	Cold connection after both nodes restart
+N24	Network topology	Connections initiated in either direction
+R01	Impairment and recovery	50, 150, 500 ms RTT
+R02	Impairment and recovery	1%, 5%, 10% packet loss
+R03	Impairment and recovery	Packet reordering
+R04	Impairment and recovery	Variable latency and jitter
+R05	Impairment and recovery	Bandwidth-constrained connection
+R06	Impairment and recovery	Reduced path MTU
+R07	Impairment and recovery	Temporary network outage
+R08	Impairment and recovery	Permanent partition
+R09	Impairment and recovery	Relay restart
+R10	Impairment and recovery	Target daemon restart
+R11	Impairment and recovery	Origin daemon restart
+R12	Impairment and recovery	Laptop suspend/resume
+R13	Impairment and recovery	Network change during transfer
+R14	Impairment and recovery	One peer fails during multiple sessions
+R15	Impairment and recovery	Repeated connection churn
+P01	Routing	Ordinary enrolled login selects native.
+P02	Routing	Remote command selects native.
+P03	Routing	Native identity selection with `-i`.
+P04	Routing	Native `-L`, `-R`, `-D`, `-W`.
+P05	Routing	Agent forwarding selects bridge.
+P06	Routing	X11 forwarding selects bridge.
+P07	Routing	ControlMaster operations select delegation.
+P08	Routing	SCP and SFTP select bridge.
+P09	Routing	Unenrolled destination delegates directly without warning.
+P10	Routing	Explicit proxy transport remains silent.
+P11	Routing	Nonstandard port produces direct fallback warning.
+P12	Routing	Missing bridge produces fallback warning.
+P13	Routing	Unavailable daemon produces fallback warning.
+P14	Routing	Strict mode refuses unexpected direct execution.
+P15	Routing	Key-shaped destinations never escape to direct SSH.
+P16	Routing	Unsupported account follows the documented ladder.
+P17	Routing	Remote denial never triggers fallback.
+P18	Routing	Failure after executor selection never retries another executor.
+P19	Routing	`--explain` agrees with actual execution.
+P20	Routing	Local-only operations work without a daemon.
+P21	Routing	Mixed native/non-native requirements use one executor.
+P22	Routing	Missing peer protocol features delegate rather than silently discard options.
+C01	OpenSSH configuration	Empty and absent configuration.
+C02	OpenSSH configuration	Multiple matching `Host` blocks and first-value precedence.
+C03	OpenSSH configuration	Wildcards, negation and aliases.
+C04	OpenSSH configuration	`HostName`, `User`, `Port`.
+C05	OpenSSH configuration	CLI overrides configuration.
+C06	OpenSSH configuration	Recursive includes, glob ordering and include cycles.
+C07	OpenSSH configuration	Alternate configuration with `-F`.
+C08	OpenSSH configuration	`Match` and canonicalization oracle behavior.
+C09	OpenSSH configuration	Token expansion.
+C10	OpenSSH configuration	Quoted values and paths containing spaces.
+C11	OpenSSH configuration	Explicit host-key directives versus defaults.
+C12	OpenSSH configuration	Multiple identity and known-hosts files.
+C13	OpenSSH configuration	Configured forwarding rules.
+C14	OpenSSH configuration	`RemoteCommand` and `RequestTTY`.
+C15	OpenSSH configuration	`SendEnv` and `SetEnv`.
+C16	OpenSSH configuration	Unsupported directives delegate.
+C17	OpenSSH configuration	Invalid configuration fails predictably.
+C18	OpenSSH configuration	Configuration cache invalidation.
+C19	OpenSSH configuration	No modifications to user SSH configuration, keys, permissions or timestamps.
+S01	Shell and terminal	Interactive login shell.
+S02	Shell and terminal	Noninteractive command.
+S03	Shell and terminal	Explicit `-t`, `-tt`, `-T`.
+S04	Shell and terminal	Terminal resize propagation.
+S05	Shell and terminal	Ctrl-C interrupts the foreground process.
+S06	Shell and terminal	Ctrl-D and stdin EOF.
+S07	Shell and terminal	Terminal restoration after disconnect.
+S08	Shell and terminal	Separate stdout and stderr.
+S09	Shell and terminal	Exit statuses 0, 1, 37, 127, 255.
+S10	Shell and terminal	Signal-derived exit status.
+S11	Shell and terminal	Unicode input and output.
+S12	Shell and terminal	Binary data containing NUL and arbitrary bytes.
+S13	Shell and terminal	Single-byte writes without newline.
+S14	Shell and terminal	Request/response where neither side closes its stream.
+S15	Shell and terminal	Output exceeding transport and process buffers.
+S16	Shell and terminal	Simultaneous large stdin, stdout and stderr.
+S17	Shell and terminal	Slow reader and blocked writer.
+S18	Shell and terminal	Shell quoting, pipes, redirects and command substitution.
+S19	Shell and terminal	Working directory and environment.
+S20	Shell and terminal	Interactive applications such as `vim`, `top` and `tmux`, where installed.
+S21	Shell and terminal	Client termination cleans up remote processes.
+S22	Shell and terminal	Remote process termination propagates promptly.
+S23	Shell and terminal	Background execution with `-f`.
+S24	Shell and terminal	No unsolicited output contaminates redirected streams.
+F01	Forwarding	Local TCP forwarding
+F02	Forwarding	Remote TCP forwarding
+F03	Forwarding	Dynamic SOCKS5 forwarding
+F04	Forwarding	Stdio forwarding
+F05	Forwarding	Local Unix socket forwarding
+F06	Forwarding	Remote Unix socket destination
+F07	Forwarding	Forwarding alongside an interactive shell
+F08	Forwarding	Forwarding alongside a remote command
+F09	Forwarding	Forwarding-only `-N`
+F10	Forwarding	Multiple simultaneous forwarding rules
+F11	Forwarding	Multiple simultaneous connections per listener
+F12	Forwarding	Dynamically allocated port 0
+F13	Forwarding	IPv4 and IPv6 bind addresses
+F14	Forwarding	Destination hostname resolved on the correct side
+F15	Forwarding	Occupied listener port
+F16	Forwarding	Unavailable destination
+F17	Forwarding	`ExitOnForwardFailure` enabled and disabled
+F18	Forwarding	`ClearAllForwardings`
+F19	Forwarding	Half-close in both directions
+F20	Forwarding	Large simultaneous bidirectional transfers
+F21	Forwarding	One failed stream leaves sibling streams usable
+F22	Forwarding	Shell exit closes attached listeners
+F23	Forwarding	Client crash closes remote listeners
+F24	Forwarding	Network loss releases listener resources
+F25	Forwarding	Immediate listener reuse after teardown
+F26	Forwarding	SSH control multiplexing with forwarding
+F27	Forwarding	Agent forwarding through the bridge
+F28	Forwarding	X11 forwarding through the bridge
+T01	SCP and SFTP	Upload and download.
+T02	SCP and SFTP	Empty file.
+T03	SCP and SFTP	One-byte file.
+T04	SCP and SFTP	Files immediately below, at and above buffer boundaries.
+T05	SCP and SFTP	Large binary files.
+T06	SCP and SFTP	Recursive directory transfer.
+T07	SCP and SFTP	Empty directories.
+T08	SCP and SFTP	Spaces, Unicode and special characters in filenames.
+T09	SCP and SFTP	Permission and timestamp preservation.
+T10	SCP and SFTP	Existing destination overwrite.
+T11	SCP and SFTP	Missing source.
+T12	SCP and SFTP	Destination permission denied.
+T13	SCP and SFTP	Disposable destination filesystem full.
+T14	SCP and SFTP	Interrupted upload.
+T15	SCP and SFTP	Interrupted download.
+T16	SCP and SFTP	SFTP batch mode.
+T17	SCP and SFTP	SFTP rename, list, mkdir, remove and resume.
+T18	SCP and SFTP	Legacy SCP mode `-O`.
+T19	SCP and SFTP	Alternative transport `-S`.
+T20	SCP and SFTP	Local-to-local copy behavior.
+T21	SCP and SFTP	Concurrent independent transfers.
+T22	SCP and SFTP	Transfers alongside interactive sessions.
+T23	SCP and SFTP	No false success after partial transfer.
+A01	Enrollment and authorization	Fresh enrollment with disposable identities.
+A02	Enrollment and authorization	First bridged connection pins the actual peer host key.
+A03	Enrollment and authorization	Repeated use is idempotent.
+A04	Enrollment and authorization	Conflicting managed key fails hard.
+A05	Enrollment and authorization	Concurrent first connections preserve all managed entries.
+A06	Enrollment and authorization	Host aliases resolve to the intended identity.
+A07	Enrollment and authorization	Duplicate advertised names remain ambiguous until resolved.
+A08	Enrollment and authorization	Pinned name cannot silently change identity.
+A09	Enrollment and authorization	Identity survives daemon restart.
+A10	Enrollment and authorization	Removing an alias does not change authorization.
+A11	Enrollment and authorization	Unadmitted peer cannot execute commands.
+A12	Enrollment and authorization	Missing shell capability prevents shell, bridge and forwarding use.
+A13	Enrollment and authorization	Revocation prevents subsequent sessions.
+A14	Enrollment and authorization	Revocation terminates affected active sessions.
+A15	Enrollment and authorization	Unsupported account is rejected correctly.
+A16	Enrollment and authorization	Bridge-disabled peer remains unavailable.
+A17	Enrollment and authorization	No public SSH listener is created by the bridge.
+A18	Enrollment and authorization	Per-session identity material is isolated and removed.
+A19	Enrollment and authorization	User-managed SSH state remains unchanged.
+A20	Enrollment and authorization	Diagnostics contain no private key material.
+L01	Concurrency and resource lifecycle	Excess requests receive the specified refusal.
+L02	Concurrency and resource lifecycle	Existing sessions remain unaffected by saturation.
+L03	Concurrency and resource lifecycle	Capacity returns after normal exit.
+L04	Concurrency and resource lifecycle	Capacity returns after cancellation and failure.
+L05	Concurrency and resource lifecycle	Independent peers receive their correct budgets.
+L06	Concurrency and resource lifecycle	Repeated sessions do not leak descriptors.
+L07	Concurrency and resource lifecycle	No unreaped child processes.
+L08	Concurrency and resource lifecycle	No accumulating session files.
+L09	Concurrency and resource lifecycle	Memory stabilizes under sustained traffic.
+L10	Concurrency and resource lifecycle	Large transfers do not starve interactive sessions.
+L11	Concurrency and resource lifecycle	Quiet sessions and active sessions time out independently.
+L12	Concurrency and resource lifecycle	Simultaneous first-use connections do not race.
+B01-	Boundary probes	Bridge sessions per peer: below 4
+B01=	Boundary probes	Bridge sessions per peer: at 4
+B01+	Boundary probes	Bridge sessions per peer: above 4
+B02-	Boundary probes	Bridge sessions globally: below 16
+B02=	Boundary probes	Bridge sessions globally: at 16
+B02+	Boundary probes	Bridge sessions globally: above 16
+B03-	Boundary probes	Forward specifications: below 64
+B03=	Boundary probes	Forward specifications: at 64
+B03+	Boundary probes	Forward specifications: above 64
+B04-	Boundary probes	Remote forwarding listeners: below 64
+B04=	Boundary probes	Remote forwarding listeners: at 64
+B04+	Boundary probes	Remote forwarding listeners: above 64
+B05-	Boundary probes	Concurrent forwarded streams: below 256
+B05=	Boundary probes	Concurrent forwarded streams: at 256
+B05+	Boundary probes	Concurrent forwarded streams: above 256
+B06-	Boundary probes	Bridge handshake timeout: below 10 s
+B06=	Boundary probes	Bridge handshake timeout: at 10 s
+B06+	Boundary probes	Bridge handshake timeout: above 10 s
+B07-	Boundary probes	Forward destination dial timeout: below 10 s
+B07=	Boundary probes	Forward destination dial timeout: at 10 s
+B07+	Boundary probes	Forward destination dial timeout: above 10 s
+B08-	Boundary probes	Bridge idle timeout: below 300 s
+B08=	Boundary probes	Bridge idle timeout: at 300 s
+B08+	Boundary probes	Bridge idle timeout: above 300 s
+B09-	Boundary probes	Forwarding idle timeout: below 300 s
+B09=	Boundary probes	Forwarding idle timeout: at 300 s
+B09+	Boundary probes	Forwarding idle timeout: above 300 s
+D01	Packaging and deployment	Clean build from the intended release revision.
+D02	Packaging and deployment	Stripped distribution binary passes live interoperability.
+D03	Packaging and deployment	Reproducible bundle output.
+D04	Packaging and deployment	User installation.
+D05	Packaging and deployment	System installation in a disposable environment.
+D06	Packaging and deployment	Portable installation.
+D07	Packaging and deployment	Role dispatch through hardlinks and symlinks.
+D08	Packaging and deployment	System OpenSSH preferred.
+D09	Packaging and deployment	Bundled client fallback.
+D10	Packaging and deployment	Bundled server fallback without overrides.
+D11	Packaging and deployment	Bundled server includes required runtime helpers.
+D12	Packaging and deployment	Missing OpenSSH executable.
+D13	Packaging and deployment	Older OpenSSH version compatibility.
+D14	Packaging and deployment	Invalid executable override.
+D15	Packaging and deployment	Shim recursion prevention.
+D16	Packaging and deployment	Installation paths containing spaces.
+D17	Packaging and deployment	Upgrade preserves identity and configuration.
+D18	Packaging and deployment	Client/daemon version mismatch.
+D19	Packaging and deployment	Uninstallation preserves unrelated files and user state.
+D20	Packaging and deployment	Linux, macOS and Windows qualification according to documented platform gates.
+W01	Application compatibility	Git clone over SSH.
+W02	Application compatibility	Git fetch and push against a disposable repository.
+W03	Application compatibility	`rsync` over SSH.
+W04	Application compatibility	VS Code Remote SSH.
+W05	Application compatibility	Ansible against disposable managed nodes.
+W06	Application compatibility	SSH-backed filesystem mounting.
+W07	Application compatibility	Browser through SOCKS forwarding.
+W08	Application compatibility	Database through a local TCP forward.
+W09	Application compatibility	HTTP and WebSocket traffic through forwarding.
+W10	Application compatibility	Nested SSH sessions.
+W11	Application compatibility	Persistent terminal multiplexer sessions.
+W12	Application compatibility	Scripts relying on exact stdout, stderr and exit codes.
+W13	Application compatibility	OpenSSH connection sharing and control socket operations.
+W14	Application compatibility	Standard backup pipelines using binary stdin/stdout.
+M01-stock	Performance observations	Cold and warm connection establishment. Stock OpenSSH
+M02-stock	Performance observations	Time to first output byte. Stock OpenSSH
+M03-stock	Performance observations	Interactive round-trip latency. Stock OpenSSH
+M04-stock	Performance observations	Sustained upload and download throughput. Stock OpenSSH
+M05-stock	Performance observations	Simultaneous bidirectional throughput. Stock OpenSSH
+M06-stock	Performance observations	Small-command execution overhead. Stock OpenSSH
+M07-stock	Performance observations	CPU consumption per connection. Stock OpenSSH
+M08-stock	Performance observations	Peak and steady-state memory. Stock OpenSSH
+M09-stock	Performance observations	Idle bandwidth. Stock OpenSSH
+M10-stock	Performance observations	Relay bandwidth consumption. Stock OpenSSH
+M11-stock	Performance observations	Reconnection time. Stock OpenSSH
+M12-stock	Performance observations	Performance degradation under concurrency. Stock OpenSSH
+M01-native	Performance observations	Cold and warm connection establishment. Native Switchboard (direct)
+M02-native	Performance observations	Time to first output byte. Native Switchboard (direct)
+M03-native	Performance observations	Interactive round-trip latency. Native Switchboard (direct)
+M04-native	Performance observations	Sustained upload and download throughput. Native Switchboard (direct)
+M05-native	Performance observations	Simultaneous bidirectional throughput. Native Switchboard (direct)
+M06-native	Performance observations	Small-command execution overhead. Native Switchboard (direct)
+M07-native	Performance observations	CPU consumption per connection. Native Switchboard (direct)
+M08-native	Performance observations	Peak and steady-state memory. Native Switchboard (direct)
+M09-native	Performance observations	Idle bandwidth. Native Switchboard (direct)
+M10-native	Performance observations	Relay bandwidth consumption. Native Switchboard (direct)
+M11-native	Performance observations	Reconnection time. Native Switchboard (direct)
+M12-native	Performance observations	Performance degradation under concurrency. Native Switchboard (direct)
+M01-bridge-direct	Performance observations	Cold and warm connection establishment. Bridged, direct QUIC
+M02-bridge-direct	Performance observations	Time to first output byte. Bridged, direct QUIC
+M03-bridge-direct	Performance observations	Interactive round-trip latency. Bridged, direct QUIC
+M04-bridge-direct	Performance observations	Sustained upload and download throughput. Bridged, direct QUIC
+M05-bridge-direct	Performance observations	Simultaneous bidirectional throughput. Bridged, direct QUIC
+M06-bridge-direct	Performance observations	Small-command execution overhead. Bridged, direct QUIC
+M07-bridge-direct	Performance observations	CPU consumption per connection. Bridged, direct QUIC
+M08-bridge-direct	Performance observations	Peak and steady-state memory. Bridged, direct QUIC
+M09-bridge-direct	Performance observations	Idle bandwidth. Bridged, direct QUIC
+M10-bridge-direct	Performance observations	Relay bandwidth consumption. Bridged, direct QUIC
+M11-bridge-direct	Performance observations	Reconnection time. Bridged, direct QUIC
+M12-bridge-direct	Performance observations	Performance degradation under concurrency. Bridged, direct QUIC
+M01-bridge-relay	Performance observations	Cold and warm connection establishment. Bridged, relayed QUIC
+M02-bridge-relay	Performance observations	Time to first output byte. Bridged, relayed QUIC
+M03-bridge-relay	Performance observations	Interactive round-trip latency. Bridged, relayed QUIC
+M04-bridge-relay	Performance observations	Sustained upload and download throughput. Bridged, relayed QUIC
+M05-bridge-relay	Performance observations	Simultaneous bidirectional throughput. Bridged, relayed QUIC
+M06-bridge-relay	Performance observations	Small-command execution overhead. Bridged, relayed QUIC
+M07-bridge-relay	Performance observations	CPU consumption per connection. Bridged, relayed QUIC
+M08-bridge-relay	Performance observations	Peak and steady-state memory. Bridged, relayed QUIC
+M09-bridge-relay	Performance observations	Idle bandwidth. Bridged, relayed QUIC
+M10-bridge-relay	Performance observations	Relay bandwidth consumption. Bridged, relayed QUIC
+M11-bridge-relay	Performance observations	Reconnection time. Bridged, relayed QUIC
+M12-bridge-relay	Performance observations	Performance degradation under concurrency. Bridged, relayed QUIC

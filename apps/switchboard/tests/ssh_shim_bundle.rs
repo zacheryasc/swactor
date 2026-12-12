@@ -212,6 +212,9 @@ fn bundled_openssh_is_optional_but_complete_when_supplied() {
         fs::write(openssh.join(name), format!("openssh-{name}")).unwrap();
         fs::set_permissions(openssh.join(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
+    fs::create_dir(openssh.join("libexec")).unwrap();
+    fs::write(openssh.join("libexec/sshd-session"), b"session").unwrap();
+    fs::write(openssh.join("sshd-auth"), b"auth").unwrap();
     fs::write(openssh.join("LICENSE"), "OpenSSH license").unwrap();
     let out = temp.path().join("with-openssh");
     let output = bundle_at(&out, Some(&openssh), Path::new(BIN), None);
@@ -230,6 +233,24 @@ fn bundled_openssh_is_optional_but_complete_when_supplied() {
         fs::read_to_string(out.join("licenses/OpenSSH-LICENSE")).unwrap(),
         "OpenSSH license"
     );
+
+    let info: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("BUILD-INFO.json")).unwrap()).unwrap();
+    for (name, content) in [("sshd-session", "session"), ("sshd-auth", "auth")] {
+        let relative = format!("libexec/openssh/{name}");
+        let path = out.join(&relative);
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        let metadata = fs::metadata(path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o755);
+        assert_eq!(metadata.mtime(), 0);
+        assert!(
+            info["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|component| component["path"] == relative)
+        );
+    }
 
     let incomplete = temp.path().join("incomplete-openssh");
     fs::create_dir_all(&incomplete).unwrap();

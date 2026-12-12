@@ -1082,6 +1082,52 @@ mod tests {
         };
         let route = |args: &[&str], probes: &FakeProbes| route_for(Role::Ssh, args, probes);
 
+        let local_bridge = FakeProbes::new(
+            true,
+            BridgeStatus::Usable {
+                accounts: vec![env.user.clone()],
+            },
+        )
+        .no_direct();
+        for directive in [
+            "MACs hmac-sha2-256",
+            "SetEnv LANG=C OTHER=1",
+            "SendEnv LC_* OTHER",
+        ] {
+            let file = tempfile::NamedTempFile::new_in(home.path()).unwrap();
+            std::fs::write(file.path(), format!("Host laptop\n  {directive}\n")).unwrap();
+            let args = ["-F", file.path().to_str().unwrap(), "laptop"];
+            let decision = route(&args, &local_bridge).unwrap();
+            assert_eq!(decision.tier, Tier::Bridged, "{directive}");
+        }
+
+        let strict = FakeProbes::new(
+            true,
+            BridgeStatus::Usable {
+                accounts: vec!["bob".to_owned()],
+            },
+        )
+        .no_direct();
+        let automation = [
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "PasswordAuthentication=no",
+            "-o",
+            r#"User="bob""#,
+            "-o",
+            "ConnectTimeout=10",
+            "laptop",
+            "id -un",
+        ];
+        assert_eq!(route(&automation, &strict).unwrap().tier, Tier::Bridged);
+        assert!(matches!(
+            route(&["-o", r#"User="other""#, "laptop"], &strict),
+            Err(PlanError::StrictDirect)
+        ));
+
         for status in [
             BridgeStatus::Usable {
                 accounts: vec![env.user.clone()],
@@ -1097,6 +1143,16 @@ mod tests {
                 (&["laptop", "make", "test"], Tier::Native, false),
                 (&["-L", "8080:db:5432", "laptop"], Tier::Native, false),
                 (&["-i", "key", "laptop"], Tier::Native, false),
+                (&["-o", "SendEnv=LANG LC_*", "laptop"], Tier::Native, false),
+                (
+                    &["-o", "SendEnv=GIT_PROTOCOL", "laptop"],
+                    Tier::Native,
+                    false,
+                ),
+                (&["-o", "SendEnv=GIT_*", "laptop"], delegated, warns),
+                (&["-o", "SetEnv TZ=UTC", "laptop"], Tier::Native, false),
+                (&["-o", "SetEnv OTHER=1", "laptop"], delegated, warns),
+                (&["-o", "SendEnv=L*", "laptop"], delegated, warns),
                 (&["-A", "laptop"], delegated, warns),
                 (&["-S", "/tmp/control", "laptop"], delegated, warns),
                 (

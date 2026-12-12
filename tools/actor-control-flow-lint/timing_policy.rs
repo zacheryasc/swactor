@@ -375,6 +375,20 @@ const TIMING_ALLOWANCES: &[TimingAllowance] = &[
     ),
     timing(
         "switchboard",
+        "sshshim::bridge::peer::jobs::disconnect::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "bound sshd's grace period to reap disconnected Linux login jobs",
+    ),
+    timing(
+        "switchboard",
+        "sshshim::bridge::relay::relay_local::{closure#0}",
+        "swactor_engine::EngineHandle::timeout",
+        1,
+        "bound the daemon's remote bridge capability and host-key probe",
+    ),
+    timing(
+        "switchboard",
         "sshshim::bridge::tests::wait_until_exited::{closure#0}",
         "swactor_engine::EngineHandle::timer",
         1,

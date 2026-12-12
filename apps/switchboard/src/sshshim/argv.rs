@@ -618,30 +618,25 @@ fn split_o(raw: &OsStr) -> Option<(String, Option<String>)> {
     if text.is_empty() {
         return None;
     }
-    if let Some((key, value)) = text.split_once('=') {
-        let key = key.trim();
-        if key.is_empty() {
-            return None;
-        }
-        return Some((
-            key.to_ascii_lowercase(),
-            Some(value.trim_start().to_owned()),
-        ));
+    // Only the first separator belongs to the keyword: `SetEnv NAME=value`.
+    let Some(index) = text.find(|c: char| c == '=' || c.is_whitespace()) else {
+        return Some((text.to_ascii_lowercase(), None));
+    };
+    if index == 0 {
+        return None;
     }
-    if let Some(index) = text.find(char::is_whitespace) {
-        let key = &text[..index];
-        let value = text[index..].trim();
-        if key.is_empty() {
-            return None;
-        }
-        let value = if value.is_empty() {
-            None
-        } else {
-            Some(value.to_owned())
-        };
-        return Some((key.to_ascii_lowercase(), value));
+    let key = text[..index].to_ascii_lowercase();
+    let rest = text[index..].trim_start();
+    let mut value = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    // Automation clients can pass literal ssh_config quotes in argv. Decode
+    // single-token routing values, never command strings or the original argv.
+    if matches!(key.as_str(), "user" | "hostname" | "port")
+        && let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && !inner.contains(['"', '\\'])
+    {
+        value = inner;
     }
-    Some((text.to_ascii_lowercase(), None))
+    Some((key, Some(value.to_owned())))
 }
 
 fn oracle_keyword(key: &str) -> Option<&'static str> {

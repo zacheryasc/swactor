@@ -175,13 +175,47 @@ pub fn render_sshd_config(host_key: &Path, authorized_keys: &Path, accounts: &[S
 
 /// `sshd -i -e -f <config>`: inetd mode, diagnostics on stderr, no listener.
 pub fn sshd_command(sshd: &Path, config: &Path) -> (PathBuf, Vec<OsString>) {
-    (
-        sshd.to_path_buf(),
-        vec![
-            OsString::from("-i"),
-            OsString::from("-e"),
-            OsString::from("-f"),
-            config.as_os_str().to_os_string(),
-        ],
-    )
+    let mut args = vec![
+        OsString::from("-i"),
+        OsString::from("-e"),
+        OsString::from("-f"),
+        config.as_os_str().to_os_string(),
+    ];
+    // Split sshd builds default to absolute paths on the build host. Resolve
+    // only bundled helpers after relocation; older daemons reject unknown -o's.
+    if sshd.is_absolute() && sshd.ends_with("libexec/openssh/sshd") {
+        for (name, option) in [
+            ("sshd-session", "SshdSessionPath"),
+            ("sshd-auth", "SshdAuthPath"),
+        ] {
+            let helper = sshd.with_file_name(name);
+            if helper.is_file() {
+                args.push(OsString::from("-o"));
+                args.push(format!("{option}={}", quote_config_path(&helper)).into());
+            }
+        }
+    }
+    (sshd.to_path_buf(), args)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn relocated_daemon_uses_only_its_bundled_split_helpers() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("portable bundle/libexec/openssh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let daemon = dir.join("sshd");
+    let args = || sshd_command(&daemon, Path::new("config")).1;
+    let mut expected = args();
+    assert!(!expected.iter().any(|arg| arg == "-o"));
+    for (name, option) in [
+        ("sshd-session", "SshdSessionPath"),
+        ("sshd-auth", "SshdAuthPath"),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, b"helper").unwrap();
+        expected.push("-o".into());
+        expected.push(format!("{option}=\"{}\"", path.display()).into());
+        assert_eq!(args(), expected);
+    }
 }

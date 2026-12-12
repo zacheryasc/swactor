@@ -395,7 +395,7 @@ fn find_client(search: &Search<'_>) -> Result<FoundClient, PlanError> {
     if let Some(path) = search.path {
         let shim_dir = search.current_exe.parent();
         for directory in std::env::split_paths(path) {
-            if shim_dir.is_some_and(|shim_dir| same_directory(&directory, shim_dir)) {
+            if shim_dir.is_some_and(|shim_dir| paths_equal(&directory, shim_dir)) {
                 continue;
             }
             for name in candidate_names(search.role) {
@@ -561,30 +561,55 @@ pub fn is_self_path(path: &Path) -> bool {
 }
 
 fn is_self_in(path: &Path, current_exe: &Path) -> bool {
-    if paths_equal(path, current_exe) {
+    if path == current_exe {
         return true;
+    }
+    let (Ok(candidate), Ok(current)) = (path.metadata(), current_exe.metadata()) else {
+        return false;
+    };
+    if !candidate.is_file() {
+        return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(candidate), Ok(current)) = (path.metadata(), current_exe.metadata()) {
-            return candidate.dev() == current.dev() && candidate.ino() == current.ino();
+        let same = |other: &std::fs::Metadata| {
+            candidate.dev() == other.dev() && candidate.ino() == other.ino()
+        };
+        // A system symlink can lead to another installation's role hardlink,
+        // even when that installation is a different build.
+        if same(&current)
+            || path
+                .canonicalize()
+                .and_then(|role| role.with_file_name("switchboard").metadata())
+                .is_ok_and(|binary| same(&binary))
+        {
+            return true;
         }
     }
-    false
+    // Standalone copies have neither a common inode nor a sibling binary.
+    candidate.len() == current.len() && identical_programs(path, current_exe).unwrap_or(false)
+}
+
+fn identical_programs(left: &Path, right: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+
+    let mut left = std::fs::File::open(left)?;
+    let mut right = std::fs::File::open(right)?;
+    let (mut a, mut b) = ([0; 8192], [0; 8192]);
+    loop {
+        let n = left.read(&mut a)?;
+        if n == 0 {
+            return Ok(right.read(&mut b)? == 0);
+        }
+        right.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
-
-fn same_directory(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }
@@ -798,6 +823,41 @@ mod tests {
             .unwrap(),
             expected
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_install_and_standalone_copy_cannot_form_a_delegation_cycle() {
+        let fixture = Fixture::new();
+        let other = fixture.directory("system/bin");
+        let binary = other.join("switchboard");
+        fs::write(&binary, b"older switchboard build").unwrap();
+        fs::hard_link(&binary, other.join("ssh")).unwrap();
+        let links = fixture.directory("links");
+        std::os::unix::fs::symlink(other.join("ssh"), links.join("ssh")).unwrap();
+        let copy = fixture.directory("copy");
+        fs::copy(&fixture.current_exe, copy.join("ssh")).unwrap();
+        let real = fixture.directory("real");
+        let stock = real.join("ssh");
+        fs::write(&stock, b"real").unwrap();
+        let path = std::env::join_paths([&links, &copy]).unwrap();
+        let missing = fixture.root.path().join("missing");
+        let search = fixture.search(None, Some(&path), &[], &missing);
+        assert!(matches!(find(&search), Err(PlanError::MissingOpenSsh)));
+        assert_eq!(
+            find(&Search {
+                defaults: std::slice::from_ref(&stock),
+                ..search
+            })
+            .unwrap(),
+            stock
+        );
+        for directory in [links, copy] {
+            assert!(matches!(
+                find(&fixture.search(Some(directory.as_os_str()), None, &[], &missing)),
+                Err(PlanError::Recursion)
+            ));
+        }
     }
 
     #[test]
