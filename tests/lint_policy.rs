@@ -177,8 +177,12 @@ fn source_tree_test_modules_are_wired() {
     );
 }
 
+fn parked_machine(directory: &Path) -> bool {
+    directory.ends_with("crates/machine") || directory.ends_with("tools/swactor-machine")
+}
+
 fn collect_source_test_directories(directory: &Path, directories: &mut Vec<PathBuf>) {
-    if !directory.exists() {
+    if parked_machine(directory) || !directory.exists() {
         return;
     }
     if directory.file_name().is_some_and(|name| name == "tests")
@@ -212,7 +216,7 @@ fn collect_rust_sources(directory: &Path, sources: &mut Vec<PathBuf>) {
         if path.is_dir() {
             // Nested build output (e.g. the fuzz crate's own target directory)
             // is generated code outside the workspace graph; never lint it.
-            if path.file_name().is_some_and(|name| name == "target") {
+            if parked_machine(&path) || path.file_name().is_some_and(|name| name == "target") {
                 continue;
             }
             collect_rust_sources(&path, sources);

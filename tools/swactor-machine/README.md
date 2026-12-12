@@ -1,4 +1,13 @@
-# Swactor Machine
+# Swactor Machine (parked)
+
+Machine is excluded from the workspace, build, lint and CI. The library is in
+`crates/machine`; the former application's modules, dashboard, tests and service
+units are archived under `tools/swactor-machine/switchboard`. For the complete
+integrated source, including the application entry point and feature wiring,
+see Swactor revision `77cb0a86920fbdd6b786b30a371a9182dd25dfe9eecc51e330082ac631b5f64c`.
+
+The following instructions and qualification results are historical. The
+commands refer to that revision, not the current workspace.
 
 Machine adds a **Resources** page to Switchboard for offering CPU, RAM, and workspace on Linux members and running commands in persistent, resource-limited instances. Instances share the host kernel and are for trusted workloads, not VM-grade isolation.
 

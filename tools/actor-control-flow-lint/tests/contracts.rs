@@ -80,46 +80,6 @@ fn compiler_policy_contracts() {
     };
     let fail_cases: &[(&str, &[&str], &[&str])] = &[
         (
-            "pass-diagnostic-writer",
-            &["--features=neighbor"],
-            &["thread sleeping"],
-        ),
-        (
-            "pass-diagnostic-writer",
-            &["--features=second-park"],
-            &["thread sleeping"],
-        ),
-        (
-            "pass-diagnostic-writer",
-            &["--features=closure"],
-            &["thread sleeping"],
-        ),
-        (
-            "pass-diagnostic-writer",
-            &["--features=timed"],
-            &["unapproved timing primitive"],
-        ),
-        (
-            "fixture-boundaries",
-            &["--features=async-spawn"],
-            &["asynchronous task spawning"],
-        ),
-        (
-            "fixture-boundaries",
-            &["--features=mint-outside-boundary"],
-            &["task-capability minting violation"],
-        ),
-        (
-            "fixture-boundaries",
-            &["--features=actor-processes"],
-            &["process creation", "OS thread creation"],
-        ),
-        (
-            "fixture-boundaries",
-            &["--features=timer"],
-            &["unapproved timing primitive"],
-        ),
-        (
             "fail-domain-capabilities",
             &[],
             &[
@@ -341,12 +301,10 @@ fn compiler_policy_contracts() {
     }
 
     for (fixture, args) in [
-        ("fixture-boundaries", &[][..]),
         ("pass-actor-domain", &[][..]),
         ("pass-execution-owner", &[][..]),
         ("pass-binary-root", &[][..]),
         ("pass-binary-root", &["--tests"][..]),
-        ("pass-diagnostic-writer", &[][..]),
         ("pass-test-composition", &["--tests"][..]),
         ("pass-test-wait", &["--tests"][..]),
     ] {

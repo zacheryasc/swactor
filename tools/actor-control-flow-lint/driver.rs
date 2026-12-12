@@ -34,18 +34,6 @@ const EXECUTION_OWNERS: &[&str] = &[
     "telemetry",
 ];
 
-/// The offline E2E fixture may own processes and supervision threads, never
-/// product actors or arbitrary scheduler capabilities. Relay/probe capability
-/// minting is restricted to these existing fixture composition boundaries.
-/// Timing calls still require their independent exact registry entries.
-const FIXTURE_MINT_ROOTS: &[&str] = &[
-    "fleet::Fleet::<'a>::new",
-    "fleet::Fleet::<'_>::network_attempt",
-    "fleet::Fleet::<'a>::fixture_task",
-    "platform::Relay::start",
-    "platform::Relay::unauthorized",
-];
-
 /// Policy-bearing crates that must never enter an execution owner's dependency
 /// closure.
 const DOMAIN_CONTROL_CRATES: &[&str] = &["myelin", "provisioning", "xtask"];
@@ -300,8 +288,6 @@ impl Callbacks for ActorControlFlowCallbacks {
                 caller: tcx.def_path_str(owner.to_def_id()),
                 owner,
                 nonexecution_owner: EXECUTION_OWNERS.contains(&self.package.as_str()),
-                fixture_owner: self.package == "switchboard-e2e-fuzz"
-                    && !execution_policy.is_actor_handler(tcx, owner),
                 test_root: execution_policy.is_test_root(tcx, owner),
                 minting_root: execution_policy.is_composition_root(tcx, owner),
                 actor_handler: execution_policy.is_actor_handler(tcx, owner),
@@ -337,7 +323,6 @@ struct CapabilityVisitor<'a, 'tcx> {
     caller: String,
     owner: LocalDefId,
     nonexecution_owner: bool,
-    fixture_owner: bool,
     test_root: bool,
     minting_root: bool,
     actor_handler: bool,
@@ -440,7 +425,6 @@ impl CapabilityVisitor<'_, '_> {
 
         if is_engine_method(self.tcx, def_id, "Engine", "task_spawner")
             && !self.minting_root
-            && !(self.fixture_owner && FIXTURE_MINT_ROOTS.contains(&self.caller.as_str()))
         {
             self.tcx.dcx().span_err(
                 span,
@@ -496,29 +480,6 @@ impl CapabilityVisitor<'_, '_> {
             return;
         }
 
-        // Git provenance is collected by Cargo's host-side build script, never
-        // by the Switchboard runtime or its actors.
-        if self.package == "switchboard"
-            && self.tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str() == "build_script_build"
-            && self.caller == "git"
-            && normalized_path == "std::process::Command::output"
-        {
-            return;
-        }
-
-        // The session-owned diagnostic writer is joined through the engine's
-        // owned-thread capability. Its one untimed park waits for queue admission
-        // or explicit finish/abort; it is not actor scheduling or a deadline.
-        // Exact resolved caller/callee and count deliberately exclude neighbors,
-        // closures, timed parking, and additional wait sites.
-        if self.package == "switchboard"
-            && self.caller == "trace::write_trace"
-            && normalized_path == "std::thread::park"
-            && self.next_timing_occurrence(&normalized_path) == 1
-        {
-            return;
-        }
-
         let backend_scheduling = is_backend_scheduling(self.tcx, def_id);
         let python_runtime_scheduling = is_python_runtime_scheduling(self.tcx, def_id);
         let Some(capability) = CAPABILITIES
@@ -533,11 +494,6 @@ impl CapabilityVisitor<'_, '_> {
             return;
         };
 
-        if self.fixture_owner
-            && matches!(capability.label, "process creation" | "OS thread creation")
-        {
-            return;
-        }
         if capability.substrate {
             if trusted_substrate_call(self.tcx, self.owner, def_id, &normalized_path) {
                 return;

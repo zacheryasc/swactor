@@ -11,33 +11,8 @@
 test-threads = 4
 slow-timeout = { period = "180s", terminate-after = 1 }
 
-[[profile.default.overrides]]
-filter = 'package(switchboard) & test(=production_fleet_and_seeded_chaos)'
-# The shared regression plan owns a 900s campaign deadline, including the seeded
-# fresh-case tail. Let bounded cleanup run before the test runner's final safety
-# deadline; broad suite timeouts stay unchanged.
-slow-timeout = { period = "960s", terminate-after = 1 }
-
-[[profile.default.overrides]]
-filter = 'package(switchboard) & test(=production_session_containment)'
-# This test starts a private multi-daemon fleet. Running a second fleet
-# alongside it consumes the same host resources as the operations it times.
-threads-required = "num-test-threads"
-
-[[profile.default.overrides]]
-filter = 'package(swactor-machine) & binary(store_contract) & test(/m01_m15_seeded_(strict|faulted)_service_histories$/)'
-# These campaigns each run 1,000 histories against real, synced SQLite WALs.
-# Keep the full campaign and a separate watchdog for host filesystem latency.
-slow-timeout = { period = "600s", terminate-after = 1 }
-
 [profile.sanity]
 # Keep the bounded execution policy explicit: `inherits` requires nextest
 # 0.9.115, and older versions silently ignore it (dropping the thread bound).
 test-threads = 4
 slow-timeout = { period = "180s", terminate-after = 1 }
-
-[[profile.sanity.overrides]]
-filter = 'package(switchboard) & test(=production_fleet_and_seeded_chaos)'
-# Sanity runs one generated case on a 90s campaign budget. Leave time for
-# bounded cleanup and the final accounting before the runner kills the test.
-slow-timeout = { period = "120s", terminate-after = 1 }

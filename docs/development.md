@@ -1,6 +1,6 @@
 # Runtime and development
 
-[Project overview](../README.md) · [Switchboard guide](../apps/switchboard/README.md) · [Myelin guide](../apps/myelin/README.md)
+[Project overview](../README.md) · [Myelin guide](../apps/myelin/README.md)
 
 ## The underlying programming model
 
@@ -81,7 +81,7 @@ To review one package's task submissions, blocking work, actor timers, and
 approved timing exceptions, request compiler notes with source locations:
 
 ```sh
-MYELIN_ACTOR_LINT_TRACE=audit:switchboard cargo check -p switchboard --all-features
+MYELIN_ACTOR_LINT_TRACE=audit:distribution cargo check -p distribution --all-features
 ```
 
 Review who *decides*, not just who schedules. An I/O adapter can perform a
@@ -99,9 +99,8 @@ cargo xtask ci --heavy    # full fuzz counts and full fleet campaign deadline
 cargo xtask ci --install-hook
 ```
 
-The default test gate runs one generated program per fuzz language and caps the
-production fleet/seeded-chaos campaign at 300 seconds with two generated cases.
-`--heavy` uses the normal fuzz counts and the full campaign deadline.
+The default test gate runs one generated program per fuzz language.
+`--heavy` uses the normal fuzz counts.
 
 A successful run on a clean tree writes `target/ci/<commit>.json`. The
 `--install-hook` command installs `tools/ci/pre-push`, which refuses to push a
@@ -194,10 +193,6 @@ IDs, execute the real components, and check independently modeled behavior:
   lifecycle, actor carrier, telemetry wire/native QUIC streams and deterministic
   advertisement masking. Native collector reconnect remains with the crate's
   dedicated telemetry-transport tests, not this bounded IR.
-- `apps/switchboard/src/fuzz_ir`: frames/partial reads, durable names/bootstrap/
-  identity/generation, real pipe and terminal sessions, owned local IPC and
-  lifecycle effects. Production authorization, TOFU routing, recovery and
-  telemetry composition remain E2E handoffs.
 
 ```sh
 cargo test --locked -p distribution --test fuzz_ir -- --nocapture
@@ -209,30 +204,22 @@ cargo test --locked -p swactor-transport --test fuzz_ir -- --nocapture
 cargo test --locked -p telemetry --test fuzz_ir -- --nocapture
 cargo test --locked -p dashboard --lib fuzz_ir -- --nocapture
 cargo test --locked -p iroh-driver --no-default-features --lib fuzz_ir -- --nocapture
-cargo test --locked -p switchboard --bin switchboard fuzz_ir -- --nocapture
-cargo test --locked -p switchboard --test fleet production_fleet_and_seeded_chaos -- --nocapture
 ```
 
 Use `DISTRIBUTION_FUZZ_SEED`, `PROCESS_FUZZ_SEED`, `SWACTOR_FUZZ_SEED`,
 `ENGINE_FUZZ_SEED`, `TRANSPORT_FUZZ_SEED`, `TELEMETRY_FUZZ_SEED`,
-`DASHBOARD_FUZZ_SEED`, `IROH_DRIVER_FUZZ_SEED` and
-`SWITCHBOARD_COMPONENT_FUZZ_SEED` for decimal generation seeds.
+`DASHBOARD_FUZZ_SEED` and `IROH_DRIVER_FUZZ_SEED` for decimal generation seeds.
 `DISTRIBUTION_FUZZ_CASES` defaults to eight programs per language (maximum 256);
 `TELEMETRY_FUZZ_CASES` defaults to six programs per language (maximum 128);
 `DASHBOARD_FUZZ_CASES` defaults to four programs per language (maximum 64);
-`IROH_DRIVER_FUZZ_CASES` and `SWITCHBOARD_COMPONENT_FUZZ_CASES` mean additional
-programs per language after their stable corpora (maximum 64 and 16).
+`IROH_DRIVER_FUZZ_CASES` sets additional programs per language after the stable
+corpus (maximum 64).
 `PROCESS_FUZZ_CASES` defaults to four additional generated programs after its
 stable corpus (maximum 64). `SWACTOR_FUZZ_CASES` and `TRANSPORT_FUZZ_CASES`
 default to eight additional programs per language after their stable corpora
 (maximum 64); `ENGINE_FUZZ_CASES` defaults to eight stepped programs after its
 stable scenarios. These are short behavioral campaigns, not claims of exhaustive
 crate coverage.
-
-`SWITCHBOARD_COMPONENT_FUZZ_REQUIRE_SUPPORTED=1` additionally requires every
-selected local program to complete. Optional unsupported programs are counted
-separately; an unsupported materialized replay is always non-success, not a
-product failure or a candidate for product-failure reduction.
 
 The core, engine and transport runners record a `coverage.json` ledger when
 `*_FUZZ_CORPUS_DIR` is set, with `planned`, `reached`, `completed`, `failed`,
@@ -274,16 +261,14 @@ DASHBOARD_FUZZ_REPLAY=/path/to/case.json \
   cargo test --locked -p dashboard --lib fuzz_ir::programs -- --exact --nocapture
 IROH_DRIVER_FUZZ_REPLAY=/path/to/case.json \
   cargo test --locked -p iroh-driver --no-default-features --lib fuzz_ir::programs -- --exact --nocapture
-SWITCHBOARD_COMPONENT_FUZZ_REPLAY=/path/to/case.json \
-  cargo test --locked -p switchboard --bin switchboard fuzz_ir::programs -- --exact --nocapture
 ```
 
 Failures retain the original program, observed evidence and a reduced candidate;
 `DISTRIBUTION_FUZZ_ARTIFACT_DIR`, `PROCESS_FUZZ_ARTIFACT_DIR`,
 `SWACTOR_FUZZ_ARTIFACT_DIR`, `ENGINE_FUZZ_ARTIFACT_DIR`,
 `TRANSPORT_FUZZ_ARTIFACT_DIR`, `TELEMETRY_FUZZ_ARTIFACT_DIR`,
-`DASHBOARD_FUZZ_ARTIFACT_DIR`, `IROH_DRIVER_FUZZ_ARTIFACT_DIR` and
-`SWITCHBOARD_COMPONENT_FUZZ_ARTIFACT_DIR` override their temporary artifact roots.
+`DASHBOARD_FUZZ_ARTIFACT_DIR` and `IROH_DRIVER_FUZZ_ARTIFACT_DIR` override their
+temporary artifact roots.
 Reduction validates prerequisites and preserves the violated invariant,
 including readiness/backpressure conditions. Native replay preserves
 the controlled partial order, not OS scheduling. Oracle-negative regressions
