@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, ReadBuf};
 
-use crate::protocol::{self, Frame, MAX_DATA};
+use crate::protocol::{self, Family as WireFamily, Frame, MAX_DATA};
 
 use super::Failure;
 use super::support::Random;
@@ -36,6 +36,34 @@ pub enum Value {
         program: String,
         args: Vec<String>,
     },
+    ShellOpen {
+        target: String,
+        command: Option<Vec<String>>,
+        pty: bool,
+        rows: u16,
+        cols: u16,
+        env: Vec<(String, String)>,
+        cwd: Option<String>,
+    },
+    Features,
+    FeaturesReply {
+        protocol: u16,
+        features: u64,
+    },
+    ShellOpenV2 {
+        target: String,
+        command: Option<String>,
+        terminal: bool,
+        rows: u16,
+        cols: u16,
+        env: Vec<(String, String)>,
+        cwd: Option<String>,
+        connect_timeout_ms: u32,
+        connection_attempts: u16,
+        family: ModelFamily,
+    },
+    Keepalive,
+    KeepaliveAck,
     Resize {
         rows: u16,
         cols: u16,
@@ -94,6 +122,55 @@ pub enum Value {
         bytes: u64,
     },
     CopyDone,
+}
+
+/// The model keeps its own family enum so an unknown wire byte is a decode
+/// error rather than an unrepresentable `Frame` value.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFamily {
+    Any,
+    Inet,
+    Inet6,
+}
+
+impl ModelFamily {
+    fn wire(self) -> u8 {
+        match self {
+            Self::Any => 0,
+            Self::Inet => 1,
+            Self::Inet6 => 2,
+        }
+    }
+
+    fn from_wire(byte: u8) -> Result<Self, ()> {
+        match byte {
+            0 => Ok(Self::Any),
+            1 => Ok(Self::Inet),
+            2 => Ok(Self::Inet6),
+            _ => Err(()),
+        }
+    }
+}
+
+impl From<WireFamily> for ModelFamily {
+    fn from(family: WireFamily) -> Self {
+        match family {
+            WireFamily::Any => Self::Any,
+            WireFamily::Inet => Self::Inet,
+            WireFamily::Inet6 => Self::Inet6,
+        }
+    }
+}
+
+impl From<ModelFamily> for WireFamily {
+    fn from(family: ModelFamily) -> Self {
+        match family {
+            ModelFamily::Any => Self::Any,
+            ModelFamily::Inet => Self::Inet,
+            ModelFamily::Inet6 => Self::Inet6,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -243,6 +320,20 @@ fn validate_value(value: &Value, allow_invalid: bool) -> Result<(), String> {
             }
             Ok(())
         }
+        Value::ShellOpen { .. } => {
+            if !allow_invalid && encode_model(value).is_err() {
+                return Err("invalid shell open".into());
+            }
+            Ok(())
+        }
+        Value::ShellOpenV2 { .. } => {
+            if !allow_invalid && encode_model(value).is_err() {
+                return Err("invalid shell open v2".into());
+            }
+            Ok(())
+        }
+        Value::Features | Value::Keepalive | Value::KeepaliveAck => Ok(()),
+        Value::FeaturesReply { .. } => Ok(()),
         Value::Open { target }
         | Value::OpenTerminal { target, .. }
         | Value::ForgetName { name: target } => {
@@ -343,6 +434,124 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
                 .ok_or(())?;
             (14u8, len)
         }
+        Value::ShellOpen {
+            target,
+            command,
+            pty,
+            rows,
+            cols,
+            env,
+            cwd,
+        } => {
+            if target.is_empty()
+                || target.len() > 256
+                || (*pty && (*rows == 0 || *cols == 0))
+                || (!*pty && (*rows != 0 || *cols != 0))
+            {
+                return Err(());
+            }
+            let joined = command.as_ref().map(|command| command.join(" "));
+            if joined
+                .as_ref()
+                .is_some_and(|command| command.len() > u16::MAX as usize || command.contains('\0'))
+                || env.len() > u16::MAX as usize
+            {
+                return Err(());
+            }
+            let mut len = 2 + target.len() + 1;
+            if *pty {
+                len += 4;
+            }
+            if let Some(command) = &joined {
+                len += 2 + command.len();
+            }
+            len += 2;
+            for (name, value) in env {
+                if name.is_empty()
+                    || name.contains(['=', '\0'])
+                    || value.contains('\0')
+                    || name.len() > u16::MAX as usize
+                    || value.len() > u16::MAX as usize
+                {
+                    return Err(());
+                }
+                len += 4 + name.len() + value.len();
+            }
+            if let Some(cwd) = cwd {
+                if cwd.is_empty() || cwd.len() > 4096 || cwd.contains('\0') {
+                    return Err(());
+                }
+                len += 2 + cwd.len();
+            }
+            if len > MODEL_MAX_DATA {
+                return Err(());
+            }
+            (33u8, len)
+        }
+        Value::Features => (34u8, 0),
+        Value::FeaturesReply { .. } => (35u8, 10),
+        Value::ShellOpenV2 {
+            target,
+            command,
+            terminal,
+            rows,
+            cols,
+            env,
+            cwd,
+            connect_timeout_ms,
+            connection_attempts,
+            family,
+        } => {
+            if target.is_empty() || target.len() > 256 {
+                return Err(());
+            }
+            if *terminal {
+                if *rows == 0 || *cols == 0 {
+                    return Err(());
+                }
+            } else if *rows != 0 || *cols != 0 {
+                return Err(());
+            }
+            let mut len = 2 + target.len() + 1;
+            if *terminal {
+                len += 4;
+            }
+            if let Some(command) = command {
+                if command.len() > u16::MAX as usize || command.contains('\0') {
+                    return Err(());
+                }
+                len += 2 + command.len();
+            }
+            if env.len() > u16::MAX as usize {
+                return Err(());
+            }
+            len += 2;
+            for (name, value) in env {
+                if name.is_empty()
+                    || name.contains(['=', '\0'])
+                    || value.contains('\0')
+                    || name.len() > u16::MAX as usize
+                    || value.len() > u16::MAX as usize
+                {
+                    return Err(());
+                }
+                len += 4 + name.len() + value.len();
+            }
+            if let Some(cwd) = cwd {
+                if cwd.is_empty() || cwd.len() > 4096 || cwd.contains('\0') {
+                    return Err(());
+                }
+                len += 2 + cwd.len();
+            }
+            let _ = (connect_timeout_ms, connection_attempts, family);
+            len += 4 + 2 + 1;
+            if len > MODEL_MAX_DATA {
+                return Err(());
+            }
+            (36u8, len)
+        }
+        Value::Keepalive => (37u8, 0),
+        Value::KeepaliveAck => (38u8, 0),
         Value::Open { target } => {
             if target.is_empty() || target.len() > 256 {
                 return Err(());
@@ -452,6 +661,102 @@ pub fn encode_model(value: &Value) -> Result<Vec<u8>, ()> {
                 bytes.extend_from_slice(&(arg.len() as u16).to_be_bytes());
                 bytes.extend_from_slice(arg.as_bytes());
             }
+        }
+        Value::ShellOpen {
+            target,
+            command,
+            pty,
+            rows,
+            cols,
+            env,
+            cwd,
+        } => {
+            bytes.extend_from_slice(&(target.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(target.as_bytes());
+            let mut flags = 0u8;
+            if command.is_some() {
+                flags |= 1;
+            }
+            if *pty {
+                flags |= 2;
+            }
+            if cwd.is_some() {
+                flags |= 4;
+            }
+            bytes.push(flags);
+            if *pty {
+                bytes.extend_from_slice(&rows.to_be_bytes());
+                bytes.extend_from_slice(&cols.to_be_bytes());
+            }
+            if let Some(command) = command {
+                let command = command.join(" ");
+                bytes.extend_from_slice(&(command.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(command.as_bytes());
+            }
+            bytes.extend_from_slice(&(env.len() as u16).to_be_bytes());
+            for (name, value) in env {
+                bytes.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.extend_from_slice(&(value.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(value.as_bytes());
+            }
+            if let Some(cwd) = cwd {
+                bytes.extend_from_slice(&(cwd.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(cwd.as_bytes());
+            }
+        }
+        Value::Features | Value::Keepalive | Value::KeepaliveAck => {}
+        Value::FeaturesReply { protocol, features } => {
+            bytes.extend_from_slice(&protocol.to_be_bytes());
+            bytes.extend_from_slice(&features.to_be_bytes());
+        }
+        Value::ShellOpenV2 {
+            target,
+            command,
+            terminal,
+            rows,
+            cols,
+            env,
+            cwd,
+            connect_timeout_ms,
+            connection_attempts,
+            family,
+        } => {
+            bytes.extend_from_slice(&(target.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(target.as_bytes());
+            let mut flags = 0u8;
+            if command.is_some() {
+                flags |= 1;
+            }
+            if *terminal {
+                flags |= 2;
+            }
+            if cwd.is_some() {
+                flags |= 4;
+            }
+            bytes.push(flags);
+            if *terminal {
+                bytes.extend_from_slice(&rows.to_be_bytes());
+                bytes.extend_from_slice(&cols.to_be_bytes());
+            }
+            if let Some(command) = command {
+                bytes.extend_from_slice(&(command.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(command.as_bytes());
+            }
+            bytes.extend_from_slice(&(env.len() as u16).to_be_bytes());
+            for (name, value) in env {
+                bytes.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.extend_from_slice(&(value.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(value.as_bytes());
+            }
+            if let Some(cwd) = cwd {
+                bytes.extend_from_slice(&(cwd.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(cwd.as_bytes());
+            }
+            bytes.extend_from_slice(&connect_timeout_ms.to_be_bytes());
+            bytes.extend_from_slice(&connection_attempts.to_be_bytes());
+            bytes.push(family.wire());
         }
         Value::Open { target } | Value::ForgetName { name: target } => {
             bytes.extend_from_slice(target.as_bytes())
@@ -685,6 +990,176 @@ pub fn decode_model(bytes: &[u8]) -> Result<(Option<Value>, usize), ()> {
                 args,
             }
         }
+        33 => {
+            let mut fields = take(declared)?;
+            let target = exec_text(&mut fields)?;
+            if target.is_empty() || target.len() > 256 {
+                return Err(());
+            }
+            let flags = *fields.first().ok_or(())?;
+            fields = &fields[1..];
+            if flags & !7 != 0 {
+                return Err(());
+            }
+            let pty = flags & 2 != 0;
+            let (rows, cols) = if pty {
+                let rows = exec_u16(&mut fields)? as u16;
+                let cols = exec_u16(&mut fields)? as u16;
+                if rows == 0 || cols == 0 {
+                    return Err(());
+                }
+                (rows, cols)
+            } else {
+                (0, 0)
+            };
+            let command = if flags & 1 != 0 {
+                let command = exec_text(&mut fields)?;
+                if command.contains('\0') {
+                    return Err(());
+                }
+                Some(vec![command])
+            } else {
+                None
+            };
+            let count = exec_u16(&mut fields)?;
+            if count > fields.len() / 4 {
+                return Err(());
+            }
+            let mut env = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name = exec_text(&mut fields)?;
+                let value = exec_text(&mut fields)?;
+                if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+                    return Err(());
+                }
+                env.push((name, value));
+            }
+            let cwd = if flags & 4 != 0 {
+                let cwd = exec_text(&mut fields)?;
+                if cwd.is_empty() || cwd.len() > 4096 || cwd.contains('\0') {
+                    return Err(());
+                }
+                Some(cwd)
+            } else {
+                None
+            };
+            if !fields.is_empty() {
+                return Err(());
+            }
+            Value::ShellOpen {
+                target,
+                command,
+                pty,
+                rows,
+                cols,
+                env,
+                cwd,
+            }
+        }
+        34 => {
+            if declared != 0 {
+                return Err(());
+            }
+            Value::Features
+        }
+        35 => {
+            if declared != 10 {
+                return Err(());
+            }
+            let data = take(10)?;
+            Value::FeaturesReply {
+                protocol: u16::from_be_bytes([data[0], data[1]]),
+                features: u64::from_be_bytes(data[2..10].try_into().map_err(|_| ())?),
+            }
+        }
+        36 => {
+            let mut fields = take(declared)?;
+            let target = exec_text(&mut fields)?;
+            if target.is_empty() || target.len() > 256 {
+                return Err(());
+            }
+            let flags = *fields.first().ok_or(())?;
+            fields = &fields[1..];
+            if flags & !7 != 0 {
+                return Err(());
+            }
+            let terminal = flags & 2 != 0;
+            let (rows, cols) = if terminal {
+                let rows = exec_u16(&mut fields)? as u16;
+                let cols = exec_u16(&mut fields)? as u16;
+                if rows == 0 || cols == 0 {
+                    return Err(());
+                }
+                (rows, cols)
+            } else {
+                (0, 0)
+            };
+            let command = if flags & 1 != 0 {
+                let command = exec_text(&mut fields)?;
+                if command.contains('\0') {
+                    return Err(());
+                }
+                Some(command)
+            } else {
+                None
+            };
+            let count = exec_u16(&mut fields)?;
+            if count > fields.len() / 4 {
+                return Err(());
+            }
+            let mut env = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name = exec_text(&mut fields)?;
+                let value = exec_text(&mut fields)?;
+                if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+                    return Err(());
+                }
+                env.push((name, value));
+            }
+            let cwd = if flags & 4 != 0 {
+                let cwd = exec_text(&mut fields)?;
+                if cwd.is_empty() || cwd.len() > 4096 || cwd.contains('\0') {
+                    return Err(());
+                }
+                Some(cwd)
+            } else {
+                None
+            };
+            let timeout = fields.get(..4).ok_or(())?;
+            let connect_timeout_ms =
+                u32::from_be_bytes([timeout[0], timeout[1], timeout[2], timeout[3]]);
+            fields = &fields[4..];
+            let connection_attempts = exec_u16(&mut fields)? as u16;
+            let family = ModelFamily::from_wire(*fields.first().ok_or(())?)?;
+            fields = &fields[1..];
+            if !fields.is_empty() {
+                return Err(());
+            }
+            Value::ShellOpenV2 {
+                target,
+                command,
+                terminal,
+                rows,
+                cols,
+                env,
+                cwd,
+                connect_timeout_ms,
+                connection_attempts,
+                family,
+            }
+        }
+        37 => {
+            if declared != 0 {
+                return Err(());
+            }
+            Value::Keepalive
+        }
+        38 => {
+            if declared != 0 {
+                return Err(());
+            }
+            Value::KeepaliveAck
+        }
         16 | 17 | 22 => {
             if declared != 8 {
                 return Err(());
@@ -847,6 +1322,22 @@ pub(super) fn from_protocol(frame: Frame) -> Value {
             program,
             args,
         },
+        Frame::ShellOpen {
+            target,
+            command,
+            pty,
+            size,
+            env,
+            cwd,
+        } => Value::ShellOpen {
+            target,
+            command,
+            pty,
+            rows: size.map_or(0, |size| size.rows),
+            cols: size.map_or(0, |size| size.cols),
+            env,
+            cwd,
+        },
         Frame::Open { target } => Value::Open { target },
         Frame::OpenTerminal { target, size } => Value::OpenTerminal {
             target,
@@ -913,6 +1404,32 @@ pub(super) fn from_protocol(frame: Frame) -> Value {
         // Admin frames are same-user local control and are not part of the
         // network shell model.
         Frame::Admin(_) | Frame::AdminResult(_) => Value::Error("local admin frame".to_owned()),
+        Frame::FeatureQuery { .. } => Value::Error("local feature query".to_owned()),
+        Frame::Features => Value::Features,
+        Frame::FeaturesReply { protocol, features } => Value::FeaturesReply { protocol, features },
+        Frame::ShellOpenV2 {
+            target,
+            command,
+            terminal,
+            env,
+            cwd,
+            connect_timeout_ms,
+            connection_attempts,
+            family,
+        } => Value::ShellOpenV2 {
+            target,
+            command,
+            terminal: terminal.is_some(),
+            rows: terminal.map_or(0, |size| size.rows),
+            cols: terminal.map_or(0, |size| size.cols),
+            env,
+            cwd,
+            connect_timeout_ms,
+            connection_attempts,
+            family: family.into(),
+        },
+        Frame::Keepalive => Value::Keepalive,
+        Frame::KeepaliveAck => Value::KeepaliveAck,
     }
 }
 
@@ -1054,6 +1571,56 @@ fn to_protocol(value: &Value) -> Frame {
             program: program.clone(),
             args: args.clone(),
         },
+        Value::ShellOpen {
+            target,
+            command,
+            pty,
+            rows,
+            cols,
+            env,
+            cwd,
+        } => Frame::ShellOpen {
+            target: target.clone(),
+            command: command.clone(),
+            pty: *pty,
+            size: pty.then_some(swactor_process::TerminalSize {
+                rows: *rows,
+                cols: *cols,
+            }),
+            env: env.clone(),
+            cwd: cwd.clone(),
+        },
+        Value::Features => Frame::Features,
+        Value::FeaturesReply { protocol, features } => Frame::FeaturesReply {
+            protocol: *protocol,
+            features: *features,
+        },
+        Value::ShellOpenV2 {
+            target,
+            command,
+            terminal,
+            rows,
+            cols,
+            env,
+            cwd,
+            connect_timeout_ms,
+            connection_attempts,
+            family,
+        } => Frame::ShellOpenV2 {
+            target: target.clone(),
+            command: command.clone(),
+            terminal: terminal.then_some(swactor_process::TerminalSize {
+                rows: *rows,
+                cols: *cols,
+            }),
+            env: env.clone(),
+            cwd: cwd.clone(),
+            connect_timeout_ms: *connect_timeout_ms,
+            connection_attempts: *connection_attempts,
+            family: (*family).into(),
+        },
+        Value::Keepalive => Frame::Keepalive,
+        Value::KeepaliveAck => Frame::KeepaliveAck,
         Value::Open { target } => Frame::Open {
             target: target.clone(),
         },
@@ -1471,6 +2038,157 @@ fn reduce_value(value: &Value) -> Vec<Value> {
             });
             let _ = (rows, cols);
         }
+        Value::ShellOpen {
+            target,
+            command,
+            pty,
+            rows,
+            cols,
+            env,
+            cwd,
+        } => {
+            if !target.is_empty() {
+                reduced.push(Value::ShellOpen {
+                    target: truncate_text(target, target.len() / 2),
+                    command: command.clone(),
+                    pty: *pty,
+                    rows: *rows,
+                    cols: *cols,
+                    env: env.clone(),
+                    cwd: cwd.clone(),
+                });
+            }
+            if command.is_some() {
+                reduced.push(Value::ShellOpen {
+                    target: target.clone(),
+                    command: None,
+                    pty: *pty,
+                    rows: *rows,
+                    cols: *cols,
+                    env: env.clone(),
+                    cwd: cwd.clone(),
+                });
+            }
+            if !env.is_empty() {
+                reduced.push(Value::ShellOpen {
+                    target: target.clone(),
+                    command: command.clone(),
+                    pty: *pty,
+                    rows: *rows,
+                    cols: *cols,
+                    env: Vec::new(),
+                    cwd: cwd.clone(),
+                });
+            }
+            if cwd.is_some() {
+                reduced.push(Value::ShellOpen {
+                    target: target.clone(),
+                    command: command.clone(),
+                    pty: *pty,
+                    rows: *rows,
+                    cols: *cols,
+                    env: env.clone(),
+                    cwd: None,
+                });
+            }
+        }
+        Value::ShellOpenV2 {
+            target,
+            command,
+            terminal,
+            rows,
+            cols,
+            env,
+            cwd,
+            connect_timeout_ms,
+            connection_attempts,
+            family,
+        } => {
+            if !target.is_empty() {
+                reduced.push(Value::ShellOpenV2 {
+                    target: truncate_text(target, target.len() / 2),
+                    command: command.clone(),
+                    terminal: *terminal,
+                    rows: *rows,
+                    cols: *cols,
+                    env: env.clone(),
+                    cwd: cwd.clone(),
+                    connect_timeout_ms: *connect_timeout_ms,
+                    connection_attempts: *connection_attempts,
+                    family: *family,
+                });
+            }
+            if command.is_some() {
+                reduced.push(Value::ShellOpenV2 {
+                    target: target.clone(),
+                    command: None,
+                    terminal: *terminal,
+                    rows: *rows,
+                    cols: *cols,
+                    env: env.clone(),
+                    cwd: cwd.clone(),
+                    connect_timeout_ms: *connect_timeout_ms,
+                    connection_attempts: *connection_attempts,
+                    family: *family,
+                });
+            }
+            if !env.is_empty() {
+                reduced.push(Value::ShellOpenV2 {
+                    target: target.clone(),
+                    command: command.clone(),
+                    terminal: *terminal,
+                    rows: *rows,
+                    cols: *cols,
+                    env: Vec::new(),
+                    cwd: cwd.clone(),
+                    connect_timeout_ms: *connect_timeout_ms,
+                    connection_attempts: *connection_attempts,
+                    family: *family,
+                });
+            }
+            if cwd.is_some() {
+                reduced.push(Value::ShellOpenV2 {
+                    target: target.clone(),
+                    command: command.clone(),
+                    terminal: *terminal,
+                    rows: *rows,
+                    cols: *cols,
+                    env: env.clone(),
+                    cwd: None,
+                    connect_timeout_ms: *connect_timeout_ms,
+                    connection_attempts: *connection_attempts,
+                    family: *family,
+                });
+            }
+            if *terminal {
+                reduced.push(Value::ShellOpenV2 {
+                    target: target.clone(),
+                    command: command.clone(),
+                    terminal: false,
+                    rows: 0,
+                    cols: 0,
+                    env: env.clone(),
+                    cwd: cwd.clone(),
+                    connect_timeout_ms: *connect_timeout_ms,
+                    connection_attempts: *connection_attempts,
+                    family: *family,
+                });
+            }
+            if *connect_timeout_ms != 0 || *connection_attempts != 0 {
+                reduced.push(Value::ShellOpenV2 {
+                    target: target.clone(),
+                    command: command.clone(),
+                    terminal: *terminal,
+                    rows: *rows,
+                    cols: *cols,
+                    env: env.clone(),
+                    cwd: cwd.clone(),
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: *family,
+                });
+            }
+        }
         Value::Resize { .. } => reduced.push(Value::Resize { rows: 1, cols: 1 }),
         Value::Stdin(data) => {
             for data in shrink_data(data) {
@@ -1538,9 +2256,28 @@ fn reduce_value(value: &Value) -> Vec<Value> {
         | Value::CopyGet { .. }
         | Value::CopyData { .. }
         | Value::CopyDone => {}
-        Value::Describe | Value::Ready | Value::StdinClosed | Value::Ping => {}
+        Value::Features
+        | Value::FeaturesReply { .. }
+        | Value::Keepalive
+        | Value::KeepaliveAck
+        | Value::Describe
+        | Value::Ready
+        | Value::StdinClosed
+        | Value::Ping => {}
     }
     reduced
+}
+
+fn v2_probe(target: &str, flags: u8, tail: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(target.len() as u16).to_be_bytes());
+    body.extend_from_slice(target.as_bytes());
+    body.push(flags);
+    body.extend_from_slice(tail);
+    let mut wire = vec![36];
+    wire.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    wire.extend_from_slice(&body);
+    wire
 }
 
 pub fn seeds() -> Vec<Case> {
@@ -1565,6 +2302,22 @@ pub fn seeds() -> Vec<Case> {
         vec![5, 0, 0, 0x40, 1],
         vec![0],
         vec![0, 0, 0],
+        vec![34, 0, 0, 0, 1, 0],
+        vec![35, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        vec![37, 0, 0, 0, 1, 0],
+        vec![38, 0, 0, 0, 1, 0],
+        v2_probe("m", 0, &[]),
+        v2_probe("m", 8, &[0, 0]),
+        v2_probe("m", 2, &[0, 0, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0]),
+        v2_probe("m", 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
+        v2_probe("m", 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]),
+        v2_probe(
+            "m",
+            0,
+            &[
+                0, 1, 0, 3, b'N', b'A', b'=', 0, 1, b'v', 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
     ] {
         malformed.push(Op::Decode { bytes, chunk: 1 });
     }
@@ -1603,7 +2356,47 @@ pub fn seeds() -> Vec<Case> {
             program: "/bin/echo".into(),
             args: vec!["".into(), "$HOME; * ' \"\n".into(), "雪é".into()],
         },
+        Value::ShellOpen {
+            target: "node".into(),
+            command: Some(vec!["printf %s \"$HOME; é\"".into()]),
+            pty: true,
+            rows: 40,
+            cols: 100,
+            env: vec![("LANG".into(), "C".into()), ("EMPTY".into(), String::new())],
+            cwd: Some("/tmp/one file".into()),
+        },
         Value::Version("6b7e71a0-dirty".into()),
+        Value::Features,
+        Value::FeaturesReply {
+            protocol: 2,
+            features: 0b1111,
+        },
+        Value::ShellOpenV2 {
+            target: "node".into(),
+            command: Some("printf '%s' \"$HOME; é\"".into()),
+            terminal: true,
+            rows: 40,
+            cols: 100,
+            env: vec![("LANG".into(), "C".into()), ("EMPTY".into(), String::new())],
+            cwd: Some("/tmp/one file".into()),
+            connect_timeout_ms: 7_000,
+            connection_attempts: 3,
+            family: ModelFamily::Inet6,
+        },
+        Value::ShellOpenV2 {
+            target: "node".into(),
+            command: None,
+            terminal: false,
+            rows: 0,
+            cols: 0,
+            env: Vec::new(),
+            cwd: None,
+            connect_timeout_ms: 0,
+            connection_attempts: 0,
+            family: ModelFamily::Any,
+        },
+        Value::Keepalive,
+        Value::KeepaliveAck,
     ];
     let mut cases = vec![
         Case { ops: malformed },
@@ -1618,7 +2411,13 @@ pub fn seeds() -> Vec<Case> {
         },
         Case {
             ops: vec![Op::RoundTrip {
-                frames: values,
+                frames: values[..8].to_vec(),
+                chunk: 1,
+            }],
+        },
+        Case {
+            ops: vec![Op::RoundTrip {
+                frames: values[8..].to_vec(),
                 chunk: 1,
             }],
         },
@@ -1846,7 +2645,7 @@ fn random_value(random: &mut Random) -> Value {
             .map(|_| (b'a' + random.below(26) as u8) as char)
             .collect::<String>()
     };
-    match random.below(30) {
+    match random.below(35) {
         0 => Value::Open {
             target: text(random, 12),
         },
@@ -1923,6 +2722,46 @@ fn random_value(random: &mut Random) -> Value {
             bytes: random.next(),
         },
         29 => Value::CopyDone,
+        30 => Value::Features,
+        31 => Value::FeaturesReply {
+            protocol: random.below(65536) as u16,
+            features: random.next(),
+        },
+        32 => {
+            let terminal = random.below(2) != 0;
+            let (rows, cols) = if terminal {
+                (1 + random.below(64) as u16, 1 + random.below(64) as u16)
+            } else {
+                (0, 0)
+            };
+            let command = (random.below(2) != 0).then(|| text(random, 12));
+            let mut env = Vec::new();
+            for _ in 0..random.below(3) {
+                let name = text(random, 8);
+                let value = text(random, 8);
+                env.push((name, value));
+            }
+            let cwd = (random.below(2) != 0).then(|| text(random, 16));
+            let family = match random.below(3) {
+                0 => ModelFamily::Any,
+                1 => ModelFamily::Inet,
+                _ => ModelFamily::Inet6,
+            };
+            Value::ShellOpenV2 {
+                target: text(random, 12),
+                command,
+                terminal,
+                rows,
+                cols,
+                env,
+                cwd,
+                connect_timeout_ms: random.next() as u32,
+                connection_attempts: random.next() as u16,
+                family,
+            }
+        }
+        33 => Value::Keepalive,
+        34 => Value::KeepaliveAck,
         _ => {
             let len = 1 + random.below(12);
             Value::ForgetName {
@@ -2144,5 +2983,159 @@ mod tests {
         let oversized = [5, 0, 0, 0x40, 0x01];
         assert!(decode_model(&oversized).is_err());
         assert!(encode_model(&Value::Stdin(vec![0; MAX_DATA + 1])).is_err());
+    }
+
+    #[test]
+    fn fuzz_ir_v2_frames_round_trip_and_reject_malformed_fields() {
+        let values = vec![
+            Value::Features,
+            Value::FeaturesReply {
+                protocol: 0,
+                features: u64::MAX,
+            },
+            Value::ShellOpenV2 {
+                target: "member".into(),
+                command: Some("printf %s \"$HOME; é\"".into()),
+                terminal: true,
+                rows: 40,
+                cols: 100,
+                env: vec![("LANG".into(), "C".into()), ("EMPTY".into(), String::new())],
+                cwd: Some("/tmp/one file".into()),
+                connect_timeout_ms: u32::MAX,
+                connection_attempts: u16::MAX,
+                family: ModelFamily::Inet6,
+            },
+            Value::ShellOpenV2 {
+                target: "member".into(),
+                command: None,
+                terminal: false,
+                rows: 0,
+                cols: 0,
+                env: Vec::new(),
+                cwd: None,
+                connect_timeout_ms: 0,
+                connection_attempts: 0,
+                family: ModelFamily::Any,
+            },
+            Value::ShellOpenV2 {
+                target: "member".into(),
+                command: Some(String::new()),
+                terminal: false,
+                rows: 0,
+                cols: 0,
+                env: Vec::new(),
+                cwd: None,
+                connect_timeout_ms: 0,
+                connection_attempts: 1,
+                family: ModelFamily::Inet,
+            },
+            Value::Keepalive,
+            Value::KeepaliveAck,
+        ];
+        for value in &values {
+            let bytes = encode_model(value).unwrap();
+            assert_eq!(
+                decode_model(&bytes).unwrap(),
+                (Some(value.clone()), bytes.len())
+            );
+        }
+        let case = Case {
+            ops: vec![Op::RoundTrip {
+                frames: values,
+                chunk: 1,
+            }],
+        };
+        case.run().unwrap();
+
+        let malformed = [
+            v2_probe("m", 0, &[]),
+            v2_probe("m", 8, &[0, 0]),
+            v2_probe("m", 2, &[0, 0, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0]),
+            v2_probe("m", 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
+            v2_probe("m", 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]),
+            v2_probe(
+                "m",
+                0,
+                &[
+                    0, 1, 0, 3, b'N', b'A', b'=', 0, 1, b'v', 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+            vec![34, 0, 0, 0, 1, 0],
+            vec![35, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![37, 0, 0, 0, 1, 0],
+            vec![38, 0, 0, 0, 1, 0],
+        ];
+        for bytes in malformed {
+            assert!(decode_model(&bytes).is_err(), "accepted {bytes:?}");
+        }
+
+        let invalid = [
+            Value::ShellOpenV2 {
+                target: String::new(),
+                command: None,
+                terminal: false,
+                rows: 0,
+                cols: 0,
+                env: Vec::new(),
+                cwd: None,
+                connect_timeout_ms: 0,
+                connection_attempts: 0,
+                family: ModelFamily::Any,
+            },
+            Value::ShellOpenV2 {
+                target: "member".into(),
+                command: None,
+                terminal: true,
+                rows: 0,
+                cols: 80,
+                env: Vec::new(),
+                cwd: None,
+                connect_timeout_ms: 0,
+                connection_attempts: 0,
+                family: ModelFamily::Any,
+            },
+            Value::ShellOpenV2 {
+                target: "member".into(),
+                command: Some("bad\0command".into()),
+                terminal: false,
+                rows: 0,
+                cols: 0,
+                env: Vec::new(),
+                cwd: None,
+                connect_timeout_ms: 0,
+                connection_attempts: 0,
+                family: ModelFamily::Any,
+            },
+            Value::ShellOpenV2 {
+                target: "member".into(),
+                command: None,
+                terminal: false,
+                rows: 0,
+                cols: 0,
+                env: vec![("A=B".into(), "v".into())],
+                cwd: None,
+                connect_timeout_ms: 0,
+                connection_attempts: 0,
+                family: ModelFamily::Any,
+            },
+            Value::ShellOpenV2 {
+                target: "member".into(),
+                command: None,
+                terminal: false,
+                rows: 0,
+                cols: 0,
+                env: Vec::new(),
+                cwd: Some(String::new()),
+                connect_timeout_ms: 0,
+                connection_attempts: 0,
+                family: ModelFamily::Any,
+            },
+        ];
+        for value in invalid {
+            assert!(encode_model(&value).is_err(), "accepted {value:?}");
+        }
+        for seed in seeds() {
+            seed.validate().unwrap();
+        }
     }
 }

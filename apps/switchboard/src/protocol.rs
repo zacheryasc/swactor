@@ -8,6 +8,35 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAX_DATA: usize = 16 * 1024;
 pub const MAX_MEASUREMENT_CHUNK: usize = 8 * 1024;
 
+/// Address family requested for a native connection. `Any` lets the dialer
+/// pick; `Inet` and `Inet6` are hard filters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Family {
+    #[default]
+    Any,
+    Inet,
+    Inet6,
+}
+
+impl Family {
+    pub const fn wire(self) -> u8 {
+        match self {
+            Self::Any => 0,
+            Self::Inet => 1,
+            Self::Inet6 => 2,
+        }
+    }
+
+    pub fn from_wire(byte: u8) -> Result<Self> {
+        match byte {
+            0 => Ok(Self::Any),
+            1 => Ok(Self::Inet),
+            2 => Ok(Self::Inet6),
+            _ => bail!("invalid address family {byte}"),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Frame {
     Open {
@@ -22,6 +51,44 @@ pub enum Frame {
         program: String,
         args: Vec<String>,
     },
+    /// One `ssh` native session. The command vector is joined with one ASCII
+    /// space on the wire; the daemon runs that string through the account
+    /// shell. Decoding therefore yields at most one joined element.
+    ShellOpen {
+        target: String,
+        command: Option<Vec<String>>,
+        pty: bool,
+        size: Option<TerminalSize>,
+        env: Vec<(String, String)>,
+        cwd: Option<String>,
+    },
+    /// Capability query sent before a `ShellOpenV2`.
+    Features,
+    /// Local-control proxy: ask the daemon to query the named peer. The peer
+    /// receives [`Frame::Features`] on a fresh shell stream; the daemon relays
+    /// the answer. A pre-v2 peer closes that stream and the daemon answers
+    /// with an empty feature set.
+    FeatureQuery {
+        target: String,
+    },
+    FeaturesReply {
+        protocol: u16,
+        features: u64,
+    },
+    /// Versioned native shell open. `terminal.is_some()` is the PTY flag.
+    ShellOpenV2 {
+        target: String,
+        command: Option<String>,
+        terminal: Option<TerminalSize>,
+        env: Vec<(String, String)>,
+        cwd: Option<String>,
+        connect_timeout_ms: u32,
+        connection_attempts: u16,
+        family: Family,
+    },
+    /// Liveness probe; any inbound frame resets the shim's timer.
+    Keepalive,
+    KeepaliveAck,
     Resize(TerminalSize),
     Describe,
     Name(String),
@@ -334,6 +401,11 @@ fn validate_header(tag: u8, len: usize) -> Result<()> {
         24 => (7..=MAX_MEASUREMENT_CHUNK + 6).contains(&len),
         25 | 26 => len == 16,
         31 | 32 => len != 0,
+        33 => true,
+        34 | 37 | 38 => len == 0,
+        39 => (1..=256).contains(&len),
+        35 => len == 10,
+        36 => true,
         20 | 21 => bail!("reserved shell frame tag {tag}"),
         _ => bail!("unknown shell frame {tag}"),
     };
@@ -428,6 +500,7 @@ fn decode_control(tag: u8, mut body: &[u8]) -> Result<Frame> {
                 args,
             }
         }
+        33 => decode_shell_open(&mut body)?,
         16 | 17 | 22 => {
             let token = u64::from_be_bytes(field(&mut body)?);
             match tag {
@@ -502,6 +575,33 @@ fn decode_control(tag: u8, mut body: &[u8]) -> Result<Frame> {
             frame
         }
         30 => Frame::CopyDone,
+        34 => {
+            ensure!(body.is_empty(), "trailing features payload");
+            Frame::Features
+        }
+        39 => {
+            let target = text(body)?;
+            ensure!(
+                !target.is_empty() && target.len() <= 256 && !target.contains('\0'),
+                "invalid feature query target"
+            );
+            Frame::FeatureQuery { target }
+        }
+        35 => {
+            let protocol = u16::from_be_bytes(field(&mut body)?);
+            let features = u64::from_be_bytes(field(&mut body)?);
+            ensure!(body.is_empty(), "trailing features reply payload");
+            Frame::FeaturesReply { protocol, features }
+        }
+        36 => decode_shell_open_v2(&mut body)?,
+        37 => {
+            ensure!(body.is_empty(), "trailing keepalive payload");
+            Frame::Keepalive
+        }
+        38 => {
+            ensure!(body.is_empty(), "trailing keepalive ack payload");
+            Frame::KeepaliveAck
+        }
         31 | 32 => {
             ensure!(!body.is_empty(), "empty admin frame");
             if tag == 31 {
@@ -524,6 +624,281 @@ fn copy_text_len(text: &str, max: usize) -> Result<usize> {
         "invalid copy header field"
     );
     Ok(2 + text.len())
+}
+
+const SHELL_OPEN_COMMAND: u8 = 1;
+const SHELL_OPEN_PTY: u8 = 2;
+const SHELL_OPEN_CWD: u8 = 4;
+
+fn decode_shell_open(body: &mut &[u8]) -> Result<Frame> {
+    let target = read_exec_text(body)?;
+    ensure!(
+        !target.is_empty() && target.len() <= 256,
+        "invalid node selector"
+    );
+    let [flags] = field(body)?;
+    ensure!(flags & !7 == 0, "unknown shell open flags");
+    let pty = flags & SHELL_OPEN_PTY != 0;
+    let size = if pty {
+        let size = TerminalSize {
+            rows: u16::from_be_bytes(field(body)?),
+            cols: u16::from_be_bytes(field(body)?),
+        };
+        ensure!(
+            size.rows != 0 && size.cols != 0,
+            "terminal dimensions must be nonzero"
+        );
+        Some(size)
+    } else {
+        None
+    };
+    let command = if flags & SHELL_OPEN_COMMAND != 0 {
+        let command = read_exec_text(body)?;
+        ensure!(!command.contains('\0'), "shell command contains NUL");
+        Some(vec![command])
+    } else {
+        None
+    };
+    let count = u16::from_be_bytes(field(body)?) as usize;
+    ensure!(count <= body.len() / 4, "invalid shell environment count");
+    let mut env = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = read_exec_text(body)?;
+        let value = read_exec_text(body)?;
+        ensure!(
+            !name.is_empty() && !name.contains('=') && !name.contains('\0'),
+            "invalid shell environment name"
+        );
+        ensure!(
+            !value.contains('\0'),
+            "shell environment value contains NUL"
+        );
+        env.push((name, value));
+    }
+    let cwd = if flags & SHELL_OPEN_CWD != 0 {
+        let cwd = read_exec_text(body)?;
+        ensure!(
+            !cwd.is_empty() && cwd.len() <= 4096 && !cwd.contains('\0'),
+            "invalid working directory"
+        );
+        Some(cwd)
+    } else {
+        None
+    };
+    ensure!(body.is_empty(), "trailing shell open payload");
+    Ok(Frame::ShellOpen {
+        target,
+        command,
+        pty,
+        size,
+        env,
+        cwd,
+    })
+}
+
+fn shell_open_len(
+    target: &str,
+    command: Option<&[String]>,
+    pty: bool,
+    size: Option<TerminalSize>,
+    env: &[(String, String)],
+    cwd: Option<&str>,
+) -> Result<usize> {
+    ensure!(
+        !target.is_empty() && target.len() <= 256,
+        "invalid node selector"
+    );
+    ensure!(
+        pty == size.is_some(),
+        "shell open terminal size must match its PTY flag"
+    );
+    let mut len = 2 + target.len() + 1;
+    if let Some(size) = size {
+        ensure!(
+            size.rows != 0 && size.cols != 0,
+            "terminal dimensions must be nonzero"
+        );
+        len += 4;
+    }
+    if let Some(command) = command {
+        let command = command.join(" ");
+        ensure!(
+            command.len() <= u16::MAX as usize && !command.contains('\0'),
+            "shell command too long"
+        );
+        len += 2 + command.len();
+    }
+    ensure!(
+        env.len() <= u16::MAX as usize && env.len() <= MAX_DATA / 4,
+        "shell environment too large"
+    );
+    len += 2;
+    for (name, value) in env {
+        ensure!(
+            !name.is_empty() && !name.contains('=') && !name.contains('\0'),
+            "invalid shell environment name"
+        );
+        ensure!(
+            !value.contains('\0'),
+            "shell environment value contains NUL"
+        );
+        ensure!(
+            name.len() <= u16::MAX as usize && value.len() <= u16::MAX as usize,
+            "shell environment entry too long"
+        );
+        len += 4 + name.len() + value.len();
+        ensure!(len <= MAX_DATA, "shell open request too large");
+    }
+    if let Some(cwd) = cwd {
+        ensure!(
+            !cwd.is_empty() && cwd.len() <= 4096 && !cwd.contains('\0'),
+            "invalid working directory"
+        );
+        len += 2 + cwd.len();
+    }
+    ensure!(len <= MAX_DATA, "shell open request too large");
+    Ok(len)
+}
+
+fn write_shell_text(body: &mut Vec<u8>, text: &str) {
+    body.extend_from_slice(&(text.len() as u16).to_be_bytes());
+    body.extend_from_slice(text.as_bytes());
+}
+
+const SHELL_OPEN_V2_COMMAND: u8 = 1;
+const SHELL_OPEN_V2_TERMINAL: u8 = 2;
+const SHELL_OPEN_V2_CWD: u8 = 4;
+
+fn shell_open_v2_len(
+    target: &str,
+    command: Option<&str>,
+    terminal: Option<TerminalSize>,
+    env: &[(String, String)],
+    cwd: Option<&str>,
+) -> Result<usize> {
+    ensure!(
+        !target.is_empty() && target.len() <= 256,
+        "invalid node selector"
+    );
+    let mut len = 2 + target.len() + 1;
+    if let Some(command) = command {
+        ensure!(
+            command.len() <= u16::MAX as usize && !command.contains('\0'),
+            "shell command too long"
+        );
+        len += 2 + command.len();
+    }
+    if let Some(size) = terminal {
+        ensure!(
+            size.rows != 0 && size.cols != 0,
+            "terminal dimensions must be nonzero"
+        );
+        len += 4;
+    }
+    ensure!(
+        env.len() <= u16::MAX as usize,
+        "too many shell environment entries"
+    );
+    len += 2;
+    for (name, value) in env {
+        ensure!(
+            !name.is_empty() && !name.contains('=') && !name.contains('\0'),
+            "invalid shell environment name"
+        );
+        ensure!(
+            !value.contains('\0'),
+            "shell environment value contains NUL"
+        );
+        ensure!(
+            name.len() <= u16::MAX as usize && value.len() <= u16::MAX as usize,
+            "shell environment entry too long"
+        );
+        len += 4 + name.len() + value.len();
+    }
+    if let Some(cwd) = cwd {
+        ensure!(
+            !cwd.is_empty() && cwd.len() <= 4096 && !cwd.contains('\0'),
+            "invalid working directory"
+        );
+        len += 2 + cwd.len();
+    }
+    len += 4 + 2 + 1;
+    ensure!(len <= MAX_DATA, "shell open v2 request too large");
+    Ok(len)
+}
+
+fn decode_shell_open_v2(body: &mut &[u8]) -> Result<Frame> {
+    let target = read_exec_text(body)?;
+    ensure!(
+        !target.is_empty() && target.len() <= 256,
+        "invalid node selector"
+    );
+    let [flags] = field(body)?;
+    ensure!(
+        flags & !(SHELL_OPEN_V2_COMMAND | SHELL_OPEN_V2_TERMINAL | SHELL_OPEN_V2_CWD) == 0,
+        "unknown shell open v2 flags"
+    );
+    let terminal = if flags & SHELL_OPEN_V2_TERMINAL != 0 {
+        let size = TerminalSize {
+            rows: u16::from_be_bytes(field(body)?),
+            cols: u16::from_be_bytes(field(body)?),
+        };
+        ensure!(
+            size.rows != 0 && size.cols != 0,
+            "terminal dimensions must be nonzero"
+        );
+        Some(size)
+    } else {
+        None
+    };
+    let command = if flags & SHELL_OPEN_V2_COMMAND != 0 {
+        let command = read_exec_text(body)?;
+        ensure!(!command.contains('\0'), "shell command contains NUL");
+        Some(command)
+    } else {
+        None
+    };
+    let count = u16::from_be_bytes(field(body)?) as usize;
+    ensure!(count <= body.len() / 4, "invalid shell environment count");
+    let mut env = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = read_exec_text(body)?;
+        let value = read_exec_text(body)?;
+        ensure!(
+            !name.is_empty() && !name.contains('=') && !name.contains('\0'),
+            "invalid shell environment name"
+        );
+        ensure!(
+            !value.contains('\0'),
+            "shell environment value contains NUL"
+        );
+        env.push((name, value));
+    }
+    let cwd = if flags & SHELL_OPEN_V2_CWD != 0 {
+        let cwd = read_exec_text(body)?;
+        ensure!(
+            !cwd.is_empty() && cwd.len() <= 4096 && !cwd.contains('\0'),
+            "invalid working directory"
+        );
+        Some(cwd)
+    } else {
+        None
+    };
+    let connect_timeout_ms = u32::from_be_bytes(field(body)?);
+    let connection_attempts = u16::from_be_bytes(field(body)?);
+    let [family] = field(body)?;
+    let family = Family::from_wire(family)?;
+    ensure!(body.is_empty(), "trailing shell open v2 payload");
+    Ok(Frame::ShellOpenV2 {
+        target,
+        command,
+        terminal,
+        env,
+        cwd,
+        connect_timeout_ms,
+        connection_attempts,
+        family,
+    })
 }
 
 fn exec_len(target: &str, program: &str, args: &[String]) -> Result<usize> {
@@ -580,6 +955,41 @@ fn frame_header(frame: &Frame) -> Result<[u8; 5]> {
             program,
             args,
         } => (14, exec_len(target, program, args)?),
+        Frame::ShellOpen {
+            target,
+            command,
+            pty,
+            size,
+            env,
+            cwd,
+        } => (
+            33,
+            shell_open_len(target, command.as_deref(), *pty, *size, env, cwd.as_deref())?,
+        ),
+        Frame::Features => (34, 0),
+        Frame::FeatureQuery { target } => {
+            ensure!(
+                !target.is_empty() && target.len() <= 256 && !target.contains('\0'),
+                "invalid feature query target"
+            );
+            (39, target.len())
+        }
+        Frame::FeaturesReply { .. } => (35, 10),
+        Frame::ShellOpenV2 {
+            target,
+            command,
+            terminal,
+            env,
+            cwd,
+            connect_timeout_ms: _,
+            connection_attempts: _,
+            family: _,
+        } => (
+            36,
+            shell_open_v2_len(target, command.as_deref(), *terminal, env, cwd.as_deref())?,
+        ),
+        Frame::Keepalive => (37, 0),
+        Frame::KeepaliveAck => (38, 0),
         Frame::Resize(size) => {
             ensure!(
                 size.rows != 0 && size.cols != 0,
@@ -707,6 +1117,12 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) 
         let mut buffer = Vec::with_capacity(5 + len);
         buffer.extend_from_slice(&header);
         encode_control(&mut buffer, frame);
+        debug_assert_eq!(
+            buffer.len(),
+            5 + len,
+            "shell frame {} header/payload length mismatch",
+            header[0]
+        );
         writer.write_all(&buffer).await?;
     }
     writer.flush().await?;
@@ -760,6 +1176,90 @@ fn encode_control(body: &mut Vec<u8>, frame: &Frame) {
             body.extend_from_slice(&(args.len() as u16).to_be_bytes());
             for arg in args {
                 write_exec_text(body, arg);
+            }
+        }
+        Frame::Features | Frame::Keepalive | Frame::KeepaliveAck => {}
+        Frame::FeatureQuery { target } => body.extend_from_slice(target.as_bytes()),
+        Frame::FeaturesReply { protocol, features } => {
+            body.extend_from_slice(&protocol.to_be_bytes());
+            body.extend_from_slice(&features.to_be_bytes());
+        }
+        Frame::ShellOpenV2 {
+            target,
+            command,
+            terminal,
+            env,
+            cwd,
+            connect_timeout_ms,
+            connection_attempts,
+            family,
+        } => {
+            write_shell_text(body, target);
+            let mut flags = 0u8;
+            if command.is_some() {
+                flags |= SHELL_OPEN_V2_COMMAND;
+            }
+            if terminal.is_some() {
+                flags |= SHELL_OPEN_V2_TERMINAL;
+            }
+            if cwd.is_some() {
+                flags |= SHELL_OPEN_V2_CWD;
+            }
+            body.push(flags);
+            if let Some(size) = terminal {
+                body.extend_from_slice(&size.rows.to_be_bytes());
+                body.extend_from_slice(&size.cols.to_be_bytes());
+            }
+            if let Some(command) = command {
+                write_shell_text(body, command);
+            }
+            body.extend_from_slice(&(env.len() as u16).to_be_bytes());
+            for (name, value) in env {
+                write_shell_text(body, name);
+                write_shell_text(body, value);
+            }
+            if let Some(cwd) = cwd {
+                write_shell_text(body, cwd);
+            }
+            body.extend_from_slice(&connect_timeout_ms.to_be_bytes());
+            body.extend_from_slice(&connection_attempts.to_be_bytes());
+            body.push(family.wire());
+        }
+        Frame::ShellOpen {
+            target,
+            command,
+            pty,
+            size,
+            env,
+            cwd,
+        } => {
+            write_shell_text(body, target);
+            let mut flags = 0u8;
+            if command.is_some() {
+                flags |= SHELL_OPEN_COMMAND;
+            }
+            if *pty {
+                flags |= SHELL_OPEN_PTY;
+            }
+            if cwd.is_some() {
+                flags |= SHELL_OPEN_CWD;
+            }
+            body.push(flags);
+            if let Some(size) = size {
+                debug_assert!(*pty);
+                body.extend_from_slice(&size.rows.to_be_bytes());
+                body.extend_from_slice(&size.cols.to_be_bytes());
+            }
+            if let Some(command) = command {
+                write_shell_text(body, &command.join(" "));
+            }
+            body.extend_from_slice(&(env.len() as u16).to_be_bytes());
+            for (name, value) in env {
+                write_shell_text(body, name);
+                write_shell_text(body, value);
+            }
+            if let Some(cwd) = cwd {
+                write_shell_text(body, cwd);
             }
         }
         Frame::Resize(size) => {
@@ -866,6 +1366,20 @@ mod tests {
                     program: "printf".to_owned(),
                     args: vec!["%s".to_owned(), String::new(), "'$HOME; é".to_owned()],
                 },
+                Frame::ShellOpen {
+                    target: "member".to_owned(),
+                    command: Some(vec!["printf '%s' \"$HOME; é\"".to_owned()]),
+                    pty: true,
+                    size: Some(TerminalSize {
+                        rows: 40,
+                        cols: 100,
+                    }),
+                    env: vec![
+                        ("LANG".to_owned(), "C".to_owned()),
+                        ("EMPTY".to_owned(), String::new()),
+                    ],
+                    cwd: Some("/tmp/one file".to_owned()),
+                },
                 Frame::Version("6b7e71a0-dirty".to_owned()),
                 Frame::MeasureBegin {
                     run_id: [7; 16],
@@ -896,6 +1410,349 @@ mod tests {
                 Frame::CopyDone,
                 Frame::Admin(br#"{"version":1,"op":"status"}"#.to_vec()),
                 Frame::AdminResult(br#"{"node":"x"}"#.to_vec()),
+            ];
+            let send = async {
+                for frame in &frames {
+                    write_frame(&mut writer, frame).await.unwrap();
+                }
+                writer.shutdown().await.unwrap();
+            };
+            let receive = async {
+                for expected in &frames {
+                    assert_eq!(
+                        read_frame(&mut reader).await.unwrap().as_ref(),
+                        Some(expected)
+                    );
+                }
+                assert_eq!(read_frame(&mut reader).await.unwrap(), None);
+            };
+            tokio::join!(send, receive);
+        });
+    }
+
+    #[test]
+    fn v2_shell_open_rejects_invalid_fields_before_writing() {
+        engine_test!({
+            let long = "x".repeat(65536);
+            let mut output = Vec::new();
+            let frames = [
+                Frame::ShellOpenV2 {
+                    target: String::new(),
+                    command: None,
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "m".repeat(257),
+                    command: None,
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: Some("bad\0command".to_owned()),
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: Some(long.clone()),
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: Some(TerminalSize { rows: 0, cols: 80 }),
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: Some(TerminalSize { rows: 24, cols: 0 }),
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: vec![(String::new(), "value".to_owned())],
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: vec![("NA=ME".to_owned(), "value".to_owned())],
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: vec![("NAME\0".to_owned(), "value".to_owned())],
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: vec![("NAME".to_owned(), "val\0ue".to_owned())],
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: Some(String::new()),
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: Some("bad\0cwd".to_owned()),
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: Some("c".repeat(4097)),
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: vec![("A".to_owned(), "B".to_owned()); MAX_DATA / 4],
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: vec![("A".repeat(65536), "B".to_owned())],
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: vec![("A".to_owned(), "B".repeat(65536))],
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+            ];
+            for frame in frames {
+                assert!(
+                    write_frame(&mut output, &frame).await.is_err(),
+                    "accepted {frame:?}"
+                );
+                assert!(output.is_empty(), "invalid v2 frame wrote a partial header");
+            }
+        });
+    }
+
+    #[test]
+    fn v2_frames_reject_malformed_wire() {
+        engine_test!({
+            fn v2(target: &str, flags: u8, tail: &[u8]) -> Vec<u8> {
+                let mut body = Vec::new();
+                body.extend_from_slice(&(target.len() as u16).to_be_bytes());
+                body.extend_from_slice(target.as_bytes());
+                body.push(flags);
+                body.extend_from_slice(tail);
+                let mut wire = vec![36];
+                wire.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                wire.extend_from_slice(&body);
+                wire
+            }
+            let terminal = |rows: u16, cols: u16, tail: &[u8]| {
+                let mut bytes = rows.to_be_bytes().to_vec();
+                bytes.extend_from_slice(&cols.to_be_bytes());
+                bytes.extend_from_slice(tail);
+                bytes
+            };
+            let fields = |count: u16, env: &[u8], cwd: &[u8], tail: &[u8]| {
+                let mut bytes = count.to_be_bytes().to_vec();
+                bytes.extend_from_slice(env);
+                bytes.extend_from_slice(cwd);
+                bytes.extend_from_slice(tail);
+                bytes
+            };
+            let v2_tail = |timeout: u32, attempts: u16, family: u8| {
+                let mut bytes = timeout.to_be_bytes().to_vec();
+                bytes.extend_from_slice(&attempts.to_be_bytes());
+                bytes.push(family);
+                bytes
+            };
+            let text = |value: &str| {
+                let mut bytes = (value.len() as u16).to_be_bytes().to_vec();
+                bytes.extend_from_slice(value.as_bytes());
+                bytes
+            };
+            let mut empty_env = Vec::new();
+            empty_env.extend_from_slice(&0u16.to_be_bytes());
+            let mut invalid_env = 1u16.to_be_bytes().to_vec();
+            invalid_env.extend_from_slice(&text("NA=ME"));
+            invalid_env.extend_from_slice(&text("value"));
+            let mut good_tail = empty_env.clone();
+            good_tail.extend_from_slice(&v2_tail(0, 0, 0));
+            let mut cwd_tail = empty_env.clone();
+            cwd_tail.extend_from_slice(&text("/"));
+            cwd_tail.extend_from_slice(&v2_tail(0, 0, 0));
+            let mut trailing = good_tail.clone();
+            trailing.push(0);
+
+            let cases = vec![
+                vec![34, 0, 0, 0, 1, 0],
+                vec![35, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                vec![35, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                vec![37, 0, 0, 0, 1, 0],
+                vec![38, 0, 0, 0, 1, 0],
+                vec![20, 0, 0, 0, 0],
+                vec![21, 0, 0, 0, 0],
+                vec![39, 0, 0, 0, 0],
+                v2("member", 0, &[]),
+                v2("member", 8, &[0, 0]),
+                v2("member", 2, &terminal(0, 80, &good_tail)),
+                v2(
+                    "member",
+                    0,
+                    &fields(1, &[0, 0, 0, 0], &[], &v2_tail(0, 0, 0)),
+                ),
+                v2("member", 0, &fields(0, &[], &[], &v2_tail(0, 0, 3))),
+                v2("member", 0, &fields(0, &[], &[], &trailing)),
+                v2("member", 4, &fields(0, &[], &[], &v2_tail(0, 0, 0))),
+                v2("member", 4, &fields(0, &[], &[0, 0], &v2_tail(0, 0, 0))),
+                v2("member", 0, &[0xff, 0xff]),
+                v2("", 0, &good_tail),
+                v2("member", 2, &terminal(0, 0, &good_tail)),
+                v2(
+                    "member",
+                    0,
+                    &fields(1, &invalid_env[2..], &[], &v2_tail(0, 0, 0)),
+                ),
+            ];
+            for bytes in cases {
+                assert!(
+                    read_frame(&mut bytes.as_slice()).await.is_err(),
+                    "accepted {bytes:?}"
+                );
+            }
+            // The same payload is accepted once the malformed field is fixed.
+            let accepted = v2("member", 2 | 4, &terminal(24, 80, &cwd_tail));
+            assert_eq!(
+                read_frame(&mut accepted.as_slice()).await.unwrap(),
+                Some(Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: Some(TerminalSize { rows: 24, cols: 80 }),
+                    env: Vec::new(),
+                    cwd: Some("/".to_owned()),
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn v2_frames_round_trip() {
+        engine_test!({
+            let (mut writer, mut reader) = tokio::io::duplex(1);
+            let frames = vec![
+                Frame::Features,
+                Frame::FeatureQuery {
+                    target: "member".to_owned(),
+                },
+                Frame::FeaturesReply {
+                    protocol: 2,
+                    features: 0b1111,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: Some("printf '%s' \"$HOME; é\"".to_owned()),
+                    terminal: Some(TerminalSize {
+                        rows: 40,
+                        cols: 100,
+                    }),
+                    env: vec![
+                        ("LANG".to_owned(), "C".to_owned()),
+                        ("EMPTY".to_owned(), String::new()),
+                    ],
+                    cwd: Some("/tmp/one file".to_owned()),
+                    connect_timeout_ms: 7_000,
+                    connection_attempts: 3,
+                    family: Family::Inet6,
+                },
+                Frame::ShellOpenV2 {
+                    target: "member".to_owned(),
+                    command: None,
+                    terminal: None,
+                    env: Vec::new(),
+                    cwd: None,
+                    connect_timeout_ms: 0,
+                    connection_attempts: 0,
+                    family: Family::Any,
+                },
+                Frame::Keepalive,
+                Frame::KeepaliveAck,
             ];
             let send = async {
                 for frame in &frames {
@@ -1014,6 +1871,12 @@ mod tests {
                 vec![24, 0, 0, 0, 7, 0, 0, 0, 0, 0, 2, 0],
                 vec![25, 0, 0, 0, 15],
                 vec![26, 0, 0, 0, 17],
+                vec![33, 0, 0, 0, 0],
+                vec![33, 0, 0, 0, 3, 0, 1, b'x'],
+                vec![33, 0, 0, 0, 4, 0, 1, b'x', 8],
+                vec![33, 0, 0, 0, 6, 0, 1, b'x', 2, 0, 0, 0, 0],
+                vec![33, 0, 0, 0, 6, 0, 1, b'x', 0, 0],
+                vec![33, 0, 0, 0, 7, 0, 1, b'x', 0, 0, 0],
             ];
             for len in 1..5 {
                 cases.push(vec![0; len]);
@@ -1051,6 +1914,35 @@ mod tests {
                     .is_err()
             );
             assert!(output.is_empty());
+            for frame in [
+                Frame::ShellOpen {
+                    target: "member".to_owned(),
+                    command: None,
+                    pty: true,
+                    size: None,
+                    env: Vec::new(),
+                    cwd: None,
+                },
+                Frame::ShellOpen {
+                    target: "member".to_owned(),
+                    command: None,
+                    pty: false,
+                    size: Some(TerminalSize { rows: 24, cols: 80 }),
+                    env: Vec::new(),
+                    cwd: None,
+                },
+                Frame::ShellOpen {
+                    target: "member".to_owned(),
+                    command: None,
+                    pty: false,
+                    size: None,
+                    env: vec![("A=B".to_owned(), "x".to_owned())],
+                    cwd: None,
+                },
+            ] {
+                assert!(write_frame(&mut output, &frame).await.is_err());
+                assert!(output.is_empty());
+            }
             for frame in [
                 Frame::MeasureBegin {
                     run_id: [0; 16],
@@ -1135,7 +2027,7 @@ mod fuzz_tests {
 
         #[test]
         fn unknown_frame_tags_are_never_interpreted_as_commands(
-            tag in prop_oneof![20u8..=21, 33u8..=255],
+            tag in prop_oneof![20u8..=21, 40u8..=255],
             payload in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
             engine_test!({

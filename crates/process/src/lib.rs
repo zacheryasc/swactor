@@ -29,11 +29,11 @@ pub use operations::spawn_unix_stream_listener;
 pub use operations::{
     CommandOutputObservation, LineReaderHandle, ProcessExitObservation, ProcessStopSignal,
     ProcessStream, ProcessStreamObservation, SupervisedProcessObservation, child_kill,
-    child_try_wait, child_wait, child_wait_with_output, command_output, command_spawn,
-    command_status, spawn_child_wait, spawn_command_output, spawn_detached_command_status,
-    spawn_line_channel, spawn_line_reader, spawn_mapped_line_channel, spawn_mapped_line_reader,
-    spawn_owned_line_reader, spawn_shared_child_wait, spawn_stdin_command_wait,
-    spawn_stop_channel_wait, wait_for_path,
+    child_try_wait, child_wait, child_wait_with_output, command_output, command_output_args,
+    command_spawn, command_status, spawn_child_wait, spawn_command_output,
+    spawn_detached_command_status, spawn_line_channel, spawn_line_reader,
+    spawn_mapped_line_channel, spawn_mapped_line_reader, spawn_owned_line_reader,
+    spawn_shared_child_wait, spawn_stdin_command_wait, spawn_stop_channel_wait, wait_for_path,
 };
 #[cfg(target_os = "linux")]
 pub use operations::{

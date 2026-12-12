@@ -5,7 +5,8 @@ use swactor::config::RuntimeConfig;
 use swactor::runtime::RuntimeParts;
 use swactor_engine::{Engine, TokioBackend, TokioConfig};
 use xtask::{
-    check_telemetry_isolation, demo, print_usage, run_ci, run_lint, run_session_model, run_tests,
+    check_telemetry_isolation, demo, print_usage, run_ci, run_lint, run_session_model,
+    run_switchboard_bundle, run_tests,
 };
 
 fn main() -> ExitCode {
@@ -19,6 +20,10 @@ fn main() -> ExitCode {
             }
         }
         Some("check-switchboard-session") if args.next().is_none() => run_session_model(),
+        Some("switchboard-bundle") => {
+            let args = args.collect::<Vec<_>>();
+            run_switchboard_bundle(&args)
+        }
         Some("lint") if args.next().is_none() => run_lint(),
         Some("test") => match (args.next(), args.next()) {
             (None, None) => run_tests(false),

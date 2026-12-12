@@ -134,6 +134,66 @@ To build a ZIP for your own nodes from a clean checkout, run
 with the Windows GNU target and MinGW linker installed. Give recipients only the
 resulting ZIP, never a node's private state.
 
+## Use as `ssh`, `scp`, and `sftp`
+
+The same executable serves all three names, so role selection comes only from
+the name it is invoked as. Build a bundle from a clean checkout:
+
+```sh
+cargo xtask switchboard-bundle --target x86_64-unknown-linux-gnu --out target/switchboard-bundle
+# optional: bundle the OpenSSH client/server programs as a last-resort fallback
+cargo xtask switchboard-bundle --target x86_64-unknown-linux-gnu \
+  --with-openssh /path/to/openssh/bin --out target/switchboard-bundle
+```
+
+Add `--with-openssh` only when redistributing its binaries is acceptable; the
+result includes their license. Bundle output is reproducible when
+`SOURCE_DATE_EPOCH` is fixed, and `BUILD-INFO.json` records the target and
+component hashes.
+
+Run the installer from the extracted bundle (`BUNDLE/bin/switchboard`):
+
+| Mode | Command | Result |
+| --- | --- | --- |
+| User | `BUNDLE/bin/switchboard install --user` | Bundle under `~/.local/share/switchboard/client`, role links in its `bin/`; prints the PATH line |
+| System | `sudo BUNDLE/bin/switchboard install --system` | Bundle under `/usr/local/libexec/switchboard/client`, links in `/usr/local/bin`; never `/usr/bin/ssh` |
+| Portable | `BUNDLE/bin/switchboard install --portable --prefix DIR` | Uses an extracted bundle in place; run `DIR/bin/ssh` or add `DIR/bin` to PATH |
+
+The user installer prints the line to add to your shell profile; it does not
+edit profiles itself. For system installs, ensure `/usr/local/bin` precedes
+`/usr/bin` in PATH.
+
+> **PATH shadowing:** the shim only runs when its directory comes first. Calling
+> `/usr/bin/ssh` directly, or having `/usr/bin` earlier in PATH, bypasses
+> Switchboard behavior and uses plain OpenSSH. Check with `ssh -V` and by
+> inspecting which `ssh` your shell resolves.
+
+`switchboard uninstall --user`, `switchboard uninstall --system`, or
+`switchboard uninstall --portable --prefix DIR` (using the installed or
+extracted binary) removes only bundle and shim files. It never removes `~/.ssh`,
+user configuration, keys, known hosts, or system OpenSSH.
+
+Delegated calls use the OS OpenSSH client first and the bundled client only when
+the OS client is unavailable. Set `SWITCHBOARD_SSH_OPENSSH` to an executable or
+directory to override discovery; an invalid override fails instead of falling
+back. A public or unenrolled host uses direct OpenSSH, and existing
+`~/.ssh/config` applies there. `SWITCHBOARD_SSH_NO_DIRECT=1` forbids direct
+transport for enrolled peers.
+
+### Doctor expectations
+
+A deployment health check should verify:
+
+- the resolved `ssh`, `scp`, and `sftp` are the shim (PATH order, no absolute
+  `/usr/bin/ssh` scripts);
+- local-only invocations such as `ssh -V` and `ssh -G HOST` still return the
+  OS OpenSSH client's output and status;
+- the OS OpenSSH client is at least 7.3, or the bundle carries a usable client;
+- `~/.ssh` contents and mtimes are unchanged after routing checks;
+- for bridge use, the peer has `sshd` (or the bundle's `libexec/openssh/sshd`
+  fallback) and the configured accounts accept the requested user;
+- install and uninstall leave unrelated files intact.
+
 ## Upgrades
 
 Keep the existing node identity; do not generate a replacement.
